@@ -1,7 +1,7 @@
 # gyldan-engine: requirements
 
 Status: 16 November 2026. Requirements, with proposed interfaces. A signature
-marked *proposed* is a starting point for review, not a decision.
+marked *proposed* is a starting point, not a decision.
 
 ## Purpose
 
@@ -26,40 +26,104 @@ between processes. Only the store it is given differs.
 
 ## Requirements
 
+In what follows a **key error**, a **value error** and a **state error** are
+the three kinds of error of gyldan-core (CORE-53). A **unit** is a handle
+that is written independently (ENG-42), and its **layer** is that handle's
+own changes. A **view** and its **version** are defined in ENG-131.
+
 ### What it may know
 
 - **ENG-1.** Nothing it uses reaches a file. It can be built and fully tested
   in process memory.
 - **ENG-2.** It takes its collaborators as one traits parameter: the store,
   the source of UUIDs, and where its journal records go. It names none of
-  them concretely.
-- **ENG-3.** It takes no lock. It is told when it is the writer, by whoever
-  holds the lock.
+  them concretely. The store and the journal are those of one unit (ENG-42).
+- **ENG-3.** It takes no lock. It is told when it is the writer of a handle,
+  by whoever holds that handle's lock.
 - **ENG-4.** It reads no clock and uses no randomness of its own.
+- **ENG-5.** Once told it is the writer, it decides from the newest published
+  state, not from what it read before, whether the change is still allowed:
+  that the handle is still open, that the root is not already made, that the
+  handle is not already closed.
+- **ENG-6.** Every number it writes into the store is big-endian, as
+  everything gyldan stores is.
 
 ### Three parts
 
-- **ENG-10.** **Reading** a published state: pure functions over one
-  published transaction. A process that only reads uses this part alone.
+- **ENG-10.** **Reading** published states: pure functions over one published
+  state of the handle's own unit and one of each parent it reads through
+  (ENG-131). A process that only reads uses this part alone.
 - **ENG-11.** **Building** a transaction: the open transaction's own state,
   kept in process memory and visible to no one else; the checks of each write
-  against the schema; and turning what was written into one record.
-- **ENG-12.** **Applying** a record: taking a published state and a record and
-  producing the next state, by copy-on-write in the store.
+  against the schema; the record of each call that changes something, made
+  when the call is made and given to the journal then (CORE-68); and, at
+  commit, the commit's body. A call does not wait for its record to be
+  written anywhere. Only the commit waits (ENG-30).
+- **ENG-12.** **Applying** a change: taking a published state and the records
+  of one change, with its commit body, and producing the next state, by
+  copy-on-write in the store.
+- **ENG-13.** Everything committed is in the store. Only open transactions,
+  and what the engine keeps to save itself work, are in process memory. So an
+  engine started on a store that already holds a database reads the same
+  handles, children, closed marks, values and history, and carries on from
+  it: each handle's change numbers, the child labels and the creation order
+  continue.
+- **ENG-14.** What it reads from the store is checked as it is read. Bytes
+  that are not a valid value, record or header of the kind expected are
+  refused with the named error for damage (`base::Damaged`) and are never
+  read as something else. Among them: a value of no known state, type or
+  form; a value whose content does not fit its type; a removal that carries
+  content; a handle's record of no kind; a header without its mark; and a
+  count that disagrees with its list.
+- **ENG-15.** The objects of its trees, lists and maps that change by copy
+  are reached through gyldan-object-table, so that a change to one object
+  copies that object and the table's path to it and nothing that refers to
+  it. The engine keeps the table's state, its root and its next id, with the
+  roots of its other structures. It makes one table transaction for each
+  open transaction of the store beneath, starts it from the state last
+  published, and stores the table transaction's state before that
+  transaction is published (TABLE-50 to TABLE-52). A change that is
+  abandoned stores nothing, so the next starts from the state last
+  published. Each unit has a table of its own (TABLE-31). Whether the table
+  checks is the table's own parameter, apart from the checking of the store
+  beneath (TABLE-6); whoever supplies the engine's store chooses both.
 
 ### One path for a commit and a replay
 
-- **ENG-20.** A commit builds its record and then applies that record. A
-  replay applies the same record. There is no second way to change the
-  store.
+- **ENG-20.** A commit applies the records its transaction made, with the
+  commit body it builds. A replay applies the same records with the same
+  body. There is no second way to change the store.
 - **ENG-21.** Applying the same records to the same starting state gives the
   same bytes in the store. It depends on nothing but the records.
 - **ENG-22.** Building may pass what it already found to applying, as hints
   that save work. Applying checks each hint and is correct without any.
-- **ENG-23.** A write that would change nothing is dropped at commit, and the
-  record says which were dropped, so a replay drops the same ones and decides
-  nothing itself.
-- **ENG-24.** A transaction that changes nothing publishes nothing.
+- **ENG-23.** A write that would change nothing is found at commit, after its
+  record was given to the journal. The commit's body names the slots whose
+  writes were dropped, so a replay drops exactly those and compares nothing
+  itself (CORE-61). Within one transaction the last record for a slot is the
+  one that counts (CORE-68).
+- **ENG-24.** A transaction that changes nothing publishes nothing. It takes
+  no change number, and its commit returns the change number its handle's
+  layer already had (CORE-11, CORE-78).
+- **ENG-25.** A write changes nothing exactly when the slot's last value in
+  the transaction equals, in type and content (CORE-55), the value the handle
+  read for that slot when the transaction started, or when the slot has no
+  value at both moments. An integer and a float of equal value differ, so
+  writing one over the other is a change; writing a value and then the old
+  value back is not. A transaction that created an instance has changed
+  something, whatever it wrote. The same rule holds for store properties.
+- **ENG-26.** A transaction that changes nothing leaves no committed record
+  in the journal. What it began there is ended as a rollback.
+- **ENG-27.** An open transaction holds only what it changed: for each slot
+  it wrote, the last value written or a mark that the value was removed, and
+  the instances it created. It holds no copy of anything it only read.
+- **ENG-28.** The records the engine makes name an instance and a handle by
+  UUID and a property by its name, with the UUID of the instance that owns
+  it (CORE-63, CORE-67). A record holds no UUID for a property, so a write
+  looks none up. No number the engine keeps for its own use, such as the
+  number it gives a name or a UUID it holds once (ENG-43) or an instance's
+  place in the creation order, is in a record. A handle's label identifies
+  nothing in a record.
 
 ### The order of a commit
 
@@ -68,59 +132,210 @@ between processes. Only the store it is given differs.
   the two steps it cannot do itself.
 - **ENG-31.** If making it durable fails, the state is not published.
 - **ENG-32.** If the outcome of making it durable is not known, the engine
-  publishes nothing and refuses every later change.
-- **ENG-33.** Each published state records how far it covers each journal it
-  was written to, as a mark the journal gave it. That lets whoever opens the
-  database tell whether a journal holds changes the state lacks, by comparing
-  marks, without reading the journal.
+  publishes nothing and refuses every later change of its unit. The storage
+  built over the engines of a database, which this repository supplies (see
+  the interface), then refuses every later change in every unit until the
+  database is opened again (CORE-13).
+- **ENG-33.** Each published state of a unit records where the unit's journal
+  stood before the state's own change was made durable, as a mark the journal
+  gave it: where the journal's durable changes ended, and the identity of the
+  last transaction committed there. A state cannot hold the mark of its own
+  change, which is made durable only after the state is built (ENG-30). The
+  mark, with the identity of ENG-36, lets whoever opens the database tell
+  whether the journal holds changes the state lacks, by comparing them with
+  what the journal says of its own end, without reading the journal's
+  records.
+- **ENG-34.** A change that cannot be built, or whose commit is known not to
+  be durable, leaves the published state and the handle's version as they
+  were, and its transaction is over. If the build failed, the journal was
+  given nothing to make durable, and what the transaction began there is
+  ended as a rollback. The change number it would have taken, or the label of
+  the child it would have made, is free and goes to the next change, and the
+  same writes made again in a new transaction commit.
+- **ENG-35.** Making the root handle, making a child and closing a handle are
+  each a change of their own: built, made durable and published in the order
+  of ENG-30, with a record of their own in the journal (CORE-65). The record
+  of a new child is given to its parent's journal, as a change of the
+  parent's unit, which keeps the list of its children. None of the three
+  takes a change number, and each leaves every handle's version as it was.
+- **ENG-36.** Each published state also records an identity for its own
+  change in the journal, chosen before anything of the change is written
+  there, and the journal holds the change under the same identity. It is the
+  UUID gyldan-core gives every recorded change (CORE-74). So whoever
+  opens the database can tell the state's own change from any other change
+  the journal holds after the mark of ENG-33, also from one journaled under
+  the same change number.
+- **ENG-37.** The journal tells the engine one of three things about a change
+  it was asked to make durable: it is durable; it is known not to be; or the
+  outcome is not known. It answers "known not to be" only when no later
+  reading of the journal can find the change committed; every other failure
+  is "not known". After the second answer the engine carries on and accepts
+  later changes (ENG-31, ENG-34). After the third, ENG-32 holds.
 
 ### How the model is kept
 
-- **ENG-40.** A property of an instance, with its key, is one **slot**. Each
-  slot has a history: its values keyed by change number. Reading at a change
-  takes the newest entry at or before it. Nothing in a history is
-  overwritten.
+- **ENG-40.** A property of an instance, with its key, is one **slot**. In
+  each layer a slot has a history of its own: an ordered index from that
+  layer's change numbers to the value written at that change, or to a mark
+  that the value was removed (ENG-47). A read at a version takes, in the
+  layer it is looking in, the newest entry at or before the version's number
+  for that layer (ENG-131). Nothing in a history is overwritten or taken
+  away: every committed value of every slot is kept for good.
 - **ENG-41.** Slots are found through an ordered table keyed by instance,
   property and key, so that every entry of one keyed property, and every
   property of one instance, are neighbours.
-- **ENG-42.** Each handle that is written independently is a tier of its own,
-  with one engine, its own structures and its own transactions. No structure
-  is shared between tiers. A child reads what it has not written through the
-  one link to its parent's published state.
+- **ENG-42.** Each handle that is written independently is a tier of its own
+  (GEN-70), with one engine, its own structures and its own transactions. No
+  structure is shared between tiers. A child reads what it has not written
+  from its parent's unit: the read takes a published state of the parent's
+  tier and reads it at the change number the view's version holds for the
+  parent (ENG-131). What a child's tier keeps about its parents is plain
+  data and never a pointer into them (GEN-73), and the engine writes nothing
+  in a parent's tier on a child's account.
 - **ENG-43.** Names and UUIDs that recur are held once and referred to by
   number.
-- **ENG-44.** The order in which instances were created is kept, and is the
-  order in which a listing of a concept's instances yields them.
-- **ENG-45.** A child is one of two kinds. An overlay reads its parent as the
-  parent is now. A copy-on-write child reads its parent as it was when the
-  child was made, and takes a value into itself when it first changes it.
+- **ENG-44.** The order in which instances were created is kept, for each
+  handle and each concept (ENG-112). A listing of a concept's instances
+  yields the concept's own instances and then those of each concept that
+  inherits from it, concept by concept, in the order a listing of concepts
+  yields those concepts. Within one concept it yields a handle's instances in
+  creation order, and those the open transaction created after the committed
+  ones, in the order it created them (CORE-121). Where the instances of the
+  handle's parents fall is an open decision of gyldan-core, recorded here as
+  open decision 3.
+- **ENG-45.** A child is one of two kinds, and they differ in what a view of
+  the child takes for its parents (ENG-131, CORE-135). A view of an overlay
+  takes for its parents the version a view of its parent would take at that
+  moment: so an overlay reads its parent as the parent is now, or, inside a
+  transaction, as the parent was when the transaction started (ENG-76). A view
+  of a copy-on-write child takes for its parents the version its parent had
+  when the child was made, which is kept with the child: so it reads its
+  parent as it was then. A copy-on-write child takes a value into itself when
+  it first changes it.
+- **ENG-46.** Store properties are kept for each handle in a table of their
+  own, apart from instances (CORE-110 to CORE-113): they are properties of
+  no instance. Each has a history like a slot's (ENG-40), so a handle fixed
+  at a change reads them as they were then, and a read through the handle
+  that holds an open transaction sees that transaction's writes to them.
+  They are not read through from a parent, so a new child has none, and a
+  merge does not copy them. A write to one is recorded by the record kind
+  gyldan-core gives store properties (CORE-60), in the transaction that made
+  it.
+- **ENG-47.** A removal is an entry of its own in the slot's history
+  (CORE-59). From its change on, a read finds no value there, in that handle
+  and in every handle that reads through it; a read fixed at an earlier
+  change still finds the old value. A child's removal hides its parent's
+  value from the child and leaves the parent as it was. Removing a slot that
+  has no value, as the handle sees it, is refused with a key error.
+- **ENG-48.** A read resolves one slot. It reads that slot's history, in the
+  handle's layer and then in each parent's until it finds an entry (CORE-134),
+  and touches the history of no other property. The engine assembles no record
+  of an instance's properties and keeps no cache of values: keeping values
+  that were read belongs to the layer above.
+
+### Change numbers and versions
+
+- **ENG-130.** Each handle that is written numbers its own changes,
+  independently of every other handle: change 7 of a child and change 7 of
+  its parent are unrelated. Nothing is counted across units, so writers in
+  different units share no counter (CORE-130). A change is named by its
+  handle's UUID and its number in that handle's layer (CORE-138).
+- **ENG-131.** A **view** takes, when it starts, the change number of every
+  layer it reads: one for its handle and one for each parent up to the root.
+  That set of numbers is the view's **version**, as gyldan-core defines it
+  (CORE-131). A transaction, a listing or a query, and a fixed handle are
+  each a view. A view reads every layer at the number its version holds for
+  it, whatever is committed in any layer afterwards.
+- **ENG-132.** Every change records its base: the change number of every
+  layer in its parent chain that its transaction read. The base holds the
+  whole chain and not only the nearest parent, since in an overlay of an
+  overlay the state of the root that the child read can be newer than the
+  one its parent's last change was made over. A change of the root has an
+  empty base (CORE-132). The base is kept in the store with the change, and
+  is written in the change's records as pairs of handle UUID and change
+  number, the form gyldan-core gives every version in a record (CORE-64,
+  CORE-137).
+- **ENG-133.** A handle fixed at a change of its own layer reads each parent
+  at the number that change's base holds for it (ENG-132, CORE-133). So it
+  reads what its layer showed at that change, and not what its parents have
+  become. A child fixed at the number it had before its first change reads
+  its parents at the version it was made at, which is kept with the child.
 
 ### Checks
 
 - **ENG-50.** A write is checked against the schema as the handle sees it: the
   property is defined for the instance's concept or one it extends; the value
-  agrees with the property's type; a reference names an instance of the
-  target concept.
+  agrees with the property's type; a reference names an instance the handle
+  can see (ENG-55).
 - **ENG-51.** *Later.* A change to a concept's definition is compared with the
   definition before it. If every existing instance already satisfies the new
   definition, as with a new property that is optional or has a default, the
   change needs nothing more. If not, as with a new property that is required
   and has no default, the commit is refused unless it comes with a migration
   for that concept.
-- **ENG-52.** *Later.* A record that lacks a migration its reading schema lists is
-  given to an evaluator supplied by the caller, and read as the evaluator
-  returns it.
+- **ENG-52.** *Later.* A record that lacks a migration its reading schema
+  lists is given to an evaluator supplied by the caller, and read as the
+  evaluator returns it.
+- **ENG-53.** The schema a write is checked against includes every concept,
+  definition and parent the same transaction has already written. So a
+  concept, its properties and the values of its first instances can be
+  written in one transaction.
+- **ENG-54.** A property's definition is looked for in the instance's concept
+  and then in its ancestors, in the order of ENG-103. A property declared
+  `unknown` accepts a value of any type. A write to a property with no
+  definition, or whose definition declares no type, is refused with a value
+  error, and so is any call given an empty property name.
+- **ENG-55.** A reference that is written names an instance the handle can
+  see (ENG-86); otherwise the write is refused with a value error. A null
+  reference names no instance and is accepted. Where the definition names a
+  `target_concept`, a reference to an instance of that concept, or of any
+  concept that extends it, is never refused on account of its concept
+  (CORE-89). Whether the engine refuses a reference to an instance of any
+  other concept is open decision 4.
+- **ENG-56.** The engine applies neither `default` nor `required` (CORE-8).
+  A read returns only what is stored, never a definition's default, and no
+  write or commit is refused because a required property has no value.
 
 ### Queries
 
-- **ENG-60.** A listing of a concept's instances yields each once.
+- **ENG-60.** A listing of a concept's instances yields each once. It
+  considers every instance whose own concept is that concept or inherits
+  from it (CORE-40); an instance has exactly one concept of its own. An
+  instance that a child and its parent both hold after a merge is one
+  instance and is yielded once.
 - **ENG-61.** A query evaluates its condition for each candidate. Work that
-  does not depend on the candidate is done once for the query.
-- **ENG-62.** *Later.* An index on a property of a concept is a derived structure that
-  applying keeps up to date and a query uses for equality and range tests.
-  With an index a query visits the matching instances, not every instance.
-- **ENG-63.** *Later.* An index can be dropped and built again from the state it
-  indexes. It is never the only record of anything.
+  does not depend on the candidate is done once for the query. Its answer is
+  exactly the instances that would satisfy the condition if each were read
+  through the handle one by one (CORE-42).
+- **ENG-62.** *Later.* An index on a property of a concept is a derived
+  structure that applying keeps up to date and a query uses for equality and
+  range tests. With an index a query visits the matching instances, not every
+  instance.
+- **ENG-63.** *Later.* An index can be dropped and built again from the state
+  it indexes. It is never the only record of anything, and nothing of it is in
+  a record.
+- **ENG-64.** In a query's condition, numbers compare by value, exactly and
+  with no rounding, whatever mix of 64-bit integer, float and integer of any
+  size they are: 5 equals 5.0 (CORE-43). Every other value equals only a
+  value of the same type and content. This is not the equality of stored
+  values (CORE-55, ENG-25), in which an integer and a float differ.
+- **ENG-65.** A query is checked before it reads any instance (CORE-47). It is
+  refused with a value error for: a concept that is not a concept; a leaf on
+  a property the concept does not define, itself or by inheritance; a test
+  value or a bound that is not of the property's type, unless the property is
+  declared `unknown`; a range on a property that holds references; a bound
+  that has no order (a null, a reference or NaN); and an empty property name.
+- **ENG-66.** A test other than "exists" is false for a property with no
+  stored value, whatever its definition's default, so a negation of it is
+  true (CORE-44). A test on any entry is true when at least one keyed entry
+  that holds a value passes it; the single value is not an entry.
+- **ENG-67.** The instances a listing or a query yields are those that matched
+  in one state, when it was started (CORE-48). Nothing committed while the
+  cursor is read changes what it yields.
+- **ENG-68.** A range orders values of one type (CORE-46): numbers by value
+  (ENG-64), text by code point, and false before true. A null, a reference,
+  NaN and a value of another type than the bounds are outside every range,
+  also a range with no bounds.
 
 ### Cost
 
@@ -130,10 +345,266 @@ between processes. Only the store it is given differs.
 - **ENG-71.** The cost of a write does not grow with the number of writes
   already made in the same transaction.
 - **ENG-72.** A commit does not look up again what its writes already found.
-- **ENG-73.** The writer holds the lock for the whole of a transaction, so
-  nothing it read at the start can have changed. It keeps what it needs of
-  the schema and of the layers privately and reads it once per transaction.
-- **ENG-74.** A read of a value that is not there raises nothing.
+- **ENG-73.** The writer holds its handle's lock for the whole of a
+  transaction, so nothing in that handle's own unit can have changed since
+  the transaction started. A parent may commit meanwhile; ENG-76 says what
+  the transaction then reads. The engine keeps what it needs of the schema
+  and of the layers privately, reads it once per transaction, and adds to it
+  what the transaction itself writes (ENG-53).
+- **ENG-74.** A read of a value that is not there, of an instance the handle
+  can see, raises nothing. For an instance the handle cannot see, the same
+  read is refused with a key error (CORE-9, ENG-86).
+
+### Transactions
+
+- **ENG-75.** One transaction is open at a time on a handle (CORE-14). Several
+  handles of one database can each have a transaction open at once, and each
+  is committed or rolled back on its own.
+- **ENG-76.** Every read in an open transaction that is not of the
+  transaction's own writes is as of the transaction's start (CORE-15): of the
+  handle's own unit, and of every parent it reads through, the state that
+  was published then. That is the transaction's version (ENG-131), which it
+  keeps for its whole life. This holds for an overlay too: when its parent
+  commits while the overlay's transaction is open, the overlay reads that
+  commit only after its own transaction has ended.
+- **ENG-77.** A read through the handle that holds an open transaction returns
+  that transaction's own writes, removals and creations, in every kind of
+  read: values, keys, instances, store properties, listings and queries. No
+  child handle, no handle fixed at a change and no other holder of the
+  database sees any of them before the commit.
+- **ENG-78.** Each of these is refused with a state error (CORE-16, CORE-32):
+  a write, a creation, a commit or a rollback on a handle with no
+  transaction open; starting a transaction on a handle that has one open, is
+  closed or is fixed; and any change through a fixed handle.
+- **ENG-79.** A write that is refused leaves the open transaction exactly as
+  it was before the call.
+
+### Handles
+
+- **ENG-80.** Making the root handle of an empty database creates the built-in
+  concepts `concept` and `property` and their property definitions, as
+  gyldan-core lists them and under the UUIDs it fixes (CORE-92, CORE-93).
+  They stand first in the creation order, and a new root handle reads them
+  at the version it starts with. Their creation is given to the root's
+  journal as a transaction on the root, by ordinary records, straight after
+  the record that makes the root (CORE-77), so that a journal does not
+  depend on what the code reading it would make. Which change number that
+  transaction takes is an open decision of gyldan-core. An engine that
+  applies records, or is started on a store that already holds a database,
+  creates no built-in of its own accord: a built-in that gyldan gains later
+  reaches an older database only by an ordinary transaction.
+- **ENG-81.** The first request for the root handle makes it and fixes its
+  name (CORE-24). A later request under that name gives the same handle; one
+  under any other name is refused with a key error, also after the database
+  is opened again.
+- **ENG-82.** A child handle's label (CORE-29) is its parent's label, a dot,
+  and the child's place among the parent's children, counted from one:
+  `main.1`, `main.1.2`. A handle lists its children in the order they were
+  made (CORE-21), and that order and those labels are the same after the
+  database is opened again.
+- **ENG-83.** Fixing a handle at a change its own layer does not have is
+  refused with a key error, and so is fixing it at a version that does not
+  name exactly the handle and each handle from it to the root, or that names
+  for a layer a change that layer does not have (CORE-31). A handle fixed at
+  a change reports as its version that change's number for its own layer
+  and, for each parent, the number it reads that parent at (ENG-133). A
+  handle fixed as it reads now (CORE-5) has the version a new view of it
+  would take (ENG-45).
+- **ENG-84.** Closing a handle is refused with a state error while it has a
+  transaction open, and changes and publishes nothing when the handle is
+  already closed (CORE-27). A closed mark is kept for good, also when the
+  database is opened again: a closed handle starts no transaction, makes no
+  child, is not merged into its parent and takes no merge from a child.
+  Reads through it stay valid.
+- **ENG-85.** Making a child is refused with a state error when the parent is
+  closed or fixed. Whether it is also refused while the parent has a
+  transaction open is an open decision of gyldan-core; if it is, the refusal
+  is a state error.
+- **ENG-86.** A handle sees an instance only if the handle's own unit created
+  it, or a parent created it by the state the handle reads that parent at
+  (ENG-45, ENG-76), or the handle's open transaction created it (CORE-26). A
+  handle fixed at a change sees, in each layer, only the instances created
+  at or before the number its version holds for that layer (CORE-33). Every
+  call that names an instance the handle cannot see is refused with a key
+  error, so a copy-on-write child does not know an instance its parent
+  created after the child was made. The one exception is a value that refers
+  to such an instance: writing it is refused with a value error (ENG-55,
+  ENG-101).
+- **ENG-87.** A handle's UUID (CORE-25) is given to the engine by whoever
+  makes the handle: the calls that make the root handle and a child handle
+  take it. The engine draws no handle's UUID from its source of UUIDs. The
+  UUID is kept in the store. A replay takes it from the record that made the
+  handle.
+
+### Merge
+
+- **ENG-90.** A merge reads the child and the parent, each in one published
+  state, and writes to the parent, as one change (CORE-22), each selected
+  slot whose value as the child reads it differs from its value as the
+  parent reads it: the child's value, or a removal where the child has none
+  (CORE-100 to CORE-103). A merge of everything selects every slot the
+  child's own unit holds and every instance it created; otherwise the
+  selection is the slots named. The change takes the next change number of
+  the parent's layer, and its writes are entries in the parent's histories
+  at that number. No change number of the child's appears in the parent
+  (CORE-136).
+- **ENG-91.** A merge creates in the parent every instance it needs that the
+  parent cannot see (CORE-104, CORE-105): the instance of each slot it copies
+  and, in a merge of everything, each instance the child created. For each
+  instance it creates it brings that instance's concept, and for each
+  reference it copies it brings the instance referred to. Each of these, if
+  the parent cannot see it, is created there with every slot the child's own
+  unit holds for it, so that the parent can read what it received. An
+  instance created so has in the parent the UUID it has in the child, and is
+  one instance.
+- **ENG-92.** A merge leaves the child unchanged.
+- **ENG-93.** A merge is refused with a state error for a root handle, a
+  closed or fixed child, a closed parent, or a transaction open on either
+  handle (CORE-107). It is refused with a key error for a named slot of an
+  instance the child cannot see, and with a value error for an empty
+  property name.
+- **ENG-94.** A merge that would change nothing takes no change number,
+  publishes nothing, gives the journal nothing and returns the change number
+  the parent's layer already had. A second merge of everything, with nothing
+  changed between, is such a merge.
+- **ENG-95.** A merge is given to the parent's journal as a change of its own
+  (CORE-66). Its first record is the merge record, which names the child,
+  the parent and the version of the child the values were read at; it has no
+  record that begins a transaction. The instances it created, in creation
+  order, and each write and removal follow as ordinary records of the
+  parent's layer. A replay applies these and does not work the merge out
+  again (ENG-20). The record that creates an instance belongs to one layer,
+  so one UUID can have such a record in each layer that holds the instance,
+  and applying accepts that.
+
+### Concepts and inheritance
+
+- **ENG-100.** A concept may extend several concepts (CORE-80). Each parent is
+  one entry of the concept's keyed property `extends`: its key is the
+  parent's UUID as text and its value a reference to the parent (CORE-81).
+- **ENG-101.** A write to `extends` is refused with a value error if its value
+  is not a reference to a concept the handle can see, if its key is not that
+  concept's UUID, if it would make a concept inherit from itself, directly or
+  round a cycle, or if it would give the concept, or any concept that
+  inherits from it, two different definitions under one name (CORE-81 to
+  CORE-83).
+- **ENG-102.** A write to an entry of a concept's `properties` is refused with
+  a value error if it would give that concept, or any concept that inherits
+  from it, two different definitions under one name (CORE-83, CORE-85). The
+  same definition reached by two paths is one definition.
+- **ENG-103.** A concept's ancestors are met in one order: the concept first,
+  then its parents in the order of their keys, depth first, each ancestor
+  once. Its definitions, own and inherited, are listed in that order, each
+  name once, and the definition a write or a query uses for a name is the
+  first met.
+- **ENG-104.** A concept's name is not empty and is not the name of another
+  concept the handle can see; a write that would break this is refused with
+  a value error (CORE-86). Finding a concept by name gives the first match in
+  the order a listing of concepts yields them (ENG-44).
+- **ENG-105.** A write to a property of a property definition is refused with
+  a value error (CORE-87) if it has a key, since each is single valued; if it
+  gives an empty name; if it gives a type that is not the name of a property
+  type; or if it would leave the definition's default with a type other than
+  its declared type, whichever of the two is written second. A default is
+  refused while no type is declared.
+- **ENG-106.** The schema is data. A concept, a property definition and the
+  concepts a concept extends are instances and values in the same store as
+  everything else: made and changed by the same calls, in a transaction like
+  any other, with a change number, a history, the same visibility through
+  handles, and the same records. The engine has no call, no structure and no
+  record that is for the schema alone.
+
+### Instances, values and keys
+
+- **ENG-110.** Creating an instance is refused with a value error if the
+  concept named is not a concept, with a key error if the handle cannot see
+  it (CORE-95), and with a value error if the new instance is itself a
+  concept and is given no name. A name that is not empty is stored as the
+  instance's `name`, and each initial value given with the call is stored,
+  by writes checked as any other (CORE-90, CORE-91). A creation that fails
+  leaves nothing in the transaction: no instance and no write.
+- **ENG-111.** A new instance is never given a UUID that already names
+  another instance of the database, in any unit. The engine's own part is
+  this: it takes the next UUID from its source until it has one that names
+  no instance its unit holds or its handle can see, committed or being
+  created in the open transaction. So a counting source that starts again
+  after a database is opened again or replayed repeats none of those. How a
+  UUID is kept apart from one that only a unit this engine does not read
+  holds, a child's or a sibling's, is open decision 1.
+- **ENG-112.** An instance takes its place in its handle's creation order
+  when it is created, not when its transaction commits. A place is never
+  given twice, so a creation that is rolled back uses its place up. The
+  instances a merge creates in the parent keep among themselves the order
+  in which they were created (CORE-109); which places they take there is
+  open decision 3.
+- **ENG-113.** Listing the keys of a property gives every key that holds a
+  value as the handle sees it, its parents and its open transaction
+  included, each once, in the order of keys (CORE-54), across their kinds. A
+  removed entry and the single value are not among them, and the keys of one
+  property never run into those of the next.
+- **ENG-114.** A value read back is the value written, with its type: text of
+  any bytes and any length, empty text and zero bytes included; every 64-bit
+  integer; every float bit for bit, with negative zero, the infinities, NaN
+  and the smallest denormal; an integer of any size; a boolean; a null; a
+  reference; and a null reference, which keeps its reference type and is
+  not a null. This holds through a commit and through every published state
+  held since.
+- **ENG-115.** Reading a value together with its definition (CORE-7) reads
+  both in one state. The definition is found through inherited definitions
+  (ENG-103) and is returned with its UUID, its `required` and its `default`;
+  nothing is returned for these when the concept defines no such property.
+  The call is refused with a value error if the instance's concept is not a
+  concept.
+- **ENG-116.** A value too large for the store to hold is refused with a
+  value error that names the limit, and no part of its transaction is
+  published. The limit is the largest allocation gyldan-generations makes
+  (GEN-37): a value that does not fit in a segment of the configured size is
+  given a segment of its own.
+- **ENG-117.** A key is nothing, a position, an integer of any size, text, a
+  boolean or a float (CORE-50). Keys of different kinds are different slots:
+  the integer 1, the float 1.0, true and the text `1` under one property are
+  four entries. A position and an integer are one kind, and an integer key
+  has one form in the store whatever its size and however it was made
+  (CORE-51, CORE-56), so 5 is one slot. Integer keys order by value across
+  all sizes.
+- **ENG-118.** A list is a property keyed by position (CORE-57). The engine
+  stores no length for it and has no call that shortens it: a list is
+  shortened by one removal for each dropped position, and each removal is an
+  entry in that position's history (ENG-47). A history follows the position,
+  not the item, so putting an item into the middle of a list is a write to
+  each position from there on.
+
+### History
+
+- **ENG-120.** For each handle the engine keeps, for each instance, the
+  changes that touched it: the change that created it in that handle, and
+  every change that wrote or removed a slot of it.
+- **ENG-121.** The history calls answer from committed changes only. They
+  count neither a write still in a transaction nor a write dropped as
+  unchanged (ENG-23). Asking for the last change that touched an instance is
+  refused with a key error for an instance with no committed change
+  (CORE-35), and the change before a given one is strictly before it. Where
+  the changes lie in more than one layer, which is the last and which comes
+  before another follow the order of ENG-122 (CORE-37).
+- **ENG-122.** The changes that touched any of a set of slots are given each
+  once (CORE-36): the handle's own, and those of each parent as far as the
+  view reads that parent (ENG-131). The changes of one layer are given oldest
+  first. A change of a parent is a change of the parent's layer and is named
+  so (ENG-130). How a child's changes and its parents' are ordered against
+  each other is an open decision of gyldan-core (CORE-36). The change that
+  made the built-in concepts (ENG-80) is not among them, and a slot of an
+  instance or a property the database has never held adds none.
+
+### Tests another repository runs
+
+- **ENG-140.** The random run of all the structures the engine uses,
+  together in one store, is supplied in a form another repository can run on
+  a store of its own. It is a typed test over worlds (TEST-2). A world names
+  a store that offers copied objects, and how a transaction on it is opened,
+  published, abandoned and held. With it this repository passes on the model
+  test of each structure (BPT-60, GROW-70, RADIX-50, TABLE-70), so that a
+  repository that uses the engine runs them all on a store of its own, as
+  gyldan-shared does on the store over segment files.
 
 ## Interface (proposed)
 
@@ -142,24 +613,42 @@ Namespace `gyldan::engine`.
 ```cpp
 template<class Traits>
 concept EngineTraits = requires {
-    typename Traits::store;          // meets store::CopyingStore
+    typename Traits::store;          // one unit's store (ENG-42); meets store::CopyingStore
     typename Traits::uuid_source;    // meets base::UuidSource
-    typename Traits::journal;        // meets ChangeJournal, below
+    typename Traits::journal;        // the same unit's journal; meets ChangeJournal, below
 };
 
-// Where a change's record goes, and the moment it becomes durable (ENG-30).
-class JournalMark;                   // what a journal says it has reached; opaque to the engine
+// Where a change's records go, and the moment it becomes durable (ENG-30).
+class JournalMark;                   // where a journal's durable changes end, and the identity of the last
+                                     // transaction committed there (ENG-33); opaque to the engine
+class RecordIdentity;                // names one change in a journal: the UUID of CORE-74 (ENG-36)
+enum class Durability { durable, not_durable, unknown };                    // ENG-37
 
+// What a journal is given for one change: its records in the order they were
+// made, and its commit body (ENG-11, ENG-20).
+struct ChangeRecords {
+    std::vector<core::RecordBytes> records;
+    core::RecordBytes commit_body;
+};
+
+// The journal of one unit.
 template<class Journal>
-concept ChangeJournal = requires(Journal& journal, const core::RecordBytes& record, LayerNumber layer) {
-    journal.begin(layer, record);
-    journal.add(layer, record);
-    journal.rollback(layer);
-    { journal.make_durable(layer, record) } -> std::same_as<JournalMark>;   // throws if it is not known to be
-    { journal.marks() } -> std::same_as<std::vector<JournalMark>>;          // ENG-33
+concept ChangeJournal = requires(Journal& journal, const Journal& observed, const core::RecordBytes& record,
+                                 const core::RecordBytes& commit_body, const ChangeRecords& change,
+                                 const RecordIdentity& identity) {
+    { observed.mark() } -> std::same_as<JournalMark>;                       // ENG-33: as it stands before the change's own end
+    { journal.new_identity() } -> std::same_as<RecordIdentity>;             // ENG-36: chosen before anything of the change is written
+    journal.begin(identity, record);                                        // a transaction's first record
+    journal.add(identity, record);                                          // one record, when its call is made (ENG-11)
+    journal.rollback(identity);                                             // also ends a transaction that changed nothing (ENG-26)
+    // A commit: ends what begin and add wrote.
+    { journal.make_durable(identity, commit_body) } -> std::same_as<Durability>;
+    // A change with no transaction (ENG-35) and a merge (ENG-95): its records, then its end.
+    { journal.make_durable(identity, change) } -> std::same_as<Durability>;
 };
 struct NoJournal;                    // meets ChangeJournal; writes nothing
 
+// The engine of one unit (ENG-42).
 template<EngineTraits Traits>
 class Engine {
 public:
@@ -167,57 +656,217 @@ public:
     using transaction = typename store::transaction;
     using published   = typename store::published;
 
-    // Reading (ENG-10): every call takes the state it reads and the view through it.
-    static core::ChangeNumber version(const published&, const View&);
-    static std::optional<core::Value> try_get(const published&, const View&, const core::Uuid& instance,
+    // What a read goes through (ENG-131): for the handle's own layer and for each
+    // layer above it up to the root, a published state of that unit and the change
+    // number the view reads it at. The storage above makes one from the units it holds.
+    class View;
+
+    // Reading (ENG-10): every call takes the view it reads through.
+    // What is read is checked; bytes that are not what they should be throw base::Damaged (ENG-14).
+    static core::Version version(const View&);                                          // ENG-131
+    static std::optional<core::Value> try_get(const View&, const core::Uuid& instance,
                                               std::string_view property, const core::Key&);
-    static core::InstanceCursor find(const published&, const View&, const core::Uuid& of_concept,
-                                     const core::Condition&);
+    static core::PropertyReading reading(const View&, const core::Uuid& instance,
+                                         std::string_view property);                    // ENG-115
+    static core::InstanceCursor find(const View&, const core::Uuid& of_concept, const core::Condition&);
     // ... one for each read of core::Handle
 
     // Building (ENG-11)
-    class OpenTransaction;           // the writes so far; private to the writer
-    OpenTransaction begin(const published&, const View&);
+    class OpenTransaction;           // the writes so far (ENG-27); private to the writer
+    OpenTransaction begin(const View&);                  // the view it keeps for its whole life (ENG-76)
     void set(OpenTransaction&, const core::Uuid& instance, std::string_view property,
-             const core::Key&, const core::Value&);
+             const core::Key&, const core::Value&);      // checks, then gives the journal the record
     // ... one for each write of core::Handle
-    Built build(OpenTransaction&&);  // the record, and hints for applying (ENG-22)
+    // The same reads through an open transaction: its own writes first, then the
+    // view it started on (ENG-76, ENG-77).
+    std::optional<core::Value> try_get(const OpenTransaction&, const core::Uuid& instance,
+                                       std::string_view property, const core::Key&) const;
+    // ... one for each read of core::Handle
+    Built build(OpenTransaction&&);  // the commit body (ENG-23), and hints for applying (ENG-22)
 
     // Applying (ENG-12, ENG-20)
-    static Applied apply(transaction&, const core::RecordBytes& record, const Hints* hints = nullptr);
+    static Applied apply(transaction&, const ChangeRecords&, const Hints* hints = nullptr);
 
     // A commit, in the order of ENG-30. `publish` is supplied by the database above.
     template<class Publish>
     Committed commit(OpenTransaction&&, Publish&& publish);
+
+    // Handles (ENG-80 to ENG-87). Each is a change of this engine's unit that takes
+    // no change number (ENG-35), published as a commit is. The caller gives the
+    // UUID of the handle to be made (ENG-87).
+    template<class Publish>
+    core::Uuid root(const core::Uuid& handle, std::string_view name,
+                    Publish&& publish);     // this unit is the root's; makes it, under `handle` and with the built-ins, the first time
+    template<class Publish>
+    ChildMade create_child(const View& parent, const core::Uuid& child, core::HandleMode,
+                           Publish&& publish);                      // this unit is the parent's
+    template<class Publish>
+    Closing close(const View&, Publish&& publish);                  // closed, already_closed
+
+    // Merge (ENG-90 to ENG-95): one change of this engine's unit, the parent's,
+    // read from a view of the child.
+    template<class Publish>
+    Committed merge(const View& child, const MergeSelection&, Publish&& publish);
 };
 
-struct Built     { core::RecordBytes record; Hints hints; Changes changes; };   // Changes: something, nothing
-struct Applied   { core::ChangeNumber change; };
-struct Committed { core::ChangeNumber change; Publication publication; };       // published, nothing_to_publish
+struct Built     { core::RecordBytes commit_body; Hints hints; Changes changes; };   // Changes: something, nothing
+struct Applied   { std::optional<core::ChangeNumber> change; };                     // empty for a change that takes none (ENG-35)
+struct Committed { core::ChangeNumber change; Publication publication; };           // published, nothing_to_publish
+struct ChildMade { core::Uuid child; core::Version made_at; };                      // what the child's own unit starts from (ENG-45)
+
+class MergeSelection {               // every slot the child holds and every instance it created, or the slots named
+public:
+    static MergeSelection everything();
+    static MergeSelection of(std::vector<core::PropertyRef> slots);
+};
 ```
 
-`View` names a layer and, if the handle is fixed, the change it is fixed at.
-`LayerNumber` is a typed number of this repository.
+`core::Version` is gyldan-core's type for a view's version: one change
+number for each layer from the handle to the root (ENG-131). A
+`core::ChangeNumber` above is always a number of this engine's own layer.
 
-The classes that implement `core::Storage` and `core::Handle` over an engine
-are supplied here as templates over the traits, for gyldan-memory and
-gyldan-shared to instantiate.
+An engine is made for one unit, over that unit's store and journal. The
+classes that implement `core::Storage` and `core::Handle` over engines are
+supplied here as templates over the traits, for gyldan-memory and
+gyldan-shared to instantiate. A storage holds one engine for each unit it has
+opened, and makes each view from the published states of the units the
+handle reads. It asks the database above for a unit's store and journal
+when a child is made or a unit is first used, and for the UUID of a handle
+it is about to make (ENG-87). These classes take no lock, as the engine
+takes none (ENG-3): a storage asks the database above to take a unit's
+writer's lock before a change and to give it up after, and the database
+above takes it. After a commit of unknown outcome in any unit a storage
+refuses changes in all of them (ENG-32).
 
 ## Tests required
 
-- The conformance suite of gyldan-core, run on the plain store of
-  gyldan-store and on heap segments.
+- The conformance suite of gyldan-core is not run here. It is run by
+  gyldan-memory, which is this engine on heap segments, and by
+  gyldan-shared. The tests below are the engine's own, on the store of
+  gyldan-generations in heap segments.
 - ENG-20 and ENG-21: for a long random run, the store built by committing and
-  the store built by applying the same records afterwards are byte for byte
-  the same.
+  the store built by applying the same records and commit bodies afterwards
+  are byte for byte the same.
+- ENG-11 and ENG-23: each call that changes something gives the journal one
+  record when it is made, and a refused call gives none; a slot written
+  several times in one transaction; the commit body names the writes that
+  changed nothing, and a replay of the records drops exactly those.
 - ENG-22: applying with hints, without hints and with wrong hints gives the
   same result.
-- ENG-30 to ENG-32: a journal that fails, and one that does not know, at
-  every point of a commit.
+- ENG-15: after a change that is abandoned, and after one that is not made
+  durable, the next change finds the object table as it was last published.
+- ENG-30 to ENG-32 and ENG-37: a journal that fails, and one that does not
+  know, at every point of a commit. After an unknown outcome in one unit,
+  every unit of the storage refuses changes.
+- ENG-34: after a commit the journal refuses, and after a build that fails,
+  the published state and the version are as before, the transaction is
+  over, the journal holds nothing committed of it, the next change takes
+  the same change number or child label, and the same writes made again
+  commit.
+- ENG-35: making a child and closing a handle each publish one state and pass
+  the journal once, and leave every version as it was. Closing again
+  publishes nothing. Making the root publishes the root with the built-ins,
+  and the root's journal then holds the root's record and the creation of
+  the built-ins before anything else (ENG-80).
+- ENG-80: a replay makes the built-ins from the records and from nothing
+  else: applying records that lack one built-in gives a database without it.
+- ENG-33 and ENG-36: the mark and the identity each published state
+  records, against a journal that records what it was asked.
+- ENG-24 to ENG-26: a transaction that writes the value already there, one
+  that writes a value and the old one back, and one that writes an integer
+  over an equal float; the first two publish nothing and leave no committed
+  record.
+- ENG-13: an engine started again on the same store reads everything as
+  before and carries on; a counting source of UUIDs that starts again gives
+  no UUID twice (ENG-111).
+- ENG-14: each kind of damaged bytes provoked and refused by name.
+- Change numbers and versions (ENG-130 to ENG-133): a child and its parent
+  each reach the same change number with unrelated changes; transactions on
+  two handles commit in either order and each takes the next number of its
+  own layer; the version of a view of a root, an overlay, a copy-on-write
+  child and an overlay of an overlay; the base each change records, with a
+  root that moved on between a parent's last change and its child's; a
+  handle fixed at a change of its own layer reads each parent at that
+  change's base, after the parents have changed; an engine started again
+  reads the same bases.
+- Transactions: an overlay's transaction during which its parent commits
+  (ENG-76); what the holder of a transaction, its child and the same handle
+  fixed at its version each read (ENG-77); transactions open on two handles
+  at once (ENG-75); each refusal of ENG-78; a refused write leaves the
+  transaction as it was (ENG-79).
+- Handles: the built-ins in a new root (ENG-80); the root's name (ENG-81);
+  child labels, handle UUIDs and the order of children, also after the engine
+  is started again and after a child that could not be made (ENG-82,
+  ENG-87); fixing at a number the layer has not reached refused, and the
+  version a fixed handle reports (ENG-83); each rule of closing (ENG-84); a
+  child refused of a closed and of a fixed parent (ENG-85); what a
+  copy-on-write child and a fixed handle can and cannot see (ENG-86).
+- Store properties: history, the open transaction, a new child, a merge
+  (ENG-46).
+- Removal: in the handle, through a child, at an earlier change, and of a
+  slot with no value (ENG-47).
+- Checks: each refusal of ENG-50 and ENG-53 to ENG-55, and of ENG-100 to
+  ENG-105; a reference to an instance of the target concept and of a concept
+  that extends it accepted (ENG-55); a concept, its properties and its
+  instances written in one transaction; a missing value read with a default
+  defined (ENG-56).
+- The schema as data (ENG-106): a concept's definitions read at an earlier
+  version and through a child that changed them, and found in the records
+  as ordinary creations and writes.
+- Instances, values and keys: each refusal of ENG-110, with nothing left
+  behind; keys of every kind in order, with removed and staged entries
+  (ENG-113); the keys 1, 1.0, true and `1` as four entries, and an integer
+  key made in each way as one (ENG-117); a list shortened by removals, and
+  an item put into its middle (ENG-118); every kind of value of ENG-114,
+  through a commit and through a held published state; a value read with
+  its definition (ENG-115); a value larger than a segment of the configured
+  size, and one too large to store (ENG-116).
+- Queries: numbers of every mix compared (ENG-64); each refusal of ENG-65;
+  missing values, negation and any entry (ENG-66); a cursor read while
+  commits are made (ENG-67); ranges over each kind, with and without bounds
+  (ENG-68); the order of a listing across inheriting concepts and the open
+  transaction (ENG-44); an instance held by a child and its parent after a
+  merge yielded once (ENG-60); every query's answer checked against reading
+  each instance through the handle (ENG-61).
+- Merge: what is copied, created and brought (ENG-90, ENG-91); the parent's
+  next change number taken, and no number of the child's in the parent
+  (ENG-90); the child unchanged (ENG-92); each refusal (ENG-93); a second
+  merge of everything (ENG-94); the records of a merge, the merge record
+  first, and their replay, with an instance created in two layers (ENG-95).
+- History: ENG-120 to ENG-122, with dropped writes, staged writes and a
+  parent's changes.
+- ENG-27, ENG-28 and ENG-48, by inspection of what a run produced and by
+  counting: an open transaction holds an entry for each slot it wrote and no
+  other; every record of a random run names instances and handles by UUID
+  and properties by name; a read of one property of an instance with many
+  properties asks the store for no more than the same read of an instance
+  with one.
 - A long random run across layers, children of both modes and merges, against
-  a small model.
-- Each cost requirement, by counting the store's operations in the test
-  store.
+  a small model. The run fails unless it did every kind of step: a commit,
+  an empty commit, a rollback, transactions open on two handles at once, a
+  creation, a removal, a refused write, a child of each mode, a merge of
+  everything, a merge of named properties, an empty merge and a close.
+- In that run the published state of every change is held, and every earlier
+  reading is read again through it and through the handle fixed at its
+  change, during the run and after the engine is started again on the same
+  store. No earlier view changes.
+- Size: enough instances, slots and commits to split the trees, grow the
+  lists past their first chunks and fill more than one segment; then every
+  value, key list and history is read back, through held published states
+  and after the engine is started again.
+- All the structures the engine uses, together in one store, under a random
+  workload in which some transactions are built and abandoned. Every open
+  and every published state is checked against a model that follows from
+  the seed alone. This is the run of ENG-140, in a world this repository
+  supplies for the store of gyldan-generations in heap segments.
+- The model test of each structure the engine uses (the B+ tree, the lists
+  and histories, the radix map and the object table: BPT-60, GROW-70,
+  RADIX-50 and TABLE-70), run again in a world this repository supplies for
+  the store of gyldan-generations in heap segments. This is the first
+  repository that has both the structures and that store.
+- Each cost requirement, by counting what the engine asks of its store. In
+  the first build the count is taken on the store of gyldan-generations in
+  heap segments, through a counting form of the store that the tests supply.
 - *Later.* Queries with and without an index give the same instances.
 
 ## Out of scope
@@ -226,6 +875,10 @@ gyldan-shared to instantiate.
   [gyldan-shared](../../gyldan-shared/dev-docs/REQUIREMENTS.md).
 - Choosing which index a query uses when there are several.
 - Reclaiming space.
+- Applying a definition's `default`, and insisting on a value for a
+  `required` property (ENG-56): the callers above.
+- Keeping values that were read, and making objects from them (ENG-48): the
+  layer above.
 
 ## Deferred
 
@@ -235,11 +888,21 @@ undoing what is built first.
 - **Migrations:** ENG-51 and ENG-52. In the first build a change to a
   concept's definition is not checked against the instances that exist. The
   read path is designed so that reading an instance through a migration can
-  be added to it.
+  be added to it. When they are added, a migration never changes a committed
+  value: a conversion is a new entry at a later change, or is evaluated on a
+  read and not stored (ENG-40). What a migration writes, it writes in the
+  transaction that is open when it runs; the engine starts, commits and
+  rolls back none on its account.
 - **Indexes:** ENG-62 and ENG-63. In the first build every query evaluates
-  its condition for each instance of the concept.
+  its condition for each instance of the concept. When they are added, an
+  index changes what a query costs and never what it answers, and whether a
+  property is indexed is a value of its definition, written and recorded
+  like any other value (ENG-106).
 - **Using gyldan-store alone.** In the first build the engine also uses
   gyldan-generations, for its roots.
+- **Tests on the plain store and the test store of gyldan-store.** They
+  follow from using gyldan-store alone. In the first build the engine's
+  tests run on the store of gyldan-generations in heap segments.
 
 Decisions that go with them, to be made then:
 
@@ -248,10 +911,52 @@ Decisions that go with them, to be made then:
   offers named roots (deferred in gyldan-store).
 - **What an index means** for a handle fixed at an earlier change, for a
   child layer, and for values read through a migration.
+- **Which part of an index key names an instance,** and with it the part for
+  a reference with no target (KEY-30 and KEY-27 of gyldan-key-encoding).
 - **How the evaluator of ENG-52 is supplied** so that the engine still names
   no language. See gyldan-python, where a migration is declared as
   expressions over the old instance.
 
 ## Open decisions
 
-None.
+1. **Keeping instance UUIDs apart across units** (ENG-111). A unit's engine
+   reads its own unit and its parents (ENG-42). It cannot see an instance
+   that only a child or a sibling holds, and a merge treats one UUID in two
+   layers as one instance (ENG-91). The options:
+   - the storage over the engines checks a new UUID against every unit of
+     the database. That reads units the handle does not read through, on
+     every creation, and still cannot see a transaction open on another
+     handle in another process;
+   - each engine checks only what ENG-111 gives as its own part, and the
+     source of UUIDs answers for the rest. A source that can repeat, such as
+     a counting source that starts again, must then be started past what
+     every unit of the database holds.
+2. **Whether a merge is checked.** This is an open decision of gyldan-core,
+   seen from here. The writes a merge makes in the parent are either applied
+   as they are, or checked against the parent's schema as a direct write is
+   (ENG-50). Applied as they are, a merge can leave the parent in a state a
+   direct write would be refused: two concepts of one name, or two
+   definitions under one name. Checked, a merge can be refused, and it must
+   be said whether it is then refused whole.
+3. **Creation order across handles** (ENG-44, ENG-112). This is an open
+   decision of gyldan-core (where a listing puts instances of a child and of
+   its parents), seen from here. Two things are open:
+   - where a listing puts the instances of a handle's parents. Either it
+     takes the handles in turn: the handle's own instances, then each
+     parent's up the chain, with an instance that a child and its parent
+     both hold after a merge yielded once, at the child's place. Or it
+     follows one order of creation across the handles;
+   - which place an instance takes that a merge creates in the parent.
+     Either the place it had in the child, so that it can stand before
+     instances the parent created later; that needs places to be handed out
+     across units whose writers commit at the same time (ENG-42), though
+     they share no counter of changes (ENG-130). Or the next places in the
+     parent, in the order the instances had in the child.
+4. **Whether the engine holds a reference to the definition's target
+   concept** (ENG-55, CORE-89). This is an open decision of gyldan-core,
+   seen from here. Either a
+   write of a reference to an instance that is not of the target concept, or
+   of a concept that extends it, is refused by the engine with a value
+   error. Or the engine checks only that the instance can be seen, and the
+   target concept is checked by the layer above, where objects are made from
+   concepts (gyldan-python).
