@@ -62,8 +62,9 @@ own changes. A **view** and its **version** are defined in ENG-131.
 - **ENG-12.** **Applying** a change: taking a published state and the records
   of one change, with its commit body, and producing the next state, by
   copy-on-write in the store.
-- **ENG-13.** Everything committed is in the store. Only open transactions,
-  and what the engine keeps to save itself work, are in process memory. So an
+- **ENG-13.** Everything committed is in the store. Open transactions,
+  retained stale read views (ENG-38), and what the engine keeps to save
+  itself work are in process memory. So an
   engine started on a store that already holds a database reads the same
   handles, children, closed marks, values and history, and carries on from
   it: each handle's change numbers, the child labels and the creation order
@@ -132,10 +133,12 @@ own changes. A **view** and its **version** are defined in ENG-131.
   the two steps it cannot do itself.
 - **ENG-31.** If making it durable fails, the state is not published.
 - **ENG-32.** If the outcome of making it durable is not known, the engine
-  publishes nothing and refuses every later change of its unit. The storage
+  publishes nothing. A commit I/O failure, including one known not to have
+  committed, or an unknown commit outcome permanently makes the existing
+  storage session and its handles stale (CORE-13, CORE-143). The storage
   built over the engines of a database, which this repository supplies (see
-  the interface), then refuses every later change in every unit until the
-  database is opened again (CORE-13).
+  the interface), refuses further changes in every unit. Recovery uses a
+  fresh session; it never makes the stale session writable again (ENG-38).
 - **ENG-33.** Each published state of a unit records where the unit's journal
   stood before the state's own change was made durable, as a mark the journal
   gave it: where the journal's durable changes ended, and the identity of the
@@ -150,8 +153,13 @@ own changes. A **view** and its **version** are defined in ENG-131.
   were, and its transaction is over. If the build failed, the journal was
   given nothing to make durable, and what the transaction began there is
   ended as a rollback. The change number it would have taken, or the label of
-  the child it would have made, is free and goes to the next change, and the
-  same writes made again in a new transaction commit.
+  the child it would have made, remains available. A retry starts a new
+  transaction with a fresh transaction UUID; it takes that same change
+  number only if no intervening numbered change has consumed it. Handle
+  change numbers are local, independent of the parent's numbers. After a
+  commit I/O failure the retry must use a fresh session (ENG-32, ENG-38).
+  An I/O error alone does not prove non-commit; uncertain outcomes require
+  the per-handle lookup of CORE-141 before deciding that the number is free.
 - **ENG-35.** Making the root handle, making a child and closing a handle are
   each a change of their own: built, made durable and published in the order
   of ENG-30, with a record of their own in the journal (CORE-65). The record
@@ -169,8 +177,37 @@ own changes. A **view** and its **version** are defined in ENG-131.
   it was asked to make durable: it is durable; it is known not to be; or the
   outcome is not known. It answers "known not to be" only when no later
   reading of the journal can find the change committed; every other failure
-  is "not known". After the second answer the engine carries on and accepts
-  later changes (ENG-31, ENG-34). After the third, ENG-32 holds.
+  is "not known". The failure cause is also preserved: a definite refusal
+  without a commit I/O failure permits later changes (ENG-31, ENG-34), but
+  a commit I/O failure makes the session stale even when non-commit is
+  certain. An unknown outcome also makes it stale (ENG-32).
+- **ENG-38.** On the failure transition of ENG-32, existing handles and
+  concept instances in the C++ API retain their readable state with the
+  same semantics as Python objects (CORE-143). The engine retains each
+  captured base view and pending logical changes as a read-only view; it
+  neither discards the edits nor claims they were published or durable.
+  Reads include properties, collections, references and schema that were
+  not read before the failure. Retention is not limited to cached values.
+  No new public handle opening, in-place reopen, transaction start or
+  mutation is permitted through the stale session; each refuses with the
+  named failed-state error. The proposed reason is `stale_after_io_failure`.
+  Fresh-session recovery, rebuild and later allocation reuse must not
+  invalidate or silently rebind these retained reads. Retained state must
+  not depend on candidate persistent allocations that cleanup can reuse.
+  The assembly releases writer and writable-open capabilities once failure
+  cleanup permits, retaining only ownership needed by these reads; the
+  engine takes no locks itself. Existing explicit-close, destruction and
+  fork rules still apply. Ordinary validation/build rejection or a read
+  I/O error does not by itself invoke this commit-failure transition.
+- **ENG-39.** While the assembly rebuilds a handle's current working state,
+  the engine facade exposes neither its candidate roots nor intermediate
+  replay states as current. A current read or transaction start is available
+  only after the rebuild has completed, its final handle-local change number
+  is known and the completed state is published. The assembly owns the
+  rebuild barrier and its waiting or named-refusal behavior; the engine adds
+  no filesystem or lock dependency. Previously retained immutable views,
+  including the stale views of ENG-38, remain readable and are not presented
+  as the handle's current rebuilding state.
 
 ### How the model is kept
 
@@ -336,6 +373,30 @@ own changes. A **view** and its **version** are defined in ENG-131.
   (ENG-64), text by code point, and false before true. A null, a reference,
   NaN and a value of another type than the bounds are outside every range,
   also a range with no bounds.
+- **ENG-69.** The C++ listing/query API supplies results from which the
+  object layer can construct instances of their actual concepts directly
+  (CORE-122). Each result supplies its instance UUID, actual concept identity,
+  captured query view and all class/schema metadata required for construction,
+  without follow-up identification or schema reads for each result. This
+  includes derived actual concepts, inherited definitions and the finite
+  schema relationships needed to build their classes. Metadata is complete
+  before the result is exposed; recursive type relationships are represented
+  by identities, not recursive loading of referenced instance properties.
+  The query owns and may deduplicate these descriptors across its results.
+  Result membership and metadata remain bound to the query's captured state,
+  including pending values and creations when it starts in a transaction.
+  Class-construction metadata separately identifies its permitted schema
+  view and stamp: inside a transaction that is the starting committed schema,
+  not schema edits staged afterwards. A concept unavailable in that schema
+  is reported explicitly, so the object's required refusal can occur without
+  another lookup. It is neither silently filtered out nor materialized from
+  the wrong schema.
+  Engine evaluates the query; Python performs no result filtering or query
+  evaluation. Result metadata does not rebind an existing object to a new
+  handle or change its normal subsequent-read behavior. Supplying these
+  results neither gathers every property of each instance (CORE-19) nor
+  creates a second persistent schema database (ENG-106). Exact row, graph,
+  descriptor-reference and view-accessor types remain core-owned proposals.
 
 ### Cost
 
@@ -434,7 +495,24 @@ own changes. A **view** and its **version** are defined in ENG-131.
   makes the handle: the calls that make the root handle and a child handle
   take it. The engine draws no handle's UUID from its source of UUIDs. The
   UUID is kept in the store. A replay takes it from the record that made the
-  handle.
+  handle. The logical database UUID identifies the database, independently
+  of its directory; each handle has its own handle UUID. The root handle's
+  UUID is permitted to equal the database UUID. This equality does not
+  identify two copied directories as one runtime instance (CORE-28).
+- **ENG-88.** A handle's direct parents are represented as a list in runtime
+  state, stored handle metadata and core lifecycle records. A root has an
+  empty list; a child created by the first-build single-parent API has
+  exactly one entry, its direct parent's handle UUID. The list is distinct
+  from a captured `Version`, which names the full ancestry and its change
+  numbers, and from the multiple inheritance of concepts (ENG-100).
+  Every direct parent belongs to the same logical database. Self-parenting
+  and indirect ancestry cycles are refused before publication, and the
+  same validation applies when loading stored metadata or applying replay.
+  A list with several direct parents is outside the first build and is
+  refused with a named unsupported-feature reason; it is never silently
+  reduced to one parent. Multiple-parent handle inheritance, including its
+  read, query and merge precedence, remains deferred. Existing single-parent
+  operations and full-ancestor view capture retain their current semantics.
 
 ### Merge
 
@@ -548,7 +626,9 @@ own changes. A **view** and its **version** are defined in ENG-131.
   and the smallest denormal; an integer of any size; a boolean; a null; a
   reference; and a null reference, which keeps its reference type and is
   not a null. This holds through a commit and through every published state
-  held since.
+  held since for every value successfully stored. These logical value forms
+  impose no additional fixed length or numeric precision cap; physical
+  storage acceptance is bounded by ENG-116.
 - **ENG-115.** Reading a value together with its definition (CORE-7) reads
   both in one state. The definition is found through inherited definitions
   (ENG-103) and is returned with its UUID, its `required` and its `default`;
@@ -557,9 +637,19 @@ own changes. A **view** and its **version** are defined in ENG-131.
   concept.
 - **ENG-116.** A value too large for the store to hold is refused with a
   value error that names the limit, and no part of its transaction is
-  published. The limit is the largest allocation gyldan-generations makes
-  (GEN-37): a value that does not fit in a segment of the configured size is
-  given a segment of its own.
+  published. In the first build each tier uses one configured fixed segment
+  capacity. Its storage limit is derived from gyldan-generations' advertised
+  uniform allocation payload maximum (GEN-37), accounting also for the
+  engine's stored-value representation. That provider maximum already
+  accounts for segment headers, allocation metadata and every supported
+  alignment; engine neither assumes the whole segment is available nor
+  selects an additional numeric or fractional cap. Check the required size
+  and arithmetic overflow before requesting an allocation. An allocation
+  above the provider maximum is refused as `too_large` before it changes
+  marks, used extents, roots or segment state, or creates a segment.
+  Automatic larger segments for oversized values are deferred. Transactions
+  may still span many same-capacity segments through individually fitting
+  allocations. See [Deferred storage features](../../dev-docs/DEFERRED_STORAGE_FEATURES.md).
 - **ENG-117.** A key is nothing, a position, an integer of any size, text, a
   boolean or a float (CORE-50). Keys of different kinds are different slots:
   the integer 1, the float 1.0, true and the text `1` under one property are
@@ -623,6 +713,9 @@ class JournalMark;                   // where a journal's durable changes end, a
                                      // transaction committed there (ENG-33); opaque to the engine
 class RecordIdentity;                // names one change in a journal: the UUID of CORE-74 (ENG-36)
 enum class Durability { durable, not_durable, unknown };                    // ENG-37
+// The journal adapter also preserves the failure cause. A commit I/O error
+// makes the session stale even when its result is not_durable (ENG-32, ENG-38).
+// Exact result/error spelling is proposed; the enum alone is not sufficient.
 
 // What a journal is given for one change: its records in the order they were
 // made, and its commit body (ENG-11, ENG-20).
@@ -668,6 +761,8 @@ public:
                                               std::string_view property, const core::Key&);
     static core::PropertyReading reading(const View&, const core::Uuid& instance,
                                          std::string_view property);                    // ENG-115
+    // Cursor results include actual-concept and class-schema metadata with
+    // distinct query and class-schema views (ENG-69, CORE-122), not UUIDs alone.
     static core::InstanceCursor find(const View&, const core::Uuid& of_concept, const core::Condition&);
     // ... one for each read of core::Handle
 
@@ -691,7 +786,7 @@ public:
     template<class Publish>
     Committed commit(OpenTransaction&&, Publish&& publish);
 
-    // Handles (ENG-80 to ENG-87). Each is a change of this engine's unit that takes
+    // Handles (ENG-80 to ENG-88). Each is a change of this engine's unit that takes
     // no change number (ENG-35), published as a commit is. The caller gives the
     // UUID of the handle to be made (ENG-87).
     template<class Publish>
@@ -699,7 +794,7 @@ public:
                     Publish&& publish);     // this unit is the root's; makes it, under `handle` and with the built-ins, the first time
     template<class Publish>
     ChildMade create_child(const View& parent, const core::Uuid& child, core::HandleMode,
-                           Publish&& publish);                      // this unit is the parent's
+                           Publish&& publish);                      // this unit is the parent's; records one direct parent (ENG-88)
     template<class Publish>
     Closing close(const View&, Publish&& publish);                  // closed, already_closed
 
@@ -735,8 +830,10 @@ when a child is made or a unit is first used, and for the UUID of a handle
 it is about to make (ENG-87). These classes take no lock, as the engine
 takes none (ENG-3): a storage asks the database above to take a unit's
 writer's lock before a change and to give it up after, and the database
-above takes it. After a commit of unknown outcome in any unit a storage
-refuses changes in all of them (ENG-32).
+above takes it. A transaction on a handle and the transaction recorded by
+that handle's journal are the same transaction. After a commit I/O failure
+or unknown outcome in any unit, the storage permanently refuses changes
+in all of them while retaining readable stale views (ENG-32, ENG-38).
 
 ## Tests required
 
@@ -756,13 +853,30 @@ refuses changes in all of them (ENG-32).
 - ENG-15: after a change that is abandoned, and after one that is not made
   durable, the next change finds the object table as it was last published.
 - ENG-30 to ENG-32 and ENG-37: a journal that fails, and one that does not
-  know, at every point of a commit. After an unknown outcome in one unit,
-  every unit of the storage refuses changes.
-- ENG-34: after a commit the journal refuses, and after a build that fails,
+  know, at every point of a commit. After a commit I/O failure or unknown
+  outcome in one unit, every unit of the session permanently refuses changes.
+  A known non-I/O refusal does not stale the session.
+- ENG-34: after a known non-I/O refusal, and after a build that fails,
   the published state and the version are as before, the transaction is
   over, the journal holds nothing committed of it, the next change takes
-  the same change number or child label, and the same writes made again
-  commit.
+  the same available change number or child label, and the same writes made
+  again commit with a new transaction UUID. After a confirmed non-commit
+  caused by I/O failure, retry in a fresh session; an intervening numbered
+  change consumes the previously available number.
+- ENG-38: retain C++ concept instances, handles and pending edits after both
+  definite commit I/O failure and unknown outcome. Read previously unread
+  scalars, collections, reference targets and schema, plus pending creations
+  and removals. Verify all writes, transaction starts and public handle opens
+  refuse with the failed-state reason. A fresh session recovers, rebuilds and
+  reuses candidate allocations without changing stale reads or reviving old
+  objects. Fake owner capabilities verify failure cleanup releases writing
+  authority while read ownership remains; explicit close and fork behavior
+  stay unchanged.
+- ENG-39: pause a fake assembly at intermediate replay states. Current reads
+  and transaction starts cannot observe or use them. After completion and
+  publication they see the final handle-local change; previously retained
+  snapshots remain readable throughout and never rebind to the rebuilding
+  state.
 - ENG-35: making a child and closing a handle each publish one state and pass
   the journal once, and leave every version as it was. Closing again
   publishes nothing. Making the root publishes the root with the built-ins,
@@ -770,6 +884,13 @@ refuses changes in all of them (ENG-32).
   the built-ins before anything else (ENG-80).
 - ENG-80: a replay makes the built-ins from the records and from nothing
   else: applying records that lack one built-in gives a database without it.
+- ENG-87 and ENG-88: round-trip a root with no direct parents and a child
+  with one, including a root whose handle UUID equals its database UUID.
+  A child's one direct parent remains distinct from a full captured version
+  containing several ancestors. Creation, metadata load and replay refuse
+  foreign-database parents, self-parenting, indirect cycles and unsupported
+  multiple-parent handles before publishing any state. Concept multiple
+  inheritance remains supported under its separate rules.
 - ENG-33 and ENG-36: the mark and the identity each published state
   records, against a journal that records what it was asked.
 - ENG-24 to ENG-26: a transaction that writes the value already there, one
@@ -819,8 +940,13 @@ refuses changes in all of them (ENG-32).
   key made in each way as one (ENG-117); a list shortened by removals, and
   an item put into its middle (ENG-118); every kind of value of ENG-114,
   through a commit and through a held published state; a value read with
-  its definition (ENG-115); a value larger than a segment of the configured
-  size, and one too large to store (ENG-116).
+  its definition (ENG-115); a largest fitting value for the configured
+  provider maximum and engine representation; and one too large to store
+  (ENG-116), refused without mark, used-extent, root or segment changes from
+  that allocation and without partial publication. Exercise every supported
+  alignment against the uniform provider maximum, overflow in size
+  calculation, and a transaction whose individually fitting values cross
+  several same-capacity segments. Larger-segment success is deferred.
 - Queries: numbers of every mix compared (ENG-64); each refusal of ENG-65;
   missing values, negation and any entry (ENG-66); a cursor read while
   commits are made (ENG-67); ranges over each kind, with and without bounds
@@ -828,6 +954,18 @@ refuses changes in all of them (ENG-32).
   transaction (ENG-44); an instance held by a child and its parent after a
   merge yielded once (ENG-60); every query's answer checked against reading
   each instance through the handle (ENG-61).
+- ENG-69: a base-concept query yields derived instances with their actual
+  concept identities and complete class-construction metadata. Count boundary
+  calls to prove wrapping requires no per-result identification/schema reads.
+  Exercise cold and valid/stale cached classes, inherited definitions,
+  recursive type links and metadata needed for reference defaults, without
+  reading every property of any result or referenced target. Repeated actual
+  concepts share query-owned descriptors. Query membership/metadata remain
+  stable after later writes, commit or rollback; pending values participate
+  in matching while class metadata uses the transaction's starting committed
+  schema. An uncommitted actual concept is reported for the required
+  materialization refusal without hiding the match or performing another read.
+  Result metadata preserves the owning object handle's identity/read rules.
 - Merge: what is copied, created and brought (ENG-90, ENG-91); the parent's
   next change number taken, and no number of the child's in the parent
   (ENG-90); the child unchanged (ENG-92); each refusal (ENG-93); a second
@@ -885,6 +1023,17 @@ refuses changes in all of them (ENG-32).
 Not in the first build. Each is an addition that can be made later without
 undoing what is built first.
 
+- **Automatic larger segments and sealed-tail trimming.** ENG-116 follows
+  the provider's configured first-build maximum instead of requiring a
+  larger segment for one value. Sealed files retain their full physical
+  length; no engine acceptance check requires tail trimming. The future
+  constraints are kept in
+  [Deferred storage features](../../dev-docs/DEFERRED_STORAGE_FEATURES.md).
+  This defers neither multi-segment transactions nor publication-time sealing.
+- **Multiple-parent handle inheritance:** ENG-88. Direct parents have a list
+  representation now, but the first build supports only roots and children
+  with one direct parent. Multiple-parent read, query and merge precedence
+  need a later contract; concept multiple inheritance is separate.
 - **Migrations:** ENG-51 and ENG-52. In the first build a change to a
   concept's definition is not checked against the instances that exist. The
   read path is designed so that reading an instance through a migration can
@@ -897,7 +1046,13 @@ undoing what is built first.
   its condition for each instance of the concept. When they are added, an
   index changes what a query costs and never what it answers, and whether a
   property is indexed is a value of its definition, written and recorded
-  like any other value (ENG-106).
+  like any other value (ENG-106). Scan queries satisfy the first alpha.
+  Query indexing is a near-term post-alpha priority and is expected to be
+  needed for product release; this is a roadmap expectation, not a newly
+  approved hard release gate. A per-concept instance B+ tree or other instance
+  index is undecided and optional for alpha. This deferral does not remove the
+  B+ tree library or required ordered slot/history structures from the first
+  build. The query/result API remains stable as execution gains indexes.
 - **Using gyldan-store alone.** In the first build the engine also uses
   gyldan-generations, for its roots.
 - **Tests on the plain store and the test store of gyldan-store.** They

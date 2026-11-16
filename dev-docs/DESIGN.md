@@ -1,725 +1,767 @@
 # gyldan-engine design
 
-Status: 16 November 2026. First-build implementation design. No code, runtime
-tests or performance results are claimed. [Requirements](REQUIREMENTS.md)
-remain authoritative; exact API names and the local choices below are proposed
-design details. The unresolved sealing requirement conflict remains a native
-integration gate, not a claimed implementation achievement.
+Status: 16 November 2026. Reconciled against the current
+[requirements](REQUIREMENTS.md). This is a documentation design, not an
+implementation or a report of passing runtime tests. Requirements govern;
+proposed type names and local layouts below do not amend them.
 
 ## Responsibility and scope
 
-The engine implements the model once: read a captured state, build a logical
-transaction privately, and apply its normalized records to produce a new state.
-It supplies templated implementations behind core's abstract storage/handle
-interface. Both native databases instantiate this same code. It contains no
-file, process, clock, random generator, lock primitive, Python object or YIDL
-operation. A caller holding writer permission supplies that authority; the
-engine does not acquire it.
+Engine implements the model for both native database assemblies: read a
+captured view, build a transaction, and apply its records to a store. Its
+templated implementations sit behind core's Storage and Handle interfaces.
+Engine knows no files, processes, clocks, operating-system locks, Python
+objects or YIDL. Shared owns recovery and file coordination; memory supplies
+heap-backed collaborators.
 
-Direct production dependencies and their owned contracts are:
-
-| Provider | Consumed contract |
-| --- | --- |
-| [core](../../gyldan-core/dev-docs/DESIGN.md) | Model values/keys, conditions, errors, bootstrap manifest, logical codec, read/history identities and conformance. |
-| [store](../../gyldan-store/dev-docs/REQUIREMENTS.md) | AllocationStore/CopyingStore, transaction-aware access, stored-field schemas, prepared nonthrowing field installation. |
-| [generations](../../gyldan-generations/dev-docs/DESIGN.md) | Generation root slots, heap space, allocation-only binding, captured snapshots and before-visible publication hook. |
-| [object-table](../../gyldan-object-table/dev-docs/DESIGN.md) | AllocationStore to CopyingStore adapter; complete table state is stored with each engine root. |
-| [bplus-tree](../../gyldan-bplus-tree/dev-docs/DESIGN.md) | Byte-key and fixed-key ordered tables, caller-owned roots, scans and erase. |
-| [grow-list](../../gyldan-grow-list/dev-docs/DESIGN.md) | Fixed-size creation sequences and keyed append-only histories. |
-| [radix-map](../../gyldan-radix-map/dev-docs/DESIGN.md) | Dense directories, with explicit reference-valued storage policies. |
-| [key-encoding](../../gyldan-key-encoding/dev-docs/DESIGN.md) | Canonical ordered tuples, decoding and prefix/range bounds. |
-| [base](../../gyldan-base/dev-docs/DESIGN.md) | UUIDs/source contract, canonical fields/bytes, semantic quantities, stored-object rules and damage errors. |
-
-GoogleTest and gyldan-testing are test-only dependencies. The engine's build
-and include graph must have no path to files, catalog, mapped, journal, either
-database assembly, or Python. BigInt is consumed through core's public value
-contract; the engine does not introduce a separate bigint dependency.
-
-An implementing agent may change this member's headers, tests, fixtures,
-build metadata and developer documents when implementation is authorized.
-Provider changes are coordinated with their owners. This task writes only this
-design. See the [shared brief](../../dev-docs/DESIGN_BRIEF.md) and
+This task changes only this DESIGN.md. Requirements and dependencies are
+reference-only; source, build, infrastructure and workspace changes are
+outside the task. An eventual implementation needs its own authorized scope.
+See the [shared brief](../../dev-docs/DESIGN_BRIEF.md) and
 [dependency contracts](../../dev-docs/DEPENDENCY_CONTRACTS.md).
 
-Recovery, disk format membership, OS durability, lock acquisition and mapping
-lifetimes belong to the assemblies/providers. Query indexes, a planner,
-migrations, reclamation, journal compaction and a generic named-root addition
-to store remain outside the first build. Necessary ordered slot/dictionary
-tables below are primary storage, not the deferred property-query indexes.
-
-## Contracts and module boundaries
-
-The public template accepts one `Traits`. It supplies storage, UUID source,
-journal sink and owner capabilities, including captured unit views and a
-writer permit. All are substitutable; the engine never names the concrete
-mapped or heap database. `AssemblyTraits` is an engine-owned convenience
-builder that composes an allocation store with object-table and the engine
-layout, so memory/shared do not duplicate the adapter's internals.
-
-| Proposed header group | Responsibility |
+| Direct production provider | Contract used |
 | --- | --- |
-| `traits.h`, `layout.h` | Required collaborator operations, engine layout version, root slot count and assembly builder. |
-| `identity.h`, `stored_values.h` | Engine-owned dense numbers and address-free stored representations. |
-| `roots.h`, `directories.h` | Runtime/stored root bundle, intern dictionaries, slot/instance/value directories. |
-| `view.h`, `read.h` | Complete pinned ancestry, lookup precedence, raw reads and same-view PropertyContents/schema graph reads. |
-| `schema.h`, `conditions.h` | Definition/inheritance resolution, write validation and prepared query evaluation. |
-| `build.h` | Writer-private staged operations, atomic compound staging, cached facts, no-op normalization and record production. |
-| `apply.h` | The sole persistent mutation algorithm, used for both commit and replay. |
-| `commit.h` | Prepared journal ticket, fully built candidate, durability hook, publication and outcome state. |
-| `history.h`, `handles.h`, `merge.h` | Unit lifecycle, history provenance, resolved merge effects and core facades. |
-| `conformance/`, `tests/worlds.h` | Plain/checking root worlds, heap generation worlds, fake sinks and reference-model tests. |
+| [core](../../gyldan-core/dev-docs/REQUIREMENTS.md) | Model API, values/keys, versions, conditions, errors, generated record codec and semantic conformance. |
+| [store](../../gyldan-store/dev-docs/REQUIREMENTS.md) | Transaction-aware allocation/copying, stored references, held values and checked access. |
+| [generations](../../gyldan-generations/dev-docs/REQUIREMENTS.md) | First-build roots, heap segment spaces, immutable generations and publication. |
+| [object-table](../../gyldan-object-table/dev-docs/REQUIREMENTS.md) | Copied-object identities and one table transaction per underlying store transaction. |
+| [bplus-tree](../../gyldan-bplus-tree/dev-docs/REQUIREMENTS.md) | Ordered slot and identity lookup. |
+| [grow-list](../../gyldan-grow-list/dev-docs/REQUIREMENTS.md) | Creation sequences and histories with bounded newest-entry access. |
+| [radix-map](../../gyldan-radix-map/dev-docs/REQUIREMENTS.md) | Dense directories over the appropriate fixed/copying store. |
+| [key-encoding](../../gyldan-key-encoding/dev-docs/REQUIREMENTS.md) | Canonical keys, tuples and prefix/range bounds. |
+| [base](../../gyldan-base/dev-docs/REQUIREMENTS.md) | Semantic quantities, UUID source, stored fields and damage errors. |
 
-All algorithms are header templates. File layout is a cohesion guide rather
-than a mandate to create every header immediately. Interfaces use semantic
-numbers, named states and core/base types. There are no platform sections.
-Runtime caches and STL ownership never become fields in a stored object.
+GoogleTest and gyldan-testing are test-only dependencies. There is no include
+or target path from engine to files, catalog, journal, mapped or either
+assembly. BigInt is consumed through core's value contract; the encoder
+remains independent of core and bigint. Core owns taut schema generation;
+engine consumes its generated C++ API and introduces no second codec or new
+direct tool dependency.
 
-The owner supplies these capabilities without making the engine implement
-their mechanisms:
+First-build engine tests use generations over heap segments. Direct use of
+gyldan-store alone, and engine tests on its plain/test stores, remain deferred
+as the engine requirements specify. Also deferred are migrations, query
+indexes, reclamation and multiple-parent handle inheritance.
 
-- A writer permit names the target unit, base publication and live session.
-  Begin refuses a missing/stale permit. Taking locks and refreshing a working
-  copy occur before that permit is handed to the engine.
-- A publication owner opens the storage transaction, exposes the agreed root
-  slots, prepares a final descriptor, invokes the before-visible hook, and
-  performs an allocation-free, nonthrowing publication. Generations is the
-  production implementation; an engine-owned plain-store test world supplies
-  equivalent root ownership without adding roots to store's public concept.
-- A unit directory resolves root names and immutable unit identities to
-  owner-held units. It does not expose filenames. Its root registry is the
-  assembly's responsibility; engine creates/reads the logical records that
-  explain those roots and children.
-- A journal adapter accepts core record bytes and exposes an opaque prepared
-  mark. Its representation is a fixed, canonical stored value supplied by the
-  adapter. Engine owns ordering, never journal framing or mark interpretation.
+## Collaborators and modules
 
-## Persistent state and roots
+One Traits parameter supplies the unit's copying store, UUID source and
+journal adapter. Assembly-supplied capabilities provide published views,
+writer authority and publication without exposing their mechanisms.
+Proposed cohesive modules are layout/roots, views/reads, schema/conditions,
+builder, record application, commit, and handles/history/merge. All model
+algorithms are templates, with no platform sections.
 
-The initial layout uses **one generation root slot**, pointing to a fixed
-`EngineRoots` object newly allocated for every nonempty commit. `LayoutConfig`
-exports the root count, root slot, engine layout version and chosen structure
-parameters to memory/shared. It includes canonical value layouts, tree/radix
-widths and history chunk shape; replay uses the same configuration. Provider
-headers, segment size and allocation metadata remain provider configuration.
+- Writer authority identifies the target handle/unit and live session. After
+  receiving it, engine rechecks the newest published state for root existence,
+  closed state and other lifecycle preconditions (ENG-5).
+- The owner starts the underlying store transaction, supplies generations'
+  roots, and publishes the complete result. Engine never takes a lock.
+- The journal adapter accepts core record bytes when each successful operation
+  produces them. It supplies the prior durable mark, a fresh transaction
+  identity and the eventual durability result. Its concrete implementation
+  may be NoJournal or shared's journal adapter.
+- Unit lookup and handle creation identities come from the assembly. Engine
+  draws instance identities from its supplied UUID source; it does not draw
+  handle identities.
+- The owner gates current-state access during rebuild and owns the backing
+  leases needed by retained snapshots. Writer capabilities and read ownership
+  have separate lifetimes.
 
-`EngineRoots` holds the object table's complete stored state (root and next
-object ID), the roots/references of the model tables, next dense-number states,
-target unit identity and local change, immutable parent-view metadata, closed
-state, and the opaque mark of the logical record covered by this generation.
-It is an address-free registered StoreObject. Root meanings never move into
-generations or the generic store definition.
+Exact facade and capability spellings are proposals. A small consumer/provider
+compilation fixture must verify them before implementation depends on their
+shape. No additional dependency is justified merely by a proposed interface.
 
-On apply, create the new root holder first and prepare its writable field
-authority. Open object-table on the prior generation's complete table state.
-Every changing tree/map operation returns a root; install it in the sole
-working holder before the next operation. Installation cannot allocate or
-fail after preflight. Export the final table state only after all model
-operations and all root-reachable allocations are complete. Freeze the holder
-before the durability callback; no later mutation patches a published root.
+## Persistent representation
 
-### Model structures
+The proposed layout uses one generations root slot pointing to an EngineRoots
+object. Each published model state records:
 
-The following are local layout choices. Dense numbers are scoped to one unit;
-they are not UUIDs and never cross tiers or appear in core records.
+- the unit identity, local change number and its complete captured ancestor
+  version;
+- the object-table state, including its root and next identity, and roots of
+  the model structures;
+- direct-parent UUID list, child metadata and closed state;
+- the journal's durable mark from **before** this change, plus this change's
+  own transaction UUID (ENG-33/36).
 
-| Structure | Representation and purpose |
+For a state produced by an operation in its own journal, the last two
+journal coordinates distinguish that operation from a
+different operation that later reused its change number. There is no guessed
+future journal endpoint in a descriptor and no post-durability descriptor
+patch. A root also exists for lifecycle operations that publish state without
+taking a numbered change.
+
+An initial empty state needs a distinct proposed representation: it has no
+own journal transaction to name. This includes a newly adopted child whose
+creation is recorded in the parent's journal before its first own operation.
+The assembly validates the empty own history and the parent's adoption record;
+engine never fabricates an own-journal record or substitutes the parent's
+transaction UUID. Optional/sentinel spelling remains a provider proposal; the
+initial-view representation must satisfy the provider check recorded below.
+
+All stored numeric fields are big-endian. Runtime ownership, process addresses,
+STL containers, caches and object representations never enter stored bytes.
+Semantic initialization/cloning uses the provider's stored-field operations,
+not memcpy of position-sensitive references. Prepare the containing object's
+writable lease before installing a new structure root.
+
+| Structure | Proposed layout |
 | --- | --- |
-| UUID dictionary | Fixed-key B+ tree maps canonical UUID to `UuidNumber`; a radix reverse directory returns its canonical 16 bytes. |
-| Name dictionary | Byte-key B+ tree maps UTF-8 names to `NameNumber`; reverse radix entries locate immutable byte blobs. Intern one name once per unit. |
-| Instance directory | UUID lookup yields `InstanceNumber`; dense radix entries locate immutable instance identity/concept descriptors and per-instance touch-history references. |
-| Creation sequence | Grow-only list of fixed-size `InstanceNumber`; effective creations append in the order explicitly named by core's commit body. |
-| Slot table | Byte-key B+ tree maps `(InstanceNumber, NameNumber, tagged Key)` to `SlotNumber`; keyed-property and whole-instance ranges are contiguous. |
-| Slot directory | Radix `SlotNumber -> fixed SlotRecord`; SlotRecord owns a stored reference to its copied history head. The record's identity fields never change. |
-| Slot history | GrowHistory keyed by target-unit ChangeNumber; value is a canonical fixed-size `HistoryCell` containing present/removed state and `ValueNumber` when present. |
-| Value directory | Dense radix entries locate immutable tagged value records and any immutable bytes/chunks they own. |
-| Schema summaries | Derived directory of schema-instance identities, local metadata revisions and outgoing ancestry/attachment/type identities; maintained from ordinary effective records, never extra journal truth. |
-| Store properties | Separate ordered slot namespace keyed by `(NameNumber, tagged Key)`; no fake instance UUID leaks into core. |
-| Local child registry | Ordered logical child identities/modes and creation provenance, updated only by parent lifecycle records. |
+| UUID/name dictionaries | Ordered logical identity to dense-number maps, with reverse directories. Names and UUIDs are interned once per unit. |
+| Instance directory | Concept identity, visibility/creation metadata and a touch-history reference for each instance held by this unit. |
+| Creation sequence | Fixed-size instance identities in the required creation presentation order. Unresolved ordering/ordinal decisions are listed below. |
+| Slot table | Tuple of instance number, property-name number and canonical core key, mapping to a local slot identity. |
+| Slot directory/history | A slot descriptor and grow-only history of local change number to value or removal. |
+| Value storage | Immutable value payloads reached by the slot history. |
+| Store properties | Separate slot namespace, without an instance UUID or schema definition. |
+| Handle metadata | Direct-parent list, modes, child sequence, captured versions and closed state, as ordinary lifecycle state. |
 
-The engine deliberately puts a plain dense number in each B+ tree value.
-Neither a runtime reference carrying an address/domain nor a noncopyable stored
-reference satisfies that tree's ordinary fixed plain-value contract. Reference
-edges live in registered engine objects or radix reference-storage policies.
-GrowHistory supplies `StoredRef` and an `ObjectLayout` field policy. SlotRecord
-uses its transaction/owner-lease-aware load and prepared assignment/clear;
-zero-filled storage is null and installation is nonthrowing after preparation.
-The private Head and encoding stay hidden. This noncopyable stored field is
-not a PlainValue; its owner clones its meaning through the supplied field
-policy rather than copying a runtime Ref's bytes into persistent storage.
+Trees, lists and maps that copy objects use object-table (ENG-15). There is one
+object-table transaction per underlying store transaction; it begins from the
+last published state and exports its state before publication. The table and
+underlying store checking policies remain independently selectable. Different
+units have different tables and structures.
 
-`HistoryCell`, creation entries and UUID directory values have canonical fixed
-field layouts, initialized padding and no addresses. Variable text/bigint
-payloads use immutable length-delimited blob chains whose individual allocations
-fit the provider's object-size bound. Chunk sizes depend only on layout config
-and input length. Value records carry a tag; absence is a history tombstone,
-not a model null. Number integer, number real, bigint, boolean, explicit null,
-null reference and nonnull reference remain distinct according to core.
+B+ tree values can hold plain dense identities, with reference-bearing fields
+kept in registered slot/directory objects. The grow-list design's proposed
+opaque stored-reference facade can hold a history reference without exposing
+its head. That is a provider integration seam, not an engine-defined copy of
+the provider's layout. Immutable list payloads cannot be appended into bytes
+reachable by an older published transaction.
 
-Instances inherited from a lower unit are resolved there using that unit's own
-table and dense-number namespace. A local override uses a local identity shell
-and local structures; it never stores an ordinary pointer into the parent.
-Only the named tier-link/view mechanism crosses the boundary. Copying a root
-does not make a second independently mutable tree or list.
+Schema is ordinary instance/slot data (ENG-106). There is no persistent
+schema-only structure or schema-specific journal record. Process-private
+schema caches derive their stamps from ordinary instance/slot histories and
+the captured ancestor vector. They are disposable optimizations.
 
-### Ordered-key adaptation
+### Values, validation and allocation limits
 
-The engine owns adapters between core and the dependency-free encoder. Encode
-slot coordinates as encoder tuples, never concatenate a home-made variable
-key format. Prefix scans use the encoder's bounds. Core Key's semantic tag is
-an explicit leading numeric part, followed by the appropriate primitive.
-Thus position 1, integer 1, boolean true and real 1.0 remain different slots,
-and physical iteration can implement core's kind order exactly.
+Engine storage preserves core Value type and content: arbitrary text bytes
+including zero bytes, signed integers, all float bits including negative zero
+and NaN, big integers, booleans, explicit null, references and null references.
+A removed slot is a history state, not an explicit null. Stored-state
+discriminants needed for validation are internal layout fields; they do not
+become extra type tags in core's logical record encoding.
 
-| Core key kind in order | Primitive payload after semantic kind-number part |
+Big integers stored in engine memory use BIGINT-13's most-significant-first
+magnitude API directly. Every numeric length/sign/coordinate has its defined
+canonical stored form. Reads check state/type combinations, lengths, counts,
+header marks and reference bounds before using bytes. Damage raises
+base::Damaged (ENG-14), never absence or a guessed value.
+
+A variable value uses a bounded immutable allocation with its length and
+contents. The first-build tier uses one configured fixed segment capacity and
+the uniform advertised allocation payload maximum of GEN-37. That maximum
+accounts for segment headers, allocation metadata and all supported alignments.
+Compute the engine value's complete representation size, including its own
+metadata, against that maximum; do not treat physical capacity as payload or
+advertise a larger limit for weaker alignment. No additional numeric or
+fractional cap is chosen here.
+
+Size and overflow checks precede an allocation request. A request above the
+maximum produces the provider's named too_large refusal without changing its
+mark, used extents, roots or segment state or creating a segment. Engine reports
+the value limit under ENG-116 and publishes no partial transaction state. It
+does not automatically request a larger segment or introduce chunk chains to
+bypass this limit. Each stored value retains ENG-114's logical form and exact
+content; arbitrary byte/number forms do not promise unlimited physical
+allocation.
+
+Individually fitting allocations can roll through any number of same-capacity
+segments in one transaction. Automatic larger segments for oversized objects
+and all sealed unused-tail trimming are deferred under
+[Deferred storage features](../../dev-docs/DEFERRED_STORAGE_FEATURES.md).
+Sealed files retain their original physical length. Neither deferral removes
+publication-time sealing, deterministic replay or retained-read guarantees.
+
+### Ordered keys
+
+Use key-encoding's tuple API for slot coordinates and its bounds for scans.
+The provider already has the required order; engine adds no alternate
+position tag or hand-built tuple delimiters.
+
+| Core key order (CORE-54) | Encoder part |
 | --- | --- |
-| No key | Encoder no-value marker. |
-| Position | Signed-64-bit integer part. |
-| Integer | Arbitrary sign/magnitude integer part. |
-| Text | UTF-8 text part. |
-| Boolean | Boolean part. |
-| Real | Real part with core's negative-zero normalization and NaN refusal. |
+| No key | No value |
+| Boolean | Boolean, false before true |
+| Integer, including position and arbitrary-size integer | One canonical integer part |
+| Float | Float; negative zero normalizes to zero, NaN is refused |
+| Text | Text |
 
-The kind numbers are engine-owned layout tags, not core record enum ordinals;
-freeze them with ordered slot vectors. Position and integer deliberately share
-the primitive integer encoder only after their distinct semantic kind parts.
+Position 1 and integer 1 are the same slot. Integer 1, float 1.0, true and text
+"1" remain distinct. BigInt's least-significant-first magnitude and two-way
+sign pass directly to KEY-2; **the caller does not reverse bytes**. The encoder
+owns its internal ordered representation and returns the same interchange form.
+Stored Value floats retain their bits even though float keys normalize/reject
+specific values.
 
-Bigint exports least-significant-first magnitude; the adapter explicitly
-reverses it for the encoder's most-significant-first input and maps zero to
-the encoder's named zero sign. This never imports bigint into key-encoding.
-For a complete model Value tuple, prepend the semantic variant tag. Reference
-payload uses a presence boolean followed by UUID only when present, preserving
-null-reference, explicit null and reference-to-nil distinctions. Value tuple
-capability is tested now; building derived property indexes remains deferred.
-Derived ordered-key bytes never enter logical core records.
+Key enumeration merges logical keys, because local dense numbers differ
+between units. It excludes no-key scalar values and removals. A list has no
+stored length; shortening or insertion is the caller's sequence of ordinary
+position writes/removals (ENG-118). Reference-valued index keys and index-owner
+encoding remain deferred; they are unnecessary for the first-build slot table.
 
-## Reading a view
+## Views and reads
 
-A read consumes a complete immutable `View`: target unit plus its pinned
-ancestor snapshots and core ReadVersion. The owner captures live views by
-core's validated double-collect protocol; COW edges use creation-time parent
-views and overlay edges sample parent publications. Unchanged monotone
-identities and immutable descriptor lifetimes establish one coherent cut.
-Retry when validation changes; do not take reader locks or claim wait-free
-progress under continuous publishers. Engine read helpers never resample a
-live publication halfway through a call.
+A View captures its own unit and the complete parent chain, with one local
+change number for each. Overlay views capture current parent state when the
+operation starts; COW children retain their creation-time parent version.
+A transaction keeps its original captured view even if a parent commits.
+Historical local changes retain their recorded full ancestor base. A child
+fixed before its first change uses its creation-time base (ENG-131–133).
 
-For a slot, resolve the instance/name in the current unit without interning on
-read, find the slot number, resolve its history, and select an entry. At that
-snapshot's newest local state use `latest()`, whose cost is independent of
-history length. For a genuinely older cutoff use history predecessor search.
-If there is no local entry, continue through the view's parent edge; a local
-tombstone stops fallback and returns absence. An explicit null is a present
-Value. An unknown instance is a named core error, not an absent property.
+The proposed capture algorithm double-collects monotone publication identities
+and pins the corresponding immutable generations. It retries if the collected
+vector changed. It must pass adversarial concurrency tests; no bounded retry
+or wait-free guarantee is claimed. All reads within the operation use the
+captured vector, never a partly refreshed chain.
 
-Raw try-get reads stored slots without requiring a current property definition;
-detaching a definition does not erase data. `reading` resolves raw value,
-required flag and default from the same captured view and requires a visible
-definition. Defaults are returned as metadata, not materialized as history.
-The Python object facade applies its specified required/default behavior.
+For one slot, look in the handle's unit, then each captured ancestor until an
+entry is found. A removal masks lower values. Newest access uses the history's
+latest entry, so work does not grow with that slot's history length; historical
+access uses predecessor lookup. A missing slot returns absence without an
+exception; an unseen instance is a key error. Reading one property does not
+gather the other properties of its instance (ENG-48/74).
 
-### Property contents and schema graph
+Raw reads do not require the property's definition still to be attached.
+Reading with definition metadata returns value, definition presence, required
+and default from one view. A missing definition produces absent metadata;
+an instance whose concept is not a concept produces the required value error.
+Engine returns neither a default in place of absence nor a required-value
+refusal (ENG-56/115).
 
-Implement core's proposed
-`read_property_contents(instance, name, selection, known_schemas)` as one
-captured-view operation. Selection chooses the scalar, one typed entry, or
-all keyed entries (excluding the no-key scalar). The owning `PropertyContents`
-result contains its complete token and read-only result handle, raw selected
-data, required/default definition metadata, referenced target UUIDs mapped to
-their actual visible concept identities, and a finite `SchemaGraph` of logical
-definitions, ordinary metadata and ancestry. It contains no Python class, YIDL
-source, segment address or live handle that resamples state.
+Keyed reads merge each layer's property prefix with nearest-layer precedence,
+deduplicate logical keys and remove tombstones. Store-property reads use only
+the owning handle's history; children and merges never inherit them.
 
-First pin the complete view (or immutable private transaction snapshot), then
-resolve the instance, definition and selected slots in that same view. Collect
-nonnull instance-reference targets from both raw values and the returned
-default, deduplicate by UUID, and resolve their actual concept once each.
-Build the schema graph from those concepts and the definition's required
-schema roots, using an identity-keyed work queue. Each concept is represented
-once; inheritance/definition/type links are graph edges, so cyclic reference
-types do not recurse indefinitely. Traverse logical schema dependencies,
-never properties of referenced target instances. Unknown targets or malformed
-schema links retain core's named error behavior; null references add no target.
+### Query results with class metadata
 
-Schema stamps identify the complete logical schema version in this captured
-view, including inherited/ordinary metadata that affects the result. A caller's
-`known_schemas` permits omission only when both identity and exact stamp agree;
-retain identity/stamp/edge references so the finite graph can be reconstructed
-from the supplied cache plus delta. Never accept a local child change number
-as proof an overlay parent's schema stayed unchanged. Cache misses return the
-needed logical metadata in this result; the consumer does not repair an
-incomplete envelope with per-target getters.
+ENG-69 and CORE-122 require a C++ query/listing result that the object layer can
+wrap directly. The proposed core-owned QueryResult carries the instance UUID,
+actual concept UUID, captured query-view token and a reference to its schema
+descriptor. Query results identify actual derived concepts, not merely the
+concept named by the query. There is no per-result concept lookup or follow-up
+schema read by the consumer.
 
-The engine's derived schema summaries supply the validation metadata without
-rereading unchanged definitions. A summary records schema-instance identity,
-latest local effective metadata revision and outgoing schema identities. For a
-complete descriptor, the opaque stamp records its contributing identities'
-revision/presence vector across the captured ancestry, including inherited
-definition metadata. Compare that vector against the summaries in this view;
-unchanged vectors reuse cached descriptors and graph links. A changed node
-rebuilds only its required finite schema closure. Effective schema edits update
-summaries deterministically during apply; staged edits use candidate summaries
-in the private overlay. These summaries are derived from ordinary records,
-can be rebuilt, and add no journal fields or query indexes. An empty known
-cache produces a complete self-contained graph.
+The proposed cursor owns a finite identity-keyed descriptor graph shared by its
+results. A descriptor contains the concept identity/name, inherited definitions,
+property types/shapes, required/default metadata and the logical class metadata
+needed by the wrapper. Type targets and inheritance edges refer to graph nodes.
+Include default-reference target identity/concept metadata when class
+construction needs it, without loading the target instance's property values.
+Every descriptor has its class-schema view and stamp, distinct from the query's
+matching view. No Python class, YIDL program or physical address is returned.
 
-The call can perform work proportional to selected entries, unique reference
-targets and uncached schema graph nodes. PY-3/PY-24 require a bounded number
-of public calls, not a constant amount of backend work independent of returned
-data. The engine performs batched lookup using its existing read/schema
-helpers and returns owned values. It does not generate classes, interpret
-Python metadata as executable behavior, or traverse an instance object graph.
-Core owns the exact result/selection/stamp types; core-py and the native wrapper
-carry this one logical envelope without a variable sequence of getter calls.
+Prepare descriptors once per distinct concept/stamp, using a worklist and
+visited identities. Recursive reference types form graph backreferences rather
+than recursive object loading; the consumer can prepare class shells before
+connecting those references. Inheritance validation retains its ordinary cycle
+rules. The complete descriptor closure required for a result must be available
+before exposing that result, even if the cursor builds graphs lazily as new
+actual concepts appear. An empty class cache needs no additional reads.
 
-Key enumeration scans each relevant layer's property prefix, merges identical
-logical keys with newest-layer precedence, removes tombstoned keys and yields
-core key order. Interned numeric IDs can differ between layers, so never merge
-their physical keys directly. Decode to logical identity at this boundary.
+Schema stamps cover the selected schema view's contributing ordinary metadata
+histories and ancestor versions. Reuse a cached class only on an exact matching
+identity, schema-view context and stamp; a local change number alone cannot
+prove that an overlay's inherited schema is unchanged. Descriptors and their
+references have owning lifetime independent of one cursor-advance call. Their
+storage is process-local and derived from ordinary schema instances; engine
+introduces no persistent schema-only index or second database (ENG-106).
 
-Published views pin the owner lifetime privately. Returned public values own
-their bytes. Native cursors own the captured view and do not leak a stored
-pointer. A query cursor created inside an open transaction retains an immutable
-copy of the pending overlay, definitions and creations at that revision, in
-addition to its pinned committed ancestry. Later edits, commit or rollback do
-not change the cursor's result view. Its token includes transaction UUID and
-revision, is session-local, and cannot be reopened as a durable history point.
-The cursor exposes its read-only result view to the native wrapper so yielded
-objects read the same snapshot that selected them. `fixed()` remains a capture
-of committed state and is not used to implement this transaction query path.
+A query started in a transaction captures its immutable base plus pending
+values, creations and schema for matching. Its class-construction metadata uses
+the separate starting committed schema required by the object-layer contract;
+later schema edits do not regenerate those transaction classes. If a matching
+instance's actual concept has no descriptor in that permitted schema, the
+result makes that condition explicit so materialization refuses without another
+lookup. Do not hide the match or substitute its staged schema.
 
-## Building a transaction and validating schema
+Cursor membership and result metadata stay stable after later edits, commit or
+rollback. They do not change the owning ObjectHandle's canonical registry:
+Python wraps through that original handle and its classes, creates no sibling
+handle, and does not permanently rebind an existing object to a query snapshot.
+Later object reads follow the owning handle's normal rules. A query's pending
+view is session-local, not a durable historical change or a new definition of
+fixed().
 
-Begin receives writer permission and captures the complete ancestor view once.
-Only the target unit is protected by that writer lock; an overlay parent may
-commit independently. The transaction continues using its captured parent
-state. This is the necessary interpretation of ENG-73 under independent-unit
-concurrency, not a claim that locking the child freezes its ancestors.
+Result construction reads identity and class metadata, not every property of
+each matching instance (CORE-19). Conditions may read the properties they test;
+ordinary properties remain on-demand reads. This contract adds richer query
+results, not a new scalar property-batch getter. Engine evaluates conditions;
+Python performs no query evaluation or result filtering.
 
-All build state is process-private: operation ordinals, created UUIDs, cached
-instance/concept facts, schema resolutions, initial slot values, and final
-pending slot effects. No persistent allocation occurs merely because a caller
-sets a property. UUID requests go through the supplied source while building;
-records carry the result, and apply/replay never calls that source.
+### Rebuilding current state
 
-Use a writer-private byte trie keyed by canonical logical identities for staged
-slots and cached lookups. Its lookup cost depends on key/input length, not the
-number of prior writes. A chronological **bounded-chunk operation buffer**
-supplies explicit ordinals; its iteration, rather than trie/hash traversal,
-determines replay order. Appending allocates at most one fixed-capacity chunk
-and links it through writer-private pointers; it never grows a vector by copying
-all earlier events. Ordinal metadata uses the same chunked strategy, and trie
-branches have fixed bounded fanout, so no successful mutation hides work
-proportional to the existing staged-event count. No set operation scans that
-collection. Allocation latency itself is not a portable constant-time promise.
+Until the assembly completes rebuilding and publishes the final state with its
+known handle-local change number, the facade cannot provide a new current view
+or start a transaction on it (ENG-39, CORE-145). It reports named unavailability;
+candidate roots and intermediate replay states remain private.
 
-On first touch of a slot, capture its original value and resolved schema facts.
-Repeated sets update its pending final value and append their logical ordinal
-without rereading committed storage. Validation resolves the instance concept,
-its inherited definitions, the named property's type and any reference target
-concept through the pinned base plus pending state. Cache by concept/definition
-identity and a transaction-local schema revision. A schema edit invalidates the
-affected cache paths, not unrelated records or all staged writes. Cycles and
-conflicting same-name definitions are named errors. The same definition UUID
-reached through multiple ancestor paths deduplicates; different definition
-UUIDs under one name conflict, including an own attachment against an inherited
-definition. Changes to `extends` or `properties` validate affected descendants
-as well as the edited concept, so a local edit cannot silently introduce an
-ambiguous inherited schema elsewhere.
+Already captured immutable views, including retained stale views, stay readable
+without rebinding to the rebuilding state. Shared owns the filesystem barrier
+and recovery mechanics. Engine exercises the contract through a fake owner and
+adds no file or lock dependency.
 
-Each individual mutator prepares validation and private allocations before
-installing a staged effect. Invalid input leaves pending model state unchanged.
-Required properties/default application follows core/Python helper contracts.
-First-build schema edits do not scan existing instances or require a migration:
-ENG-51/52 are deferred. The read boundary remains separate so a future evaluator
-can be added without rewriting storage structures.
+## Building, validation and records
 
-### Atomic compound model operations
+One transaction may be open per handle; distinct handles in one database may
+have transactions simultaneously (ENG-75). Begin requires live writable state
+and writer authority, rechecks the latest unit state, captures the full view
+and obtains a fresh transaction UUID. The writer permit is held for the entire
+transaction by the assembly.
 
-Core's `create_instance_with_values`, `define_property` and `attach_property`
-are one-call compounds over ordinary model operations. They require an existing
-open transaction and preserve all earlier staged work on validation or
-allocation failure. They neither commit nor open a nested store transaction.
+The logical pending state contains each written slot's final value/removal,
+created instances and the information needed to validate them. It keeps no
+copy of values merely read. An original value is retained when a slot is first
+written so commit can compare its final state without rereading it. Schema and
+resolution facts are cached once per transaction and updated by that
+transaction's own schema changes.
 
-Prepare a private `StagingDelta`: candidate trie paths for changed entries,
-candidate schema/cache revision, new identities, and the compound's ordered
-ordinary events. Read validation through a temporary view combining this delta
-with the prior pending state, so successive steps in the compound see one
-another without becoming visible in the actual pending root. Allocate and
-validate all replacement paths and required bounded event-buffer chunks before
-installing anything. Commit the delta by nonthrowing pointer/length/revision
-installation. On failure discard it; the original pending roots, event count,
-revision, identities and usable transaction remain intact. Work depends on the
-compound's affected keys/events, not a copy or scan of all earlier staged work.
+A proposed bounded-fanout byte trie indexes pending logical identities.
+Lookup work depends on input/key length, not the number of preceding writes.
+Append-only bounded chunks hold operation ordinals and required record bytes
+without copying an ever-growing event vector. This record stream records
+writes, rather than a second current-value cache. A setter never scans all
+prior writes (ENG-71).
 
-`create_instance_with_values` validates concept and ordered initial assignments,
-resolves defaults/required rules from core, draws an identity from the injected
-source, and stages ordinary create/set effects together. `define_property`
-stages the built-in property instance, its specified metadata, and its concept
-attachment together. `attach_property` validates the existing definition and
-the resulting inherited schema before installing that attachment, returning
-the named attached/already-attached result. All three
-perform normal type/reference/definition-conflict checks through the candidate
-view; they do not bypass schema validation through privileged storage writes.
+### Operation validation
 
-A failed compound may consume a UUID-source draw, but exposes no new model
-identity, operation record or partial instance/property. No persistent
-allocation has occurred. Successful compounds enter the normal no-op
-normalization and sole apply path; there is no new logical record format or
-store savepoint API. Exact duplicate-assignment/default rules belong to core's
-compound contract and its conformance vectors, not a second engine policy.
+Validate the visible concept, property definition and declared type against
+the base plus earlier pending changes. A definition declared unknown accepts
+any Value; absent definition/type and empty property names refuse. References
+must be visible or null. Valid references to the declared target concept or
+its descendants are accepted. Whether other visible target concepts refuse
+remains engine open decision 4; do not silently settle that policy.
 
-### Build and no-op normalization
+Concept inheritance walks the concept first, then parent keys in order, depth
+first, visiting each concept once. Extends requires the correct parent UUID
+key, visible concept target and an acyclic result. Extends/properties updates
+also validate affected descendants for conflicting definition names. Reaching
+one definition by two paths is one definition; two distinct definitions with
+one name conflict.
 
-`build` consumes the open transaction and freezes an ordered logical record
-batch. Compare each final staged slot with its cached starting value using
-core Value identity, not numeric query equality. A set followed by restoration,
-or a remove of an already absent slot, has no effective slot change. Keep
-explicit effective/dropped ordinal decisions in the core commit body, as well
-as assigned identities, ancestor read vector and creation order. Do not ask
-replay to decide whether an operation is a no-op.
+Concept names are nonempty and unique among visible concepts. Concept lookup
+returns the first match in the specified concept-list order (ENG-104).
+Property definition metadata is single-valued; its name/type/default obey ENG-105.
+A default requires a declared type and must agree with it whichever is written
+second. These checks validate schema data; they do not apply defaults or
+required flags to instances. The property attachment-key/name relationship
+remains core's open decision.
 
-Within the effective batch, use core's validated ordinal/dependency order and
-append only one final history entry per slot at the new change. Effective
-instance creation remains an effect even if later values are removed. Model
-lifecycle operations have their own administrative batches. If the whole batch
-is empty, return the starting local change and publish/append nothing.
+Each mutator validates and prepares private state before installation. A
+refused call leaves the transaction unchanged and emits no record. Atomic
+create-with-initial-values validates the concept, name and each supplied write;
+a failed creation leaves no instance or partial write. Proposed compound
+define/attach helpers use the same private-delta mechanism and ordinary
+create/set records. They introduce no privileged schema path or implicit
+transaction. A nonempty creation name is an ordinary write of name, requiring
+that property to be defined; an empty name writes none and refuses for a new
+concept. Defaults are not materialized by engine helpers.
 
-Hints carry the cached resolution work: base View identity, slot/instance/name
-coordinates and validated schema facts. They are runtime values, never part of
-records or persistent state. Apply checks their base identity, object kind,
-logical key and live binding before use; a wrong/stale hint is discarded and
-normal resolution used. Valid hints avoid repeating the lookups already paid
-for while building (ENG-72); checking identity does not rescan schema or history.
-Hints cannot alter allocation order, no-op decisions or canonical bytes.
+Instance UUID generation retries while the candidate exists locally, in the
+captured ancestors or among pending creations (ENG-111). Source draws need not
+rewind after refusal. Keeping UUIDs distinct from unseen child/sibling units is
+a current assembly/source decision, not a claim that local checks prove global
+uniqueness. Creation order is established at the successful creation call,
+not commit time; a later rollback consumes its place (ENG-112). How that place
+is represented durably remains the unresolved ordinal contract below. It is
+distinct from a dense storage allocation ID.
 
-## Applying records: the sole persistent mutation path
+### Immediate record delivery and no-op handling
 
-Apply accepts a validated core batch, a base View and one unpublished storage
-transaction. It checks target/base identity, prior/new local change and all
-logical record structure before installing state. A replay without hints uses
-the same code. Malformed/inconsistent persisted input is named damage, not a
-new policy choice made during recovery.
+Every successful mutating call produces core's record at that call and gives
+it to the journal adapter immediately (ENG-11/28, CORE-68). Delivery does not
+wait for durable I/O; only commit waits. The adapter's record queue may buffer
+bytes while engine retains the logical delta. The single record stream and
+commit body drive both live application and replay.
 
-The deterministic apply order is:
+Core owns the taut-generated deterministic CBOR encoding. Engine constructs
+its generated records and uses core's codec; Value and Key type are the
+schema choice arm, with no extra engine type tag. Record big integers use
+core's most-significant-first stored-magnitude path. The format version lives
+once beside the records in the owning adapter's metadata, never in every
+record (CORE-62/75/76). Encoded ordered keys, local IDs, child labels and
+creation-place numbers never leak into records (ENG-28).
 
-1. Allocate and initialize the new EngineRoots holder from the base using
-   stored-field adapters; open the table adapter with the matching prior state.
-2. Traverse effective records in their recorded order. Intern each newly used
-   name/UUID at its first deterministic encounter, assigning local dense IDs.
-   Never order these insertions by hash iteration or pointer value.
-3. Materialize effective creations and immutable descriptors, then append the
-   exact creation sequence supplied by the commit body. Dependencies in the
-   batch have explicit order; unsupported forward references are validated
-   through an initial logical identity pass without persistent allocation.
-4. For each final effective slot effect, create its local slot/history if
-   absent, encode immutable value payloads when present, and append one present
-   or tombstone cell at the new change. New local override metadata is local
-   even when identity/concept information comes from the pinned parent.
-5. Append the change once to each touched instance's own touch history. Process
-   touched instances in the first-effective-touch order recorded/derived from
-   the ordered batch, never a set's iteration order. Update store-property and
-   lifecycle state through the same operations; update affected derived schema
-   summaries in deterministic schema-identity order.
-6. Export final table state, all current roots, dense next counters and the
-   exact prepared journal mark to EngineRoots; validate ownership and freeze
-   all canonical fields before descriptor preparation/publication.
+At commit, compare each final written slot with its start value using core's
+type-and-content equality. Integer and float values differ; set-then-restore
+and absent-at-both-ends slots have no effect. Creation is itself an effect.
+The commit body records the dropped writes and all replay decisions.
+Intermediate overwritten writes remain in the operation record stream;
+applying only their final selected effect creates one history entry per slot.
 
-All allocations and mutations pass the correct transaction. Mutable leases
-do not escape their callbacks. Node/object cloning uses provider field schemas,
-never raw copies of noncopyable relative references. Preflight root holders
-before structure mutations, then perform returned-root installation without
-allocation. A failed persistent apply abandons the **whole** unpublished
-generation. A structure's logical failure guarantee may leave unreachable
-private allocations; allowing later work to commit that layout would violate
-ENG-21 because those failures are absent from the journal. Retry starts from
-the original published mark and complete root state.
+A no-op transaction is ended in the journal as rollback (ENG-26); it publishes
+nothing, consumes no change number and returns the handle's existing number.
+It is not a committed transaction for outcome lookup. Ordinary explicit
+rollback likewise applies no records. Removed absent values are rejected at
+the call; no-op normalization does not make that invalid operation legal.
 
-For the same canonical starting state, record sequence and layout config,
-all persistent allocation calls, intern assignments, object numbers, zeroed
-padding, descriptors and logical segment bodies match. Checked and unchecked
-policies preserve the same bytes. Runtime maps, diagnostics, OS control state
-and capture-buffer capacity are excluded because they are not segment payload.
+## Applying records and publishing
 
-## Commit ordering, marks and failures
+Applying accepts core records, the commit body and one complete starting
+state. The same code runs for live commit and replay (ENG-20/21). Optional
+hints from building retain resolved identities, schema and base coordinates;
+they are validated before use. Bad hints fall back to normal resolution.
+Hints affect work only, never allocation order or persistent bytes.
 
-The requirements' illustrative `make_durable` returning a newly discovered mark
-is insufficient for an immutable descriptor already containing that mark.
-The coordinated **proposed** ChangeJournal adapter instead supplies:
+Proposed deterministic application order:
 
-- `prepare(batch) -> PreparedCommit`: freeze frame payload decisions and reserve
-  the exact opaque candidate position under writer ownership. Engine may store
-  this candidate before durability. Preparation is allowed to fail safely.
-- `make_durable(prepared) -> confirmed position`: complete the provider's durable
-  operation and confirm the same position, or report definite failure/unknown
-  outcome. The ticket cannot be reused for another batch or unit.
-- `cancel(prepared)`: finish a definitely uncommitted preparation according to
-  provider semantics. It does not purport to undo an unknown commit.
+1. Start the underlying generations transaction and matching object-table
+   transaction from the published base; prepare the new root holder.
+2. Process records in their prescribed order. Intern first-seen logical names
+   and UUIDs deterministically, independent of hashes and addresses.
+3. Create the recorded instances and lifecycle metadata, validating record
+   identity, ancestry and required ordering. Apply only effects selected by
+   the commit body; replay never decides no-ops or recomputes a merge.
+4. Append effective slot histories and each affected instance's touch history
+   once at this handle's local change. Apply store-property and lifecycle
+   records through the same model path.
+5. Export all roots, object-table state, counters, captured ancestor base,
+   prior durable journal mark and own transaction UUID. Freeze the complete
+   candidate before invoking durability.
+6. Ask the adapter to finish the journal transaction with the commit body.
+   After confirmed durability, perform the publication release operation.
 
-The journal library owns prediction/framing; shared adapts that API without
-making engine include journal headers. NoJournal supplies a constant absent
-mark and immediate successful confirmation. An optional memory record capture
-sink has its own private buffer and capture ordinals; those do not change the
-canonical engine state. Replay against a real journal uses the original opaque
-position, not a new position invented by a replay sink.
+All allocation, validation and candidate preparation precede durable
+confirmation. Failed persistent application abandons the whole unpublished
+generation, including unreachable allocations left by a failed structure
+operation. It never later publishes holes caused by unjournaled failures.
+The next attempt starts from the old published mark; canonical live/replay
+bytes must agree for the same records and layout configuration.
 
-The engine commit sequence is build/normalize, prepare ticket, apply/finalize
-all state and descriptor, invoke durability in the provider's before-visible
-hook, then publish with one release operation. No public reader can observe
-the candidate before successful durability. Journal preparation may append
-uncommitted frames; logical commit durability still occurs only after the full
-new state exists. The owner guarantees exclusion throughout.
+The prior journal mark is captured before this change's durable end. The
+operation's UUID is chosen at its start. Those are sufficient under ENG-33/36;
+no prepare-ticket API predicts a future endpoint. Shared adapts the journal's
+durability protocol. NoJournal supplies the same semantic calls and immediate
+durability without framing or I/O; its exact absent-position representation
+is a proposed provider type.
 
-| Failure point | Engine/owner result |
+GEN-90–96 seal completed segments at publication, not allocation rollover.
+An open transaction can revisit or abandon its own allocations across
+rollovers. A failed publication seals nothing. Engine does not limit a
+transaction to one segment or recopy objects merely because allocation moved.
+The space owns seal recording and durability after publication; that work
+cannot reinterpret a published model change as an ordinary aborted change.
+
+| Result | State and next action |
 | --- | --- |
-| Build, ticket preparation or apply before durable commit | No publication; abandon all persistent candidate work; cancel any proved-uncommitted ticket. |
-| Durability reports definite abort | Old publication retained; abandon; terminal attempt may be retried as a new transaction. |
-| Durability reports unknown outcome | No publication from this attempt; poison all session writes until owner reopen/recovery; do not claim rollback undid it. |
-| Durable confirmation returned but process stops before publication | Journal remains authority; owner recovery applies the committed batch later. |
-| Publication succeeds | Return new local change; no subsequent fallible cleanup converts success into an ordinary failure. |
-| No-op build | Return original local change, no ticket, allocation, new history or publication. |
+| Ordinary build/apply rejection or definite non-I/O journal refusal | No publication; end the attempt and abandon candidate state. The old state remains usable. |
+| Commit I/O failure, definitely uncommitted or uncertain | No publication from this attempt; permanently stale this storage session and preserve readable logical state. |
+| Unknown durable outcome | The same stale transition; no rollback claim or automatic retry. |
+| Durability confirmed, process stops before publication | Assembly recovery applies the committed records; engine has not exposed partial state. |
+| Publication succeeds | Return the new local change; later cleanup cannot turn it into an ordinary abort. |
+| No-op | End journal attempt as rollback and return the unchanged local number. |
 
-Every published root stores the mark for its unit's own journal. This is how
-the shared owner compares covered/end positions without an engine rescan.
-One current per-unit journal is sufficient for the first assembly; an adapter
-with multiple logical streams must provide a canonical fixed-size/bounded
-mark collection through the same contract. Engine never opens those streams.
+A durability result must preserve the failure cause as well as durable,
+definitely uncommitted or unknown: an I/O failure stales the session even when
+absence of commit is certain (ENG-37). Error/result spellings remain provider
+proposals. The assembly implements core's per-handle outcome lookup; the
+engine facade does not infer it from a change number alone.
 
-## Handles, history, queries and merge
+### Retained state after commit I/O failure
 
-The factory creates the initial named root (`main` by default, optional name
-spelling agreed with the assemblies). `get_handle(name)` is lookup-only; an
-unknown name raises a core error and never performs hidden journal writes.
-Root bootstrap applies core's finite versioned manifest using the ordinary
-create/set machinery in its explicitly scoped bootstrap validation mode,
-then validates the complete schema before publishing the root.
+ENG-38 applies to C++ concept instances and Python objects equally. Freeze each
+affected handle's captured published base and existing pending logical delta
+into a read-only provider view, including other open transactions in the same
+failed session. Preserve creations, values and removals, including previously
+unread properties, collections, reference targets and schema. Do not reduce
+this to cached Python values or claim the retained edits were durable.
 
-`create_handle`, `close` and `merge` are administrative operations requiring
-no active caller transaction. Each performs its own atomic logical change.
-Closing an already closed unit is a no-op; it stops later writes but preserves
-reads. Creating a child records UUID, mode and exact parent ReadVersion in the
-parent's batch. The owner prepares a usable empty child before parent
-publication; shared additionally establishes durable child genesis before its
-parent journal commit. The engine sees no filenames or journal roles. A child
-is externally discoverable only through committed parent lifecycle state.
+Retained reads must not depend on candidate persistent allocations that
+cleanup can reuse. Keep the logical delta and base ownership available before
+commit can fail; do not depend on allocating a full object copy after an I/O
+error. The assembly releases writer and writable-open capabilities after
+required cleanup while retaining read leases. Fresh recovery, rebuilding and
+allocation reuse cannot alter the old read view.
 
-An overlay resolves uncovered slots against the parent's captured current
-view for each live operation. A COW child retains its creation-time parent
-view. Its first write records a local effect; no parent structure is shared
-or copied as a second mutable root. At an old local change, reconstruct the
-ancestor vector recorded with that change. `fixed()` may have a newer overlay
-ancestor at the same local counter; ReadVersion distinguishes them.
+Every unit in the failed session becomes permanently stale. Mutations, new
+transactions, public handle opening and in-place reopen refuse with the
+proposed reason stale_after_io_failure. Following a retained reference for a
+read remains possible; it is not a new writable handle open. A fresh session
+never revives or silently rebinds old objects. Explicit close, destruction and
+fork restrictions retain their separate existing rules. An arbitrary read I/O
+error or normal validation failure does not invoke this commit-failure rule.
 
-### History provenance
+A handle transaction is the transaction recorded by that handle's journal.
+After recovery confirms non-commit, retry starts a new UUID and can take the
+same next local change only if no intervening numbered change consumed it.
+Parent and child numbers are independent.
 
-Scalar version/commit/`at(n)` coordinates belong to the target unit. An
-inherited change needs core's proposed `HistoryPosition {unit UUID, change}`;
-its history entry also retains the complete ReadVersion needed to reopen that
-event view. `last_change` returns the defining unit's position, not its number
-mislabelled as a child change. `previous` and selected-property history use
-the same provenance-aware contract. This revises illustrative scalar history
-signatures explicitly, without inventing a global counter shared by writers.
+## Handles, histories, queries and merge
 
-Each local instance has a touch history, appended once per nonempty effective
-change, so last/previous touch never scans every property history. Selected
-slot histories merge and deduplicate HistoryPositions. Inherited histories
-use the captured ancestry cutoff. Deterministic presentation is ancestor-first
-then ascending local changes within each unit; it is not a global temporal
-order. The complete event token is needed where a Python iterator returns a
-fixed handle rather than a bare local integer.
+### Lifecycle and direct ancestry
+
+The first root request names and creates the single root (ENG-81/CORE-24).
+Later requests with that name return it; another name is a key error. Do not
+invent a factory-default root label or a lookup-only first request. Root
+creation is an unnumbered lifecycle operation, followed by the ordinary
+recorded bootstrap transaction. Its built-ins use core's fixed identities.
+Replay creates only the built-ins its records contain. The bootstrap
+transaction's local change number remains core's open decision.
+
+Root creation, child creation and closing each have their own recorded
+transaction identity but no numbered model change (ENG-35). Child creation
+records in the parent's unit. The assembly supplies the child UUID and
+prepares the child before exposing the committed parent lifecycle state.
+Shared owns its dual-lock and durable-child-journal protocol.
+
+Handle ancestry is a list in memory, stored metadata and lifecycle records:
+empty for a root and one direct-parent UUID for a first-build child. It is
+distinct from a Version's full ancestor/change vector and from concept
+inheritance. Resolve parents in the same logical database; reject self-links,
+indirect cycles and unsupported multiple-parent lists before publication,
+metadata use or replay exposure. Never silently select the first parent.
+
+Each handle has its own UUID. A root handle may use the logical database UUID;
+that equality is permitted. Persisted UUID equality does not merge copied
+directories or runtime instances. Multiple-parent handle precedence, capture,
+labels and merge destinations remain deferred.
+
+Child labels use the parent's label and its next committed child position,
+and child listings preserve creation order. A failed child creation consumes
+no committed label. Closed marks persist; closing an already closed handle is
+a no-op, and closing with an active transaction refuses. Closed handles remain
+readable but permit no new child, transaction or merge in either direction.
+Fixed handles exclude pending changes and refuse all mutations/transactions.
+Child creation during a parent's active transaction remains an explicit core
+decision.
+
+Fixing at a local change must find that change. A supplied full version must
+name the exact ancestor chain and existing changes. Additional base-consistency
+restrictions on arbitrary full versions remain core's open decision. Instance
+visibility comes from the handle's local creations, its captured ancestors and
+its own pending creations; another holder never sees those pending objects.
+
+### History and creation order
+
+Each instance has a history of committed changes that created or effectively
+touched it. Dropped and pending writes add none. An uncommitted new instance
+has no last committed change. Selected-property histories deduplicate local
+changes, omit the bootstrap transaction, and respect captured ancestor cutoffs.
+A parent change retains its parent's UUID and local number.
+
+The cross-layer order for last/previous/history is unresolved in CORE-36/37
+and ENG-122. This design does not impose ancestor-first order. Likewise,
+ENG-44/112 and core's listing/merge creation-order decision govern cross-layer
+presentation. Preserve each layer's order and all recorded provenance; defer
+a universal merge/presentation algorithm until that contract is settled.
 
 ### Queries
 
-PY-37 through PY-41 require the Python layer to build/validate expressions
-eagerly from cached class/view metadata, then submit a core condition tree;
-the object layer does no result filtering. The engine receives that tree, not
-Python callables. The documented lowering uses core comparison/range leaves,
-any-entry equals for `contains`, keyed-entry exists for `has_key`, and negated
-exists for `missing`. Under core's proposed rule, `!=` is negated equality and
-therefore includes absent values; conformance fixtures make that choice explicit.
-A reference range and mixed class/view expression fail at the Python build
-boundary before any store read. Engine also rejects malformed condition trees
-defensively without adopting a second set of expression meanings.
+A listing includes instances of the requested concept and its derived
+concepts, concept by concept in concept-list order. Within the specified
+layer order it preserves instance creation order, deduplicating identities
+held by child and parent. Pending creations follow committed ones. Cross-layer
+placement and whether a query promises listing order remain open; no global
+creation clock is invented.
 
-A query runs when iteration starts, and every run captures a fresh result
-view. Inside a transaction, the Python facade flushes its dirty object edits
-into the storage transaction first (PY-40); only then does the engine capture
-the immutable pending overlay described above. This snapshot may require work
-proportional to pending state; query start is not the constant-cost point-read
-path. The cursor's result view retains all schema, created identities and
-values needed after later edit/commit/rollback. No-condition query uses the
-same captured-view candidate listing, and `first` consumes at most its first
-match without changing view semantics. Concrete query API spelling is owned
-by core/core-py; the generated-class builder remains in gyldan-python.
+At query start capture one immutable view. The Python wrapper may flush its
+dirty objects before making that call; engine owns no Python buffering.
+Prepare candidate-independent condition work once. Before reading candidates,
+validate the entire tree: concept and property existence/type, ordered bounds,
+reference-range refusal and empty property names. A malformed leaf anywhere
+refuses the whole query.
 
-Prepare a query once per captured view: validate the condition tree, resolve
-the target concept's ancestry tests, interned name lookups and typed comparison
-operands. Do not repeat layer/schema/name work for every candidate. Candidate
-creation order is ancestor-first local creation sequence, followed by local
-new creations, deduplicated by logical UUID with child data precedence. This
-defines presentation across independent units without inventing a shared
-creation clock; within each unit recorded creation order is preserved.
+Evaluate all/any/not and scalar/one-entry/any-entry leaves against stored
+values. Missing values fail every test except exists; negation therefore
+includes missing values. Any-entry excludes the scalar slot. Empty all-of
+holds and empty any-of fails. Numbers compare exactly across integer, float
+and bigint, without rounding; booleans remain distinct. Ranges order only
+their allowed type: number by value, text by code point, boolean false first.
+Null, reference, NaN and other-type values stay outside even unbounded ranges.
 
-Enumerate the target concept and its derived concepts, including pending
-creations inside a transaction. Evaluate core's all/any/not and leaf look modes
-against raw visible stored values. Default metadata is not a query value.
-Numeric query comparison is exact across integer/real/bigint as core defines;
-bool remains separate and NaN is not ordered/equal in queries. This is distinct
-from Value identity used for no-op detection. First-build queries scan all
-candidates; no index selectivity or planner promise is made.
+First-build queries scan candidates; indexes and index-owner encoding are
+deferred for alpha. A cursor owns the view that selected its results and
+supplies the complete identity/class metadata described above; its matching
+set and metadata do not change when another transaction publishes. Raw
+condition semantics come from core, not a second expression language or Python
+callback evaluator. Canonical object reads remain governed by their owning
+handle rather than by permanent rebinding to the cursor.
+
+A per-concept instance B+ tree or other instance index is an undecided
+optimization, not an alpha requirement. Query indexing is a near-term
+post-alpha priority and is expected to be needed for product release; this
+expectation does not create an approved hard release gate. Existing required
+ordered slot/history structures and the B+ tree library remain in alpha.
+Keep the query/result API stable so later indexes change execution cost,
+without changing matching, views or object construction.
 
 ### Merge
 
-The owner acquires source and parent writer permissions in canonical unit-UUID
-order, refusing without partial acquisition effects if either is busy. Capture
-both complete views. A readable closed child may be merged into a writable
-parent; an active caller transaction or closed/read-only destination is refused.
+Merge reads child and parent at complete captured states, and changes only the
+parent. Root, fixed or closed child, closed parent and an active transaction
+on either refuse before effects. Selected properties of unseen instances and
+empty property names have their specified errors. The owner supplies the
+necessary permissions; engine performs no lock operations.
 
-Build resolved creates/sets/removes for all child effects or the explicit
-selection. Include child-only instance identities, required schema/reference
-dependencies, and tombstones. Selected child state overwrites those destination
-slots under core's proposed conflict policy; incompatible dependencies fail the
-whole merge. Preserve child creation order for instances newly visible in the
-parent. Destination dense numbers and storage references are newly local.
-The parent record includes source provenance but contains every resolved
-effect, so replay never opens a child to decide the merge. Commit that batch
-through the normal path as one parent change; the child is not mutated.
+For selected effective child values/removals, overwrite the corresponding
+parent values even if the parent changed them: CORE-106 specifies no merge
+conflict detection. Equal values are skipped. Merge-all includes the child's
+own slots and created instances. Store properties are excluded.
 
-## Costs and rationale
+Bring missing owning instances, concepts and referenced targets according to
+ENG-91 and CORE-104/105, preserving identities and the required creation
+order. An instance brought only to own a selected merged value receives those
+selected values; a newly needed concept or reference target receives the slots
+its child unit holds. A visited-identity worklist avoids repeating dependency
+creation when references form a cycle. How to carry a newly added definition
+to an already-visible concept,
+and whether merge writes undergo schema checks, remain core's explicit open
+decisions. Do not convert those into a generic conflict policy.
 
-A newest-value read performs UUID/name/slot lookup plus bounded directories
-and one history-tail lookup. Its cost may depend on table size, key length and
-ancestry depth, but not the number of commits or that slot's history length.
-Historical predecessor queries are logarithmic in the relevant history.
-Key enumeration and queries pay for their candidates/results; they are not
-constant-time point reads. No successful storage pointer resolution allocates
-or formats diagnostic text, although returned owning public Values may allocate
-for their own text/bigint contents.
+The parent journal starts with the merge record, not a transaction-begin
+record, followed by resolved ordinary creations/writes/removals and the commit
+body. Replay applies them without recomputing the merge or fetching the child
+to decide its effects. A repeated empty merge consumes no change number,
+publishes nothing and gives the journal no operation. A successful merge takes
+only the parent's next local number and leaves the child unchanged.
 
-Write validation pays for input and affected schema, not a scan of all prior
-staged writes. Cached original slots make no-op normalization linear in the
-distinct affected slots; commit applies each effective effect once. Valid hints
-avoid duplicate resolution. Count operations in tests; do not set unmeasured
-nanosecond budgets or hide map/trie buffer allocation in a pointer-cost claim.
+## Costs and test ownership
 
-Complete creation/effect records preserve identity, removals and creation order
-during replay (CORE-61, ENG-21). Writer-private caches avoid work proportional
-to staged writes and repeated lookup at commit (ENG-71, ENG-72). Once-per-query
-preparation avoids repeating candidate-independent work (ENG-61).
+Point-read work may depend on table size, key length and ancestry depth, but
+not the database's commit count or the slot's history length. Writes may depend
+on their inputs and affected schema, but not prior transaction write count.
+Cached resolution facts supply commit hints without repeated schema lookups.
+Queries and key listings pay for the candidates/results they inspect.
+Counting tests establish these bounds; no unmeasured timing claim is made.
 
-Every pointer follow multiplies the cost of a table walk, so successful-path
-allocation and text-construction counters test the required hot-path behavior
-directly. Complete pinned views give multi-call readers a consistent state;
-independently pinning each call does not. These structural properties are
-acceptance criteria, not numeric timing promises. See the workspace
-[design rationale](../../dev-docs/DESIGN_RATIONALE.md).
+Engine owns isolated tests over generations with heap segments and substitutable
+journal/UUID/owner collaborators. Store and object-table checking policies are
+varied independently. Core owns the reusable model conformance suite, which
+memory and shared run on their assembled backends; engine does not claim to
+run that suite itself.
 
-## Requirement coverage and acceptance
+Export the ENG-140 typed-world random suite with the model suites of every used
+structure. Shared runs it again on its mapped store. A run must cover every
+listed operation kind, several concurrently open handle transactions, rollback,
+rejected writes, both child modes, merges, closes and retained historical views.
+Compare independent model results and canonical live/replay bytes. Keep source
+and oracle algorithms independent.
 
-Engine owns the following tests. Core owns the semantic suite; memory/shared
-run it again through actual assembled databases. Provider implementation tests
-are not duplicated here. Plain/checking worlds exercise roots through a small
-engine-owned owner adapter; heap worlds exercise the real generations roots
-and object table. The same model operations and apply algorithm run in both.
-
-| Requirement | Design coverage and decisive acceptance |
+| Requirement | Design section and decisive acceptance |
 | --- | --- |
-| ENG-1 | Compile every public header and full engine tests with only the listed dependencies; audit no include/target path to files, journal, mapped or assemblies. |
-| ENG-2 | Instantiate alternate store, UUID source, publication owner and journal sink through one Traits; no hard-coded collaborator type in algorithms. |
-| ENG-3, ENG-4 | Fake permit/source count calls; engine calls no lock, time or entropy primitive; replay calls UUID source zero times. |
-| ENG-10 | Pure reads on retained snapshots while later states publish; PropertyContents values/defaults/target concepts/schema graph share one view; cached stamps omit only exact schema matches. |
-| ENG-11 | Staged validation, read-your-writes and pending creations; each compound fails without altering earlier pending work; query cursor owns its immutable start revision. |
-| ENG-12, ENG-20 | Run one apply implementation on built records and replayed bytes; prohibit a second persistent mutation path in review. |
-| ENG-21 | Long seeded runs compare complete canonical roots/segments for live apply, replay, varied addresses/hash seeds/check policies; failure then full-abandon retry also matches. |
-| ENG-22 | Correct, absent and deliberately wrong hints produce identical bytes/results; valid hints reduce lookup counts and invalid hints never bypass ownership. |
-| ENG-23, ENG-24 | Set/restore, absent remove, mixed effective/dropped batch, typed integer-to-real change, and full no-op; replay consumes encoded decisions and no-op allocates/publishes nothing. |
-| ENG-30, ENG-31, ENG-32 | Instrument exact build/prepare/apply/freeze/durable/publish sequence; fail every point; definite failure retains old state, unknown poisons all session writes. |
-| ENG-33 | Candidate mark frozen before callback, returned mark matches, mark survives reopen/replay; healthy owner can compare marks without reading record history. |
-| ENG-40 | Present/tombstone/null histories at every cutoff, newest constant path, old snapshots stable across later writes. |
-| ENG-41 | Byte-key property/instance prefix scans with long names and every tagged Key kind; cross-layer intern numbers differ without changing results. |
-| ENG-42 | Distinct unit stores/object-ID namespaces; no ordinary stored edge crosses tiers; one unit commit never mutates another's roots. |
-| ENG-43 | Repeated names/UUIDs consume one local dictionary identity; replay assigns same numbers; read misses do not intern. |
-| ENG-44 | Explicit creation-order fixtures including merge child-only creates and instance UUID present in different tiers; replay/listings agree. |
-| ENG-45 | Overlay follows new parent between calls; COW remains at creation view; transaction/fixed view remains coherent while parent commits. |
-| ENG-50 | Wrong property/type/reference target, inherited definitions, cycles, staged schema changes and atomic failure fixtures; detached-definition raw reads remain available. |
-| ENG-51, ENG-52 | Deferred: no existing-instance migration scan or evaluator in first build; read/schema boundary remains explicit. |
-| ENG-60 | Descendant concepts, duplicate inherited UUIDs and pending creations yield each visible instance once in defined creation presentation order. |
-| ENG-61 | All condition shapes against an independent small model; candidate-independent preparation once per query; PY-37..41 lowering, dirty-flush-before-capture and stable transaction query objects after edits/commit/rollback. |
-| ENG-62, ENG-63 | Deferred: query tests expect scans; derived indexes are neither required nor authoritative. |
-| ENG-70 | Grow commit count and one slot's history while holding table/ancestry shape constant; newest read store-operation count stays bounded. |
-| ENG-71 | Grow prior staged writes while repeating a fixed-key operation; count trie/schema/storage work and force every event/ordinal buffer chunk boundary to prove no old-event copying or linear scan. |
-| ENG-72, ENG-73 | Valid hints reuse resolved facts; no commit-time schema/slot relookup; parent writes during child tx do not change its captured view. |
-| ENG-74 | Missing slot returns absence, no exception/message construction; null/null-reference remain present and wrong instance still errors. |
+| ENG-1, ENG-2, ENG-3, ENG-4 | Collaborators and scope: dependency audit, alternate traits, fake writer/source counters; no files, locks, clocks or replay UUID draws. |
+| ENG-5, ENG-6 | Recheck latest lifecycle state after writer permission; golden big-endian stored fields on all supported hosts. |
+| ENG-10, ENG-74 | Views and reads: coherent captured ancestry, absence without exception, unseen instance key error. |
+| ENG-11, ENG-27, ENG-28 | Builder/records: successful call delivers one record immediately, refusal/read delivers none; only changed slots in logical delta; UUID/name record identities. |
+| ENG-12, ENG-20, ENG-21, ENG-22 | Applying: one path, canonical live/replay bytes, valid/bad/absent hints, complete abandon after apply failure. |
+| ENG-13, ENG-14, ENG-15 | Persistent state: restart same store, corrupted type/count/header fixtures, exported object-table root/next state and independent checking choices. |
+| ENG-23, ENG-24, ENG-25, ENG-26 | No-op handling: last write per slot, set/restore, typed integer/float difference, creation effect, rollback journal ending and unchanged number. |
+| ENG-30, ENG-31, ENG-33, ENG-36, ENG-37 | Commit ordering: complete candidate before durable call, prior mark plus own UUID, cause/result failure matrix, durable before visible. |
+| ENG-32, ENG-34, ENG-38 | Stale state: all-unit write refusal, uncached retained reads, fresh recovery/reuse, lock-capability release by owner, retry UUID/number rules and ordinary failure distinction. |
+| ENG-35 | Lifecycle: root/child/close each record one unnumbered unit; close-again is no-op. |
+| ENG-39 | Pause rebuild replay: current reads/transactions unavailable, final publication exposes final number, older immutable snapshots stay readable. |
+| ENG-40, ENG-41, ENG-43 | Slot layout: append-only histories and prefix locality; repeated names/UUIDs intern once; reads never intern. |
+| ENG-42, ENG-45, ENG-130, ENG-131, ENG-132, ENG-133 | Unit/view isolation: overlay and COW parent changes, independent numbers, full recorded bases, fixed states before/after first child change. |
+| ENG-44, ENG-112, ENG-122 | Preserve required local/concept order and ancestor provenance; fixtures for cross-layer order and rollback-consumed creation places remain gated by the decisions below. |
+| ENG-46 | Store properties: own-layer-only values/history, pending changes, no child inheritance or merge. |
+| ENG-47, ENG-48 | Slot reads/removal: tombstone masks ancestors, earlier value retained, absent remove refuses; one-property read does not gather other properties. |
+| ENG-50, ENG-53, ENG-54, ENG-55, ENG-56 | Validation: pending schema, missing definitions/types, unknown type, empty names, visible/null references, valid target subclasses, no default/required application; target restriction remains open. |
+| ENG-51, ENG-52 | Deferred migration checks/evaluator; first-build schema edits do not scan old instances. |
+| ENG-60, ENG-61, ENG-64, ENG-65, ENG-66, ENG-67, ENG-68 | Queries: inheritance/deduplication, once-only preparation, exact mixed numbers, whole-tree refusal, missing/negation/entries, stable cursor and every range type/bound. |
+| ENG-69 | Direct result wrapping: actual derived concept, owned deduplicated descriptor graph, complete metadata before each result, recursive types and cold/stale class caches; no per-result identity/schema calls or eager property gathering; pending matching and starting-schema classes remain distinct, with canonical object-handle rules preserved. |
+| ENG-62, ENG-63 | Deferred indexes; first-build scans remain the only query path. |
+| ENG-70, ENG-71, ENG-72, ENG-73 | Counting tests grow history/prior writes separately; bounded-chunk boundaries, reused resolution facts and parent publication during child transaction. |
+| ENG-75, ENG-76, ENG-77, ENG-78, ENG-79 | Independent per-handle transactions, complete captured views, read-your-writes for every read form, every state refusal and unchanged transaction after rejected write. |
+| ENG-80, ENG-81, ENG-82, ENG-83, ENG-84, ENG-85, ENG-86 | Bootstrap replay, first-root naming, stable child labels, fixed-version validation, close semantics and visible-instance checks; unresolved bootstrap/child-during-transaction choices stay explicit. |
+| ENG-87, ENG-88 | Root/child identity and ancestry lists: root/database UUID equality, empty/singleton list, foreign/self/cyclic/unsupported parents, separate full versions and concept inheritance. |
+| ENG-90, ENG-91, ENG-92, ENG-93, ENG-94, ENG-95 | Merge: overwrites/removals/dependency creation, child unchanged, all named refusals, repeated no-op, parent-only numbering and resolved replay records. |
+| ENG-100, ENG-101, ENG-102, ENG-103, ENG-104, ENG-105, ENG-106 | Ordinary schema records: inheritance traversal/cycles/descendant conflicts, shared definition deduplication, unique names, metadata type/default checks and historical schema visibility. |
+| ENG-110, ENG-111 | Atomic instance creation and local/visible/pending UUID collision retries; unrelated-unit uniqueness remains a source/assembly decision. |
+| ENG-113, ENG-114, ENG-115, ENG-116, ENG-117, ENG-118 | Canonical key order and integer/position identity; all successfully stored Value bits/bytes, absent definition metadata, maximum fitting value and too_large refusal before allocation-state changes, multi-segment transactions of fitting values, list removals and position histories. |
+| ENG-120, ENG-121 | Committed instance touch histories, no pending/dropped changes, no last change for a pending creation, strict previous-change cutoff. |
+| ENG-140 | Exported typed-world run and each structure's model suite; heap execution here and mapped execution by shared. |
 
-Additional seam tests cover root-slot/table-state publication, oversized value
-chunking, failed root-holder preflight, bootstrap schema graph, lifecycle
-operations during active transactions, merge lock-order assertions via fake
-owner, multi-unit HistoryPosition presentation and complete Python read-token
-semantics. Core's independent oracle must not reuse engine lookup/apply helpers.
-Use reproducible operation traces, failure indices and fixed seeds.
+Additional integration vectors cover core's generated CBOR record/commit forms,
+MSF stored bigint versus direct LSF key interchange, float/text preservation,
+a format version beside the stream, and the required query-result metadata.
+An invalid transaction or unknown record cannot be partially applied.
 
-PropertyContents fixtures include scalar/keyed/default references to derived
-concepts, duplicate targets, recursive reference-type schemas, cached/uncached
-graphs and concurrent overlay schema changes; consumers must need no target
-lookup after the call. Compound fixtures fail every private allocation and
-validation step after unrelated successful writes, then verify those earlier
-writes remain usable/committable and no failed compound's identity/event leaks.
-The fixed SlotRecord fixture uses GrowHistory::StoredRef without naming Head.
-
-Syntax-aware checks inspect every source/header for braced control-flow bodies,
-forbidden preprocessor conditionals, stored address-bearing fields and direct
-OS calls, including inactive source alternatives. This is fast source checking,
-not a claim to compile or run all target platforms during this design task.
+Syntax-aware source checks must inspect disabled platform alternatives for
+braced control flow and explicit conditional boundaries. Engine has no platform
+code. These are future implementation checks, not claims that source migrations
+or all-platform builds have already run.
 
 ## Implementation sequence and completion
 
-1. Freeze core's logical fixtures, builtin manifest, ReadVersion/HistoryPosition
-   semantics and engine/provider root/lease/stored-reference seams. Compile a
-   minimal plain-root world and heap AssemblyTraits world first.
-2. Implement canonical roots, dictionaries, directories, value blobs and slot
-   histories, with no-op read and field-layout tests before model mutation.
-3. Implement pinned read/definition/query/history functions and PropertyContents
-   schema graph batching, including parent fallback/tombstone precedence and
-   exact known-schema omission, against independent model fixtures.
-4. Implement private builder, atomic compound deltas, validation caches and
-   deterministic normalization. Prove no persistent allocation before apply,
-   no staged-write scans and unchanged earlier work after compound failure.
-5. Implement apply, hints and failure abandonment, then compare replay bytes
-   before adding a durability sink. Exercise all structure allocation failures.
-6. Add prepared tickets, publication hook/outcome state, NoJournal and failing
-   sinks; verify no fallible work after durable confirmation/publication.
-7. Add bootstrap, child modes, close and resolved merge batches; run core
-   conformance and random layered histories on plain/checking and heap worlds.
-8. Memory/shared instantiate unchanged engine; shared supplies real marks and
-   lifecycle ownership. Python runs the same semantic surface through both.
+1. Freeze supported core record fixtures and the resolved semantic decisions;
+   compile the traits/root/reference seams with generations over heap segments.
+2. Implement canonical roots, object-table integration, slot histories and
+   allocation limits; validate corrupted-state handling before model mutation.
+3. Implement complete captured views, raw/metadata/keyed reads and immutable
+   cursor views, then query/schema validation against an independent model.
+4. Implement private deltas, atomic creation/compounds, immediate journal
+   delivery and commit no-op bodies; count repeated-write and chunk-boundary work.
+5. Implement the sole apply path and prior-mark/own-UUID descriptors; compare
+   exact live/replay bytes under allocation failures and rollover/abandonment.
+6. Connect durability/publication, retained stale views and rebuild gating through
+   fake collaborators, then exercise lifecycle, history and merge semantics.
+7. Export the typed-world suite. Memory/shared instantiate the same engine and
+   run core conformance, with Python consuming their shared semantic surface.
 
-The engine is complete when every nondeferred ENG row passes on isolated
-worlds, canonical byte replay is demonstrated, dependency boundaries hold,
-and memory/shared require no duplicated model algorithm. Native integration
-also needs the documented rollover/sealing decision to pass; isolated plain
-store results cannot establish it.
+For the alpha milestone, scans satisfy the query requirement and the
+per-concept instance index remains optional. After alpha, prioritize query
+index design and implementation toward expected product-release needs; choose
+the instance-index structure then. This roadmap does not defer the existing
+ordered storage requirements or turn an undecided optimization into a release
+acceptance gate.
 
-## Remaining contract gates
+Completion requires every nondeferred requirement's checks to pass and every
+decision affecting its behavior to be resolved. No isolated heap result proves
+filesystem durability. No direct-store test world or query index is a hidden
+first-build prerequisite.
 
-- **S-01 sealing:** a transaction may revisit its own object after allocation
-  crosses a segment. STORE/TABLE/RADIX same-copy guarantees conflict with literal
-  immediate irreversible GEN sealing. The proposed provider resolution freezes
-  completed segments only at finalization/publication, but it requires a
-  requirement clarification. The engine does not cap transactions, recopy own
-  objects or suppress this fault. Force revisit/abort/retry across rollover in
-  native integration tests. Async seal backlog versus bounded recovery remains
-  a mapped/shared issue recorded in the workspace contract.
-- **Provider spelling:** store leases/schema, radix reference value policy,
-  generation root owner and prepared journal mark
-  require tiny provider-consumer compilation fixtures. Their semantics above
-  are specified; GrowHistory's required StoredRef capability is now supplied.
-  Uncertainty is not permission for new dependencies.
-- **Core fixtures:** fixed builtin UUIDs, record tags/limits, numeric comparison,
-  history entry shape and merge dependency closure are frozen with core and
-  the Python reference before independent implementations assert conformance.
-- **Snapshot capture/progress:** the optimistic full-chain capture needs an
-  adversarial writer test and explicit retry behavior. It is not a guarantee
-  of bounded acquisition time under infinite concurrent writes.
+## Decisions and integration checks still required
 
-No external package or infrastructure defect has been demonstrated to block
-this engine design. Optional caches, index planners, migration evaluators and
-reclamation are follow-up work, not hidden prerequisites for this deliverable.
+These are current requirement questions or provider proofs, not permissions to
+change requirements or dependencies.
+
+- **Creation positions and replay:** ENG-112 says a rolled-back creation uses
+  its place permanently; ENG-28 forbids the place in records, and ENG-21 requires
+  identical replay bytes from committed records. A persistent consumed ordinal
+  cannot simply be reconstructed from records that omit rolled-back work.
+  Distinguish logical presentation places from physical dense IDs and settle
+  the required representation/observability before claiming deterministic
+  creation placement. This is a requirement interpretation issue, not license
+  to journal rollback effects or reuse a prohibited place.
+- **Initial state without an own journal operation:** ENG-36 describes every
+  published unit state as carrying its own journaled change UUID. Initial
+  empty states and a child adopted by its parent's transaction need an explicit
+  no-own-operation case. One proposed representation is an empty layer with
+  no own published journaled generation yet, plus its adopted parent base.
+  Confirm that representation against generations' roots and shared's
+  readiness checks; this is a provider proof, not an established contradiction
+  or permission to add a synthetic child transaction.
+- **Cross-layer presentation:** engine open decision 3 and core's history and
+  listing decisions govern ancestor/local order, merge-created placement and
+  last/previous history. Preserve all provenance without selecting an
+  ancestor-first policy or a global clock.
+- **Unseen-unit UUID collisions:** engine open decision 1 needs an assembly/
+  source agreement. Per-handle visibility checks alone cannot prove database-wide
+  uniqueness under concurrent sibling creation.
+- **Schema/merge choices:** target-concept enforcement, property attachment
+  name consistency, carrying new definitions into visible concepts and merge
+  schema validation remain the named core/engine decisions. Ordinary merge
+  overwrite behavior is already settled and must not be replaced by conflict
+  detection.
+- **Lifecycle choices:** bootstrap numbering, creating a child during a parent
+  transaction, permitted arbitrary full versions and public threading rules
+  remain core decisions. Root naming, direct-parent list shape and closed-child
+  merge refusal are already requirements.
+- **Generated value fixtures:** core's codec must preserve ENG-114's text bytes
+  and float content while meeting CORE-75/76's deterministic schema encoding.
+  Engine uses those fixtures and does not introduce a second codec, reject
+  arbitrary stored Value bytes, canonicalize stored NaNs or duplicate type tags.
+- **Provider verification:** prove the opaque stored history reference, captured
+  base lifetime, asynchronous record delivery, atomic refusal of compound
+  operations and post-publication seal reporting with small integration
+  fixtures. A failed proposal is not evidence that a dependency must change.
+- **Capture progress:** validate optimistic ancestry capture under adversarial
+  publishers; retry behavior is explicit, but bounded acquisition time is not
+  promised.
+
+Sealing timing is settled by GEN-90–96. Repeated mutation, rewind/abort across
+rollover, interrupted sealing and rebuild remain acceptance checks under that
+rule, not an unresolved allocation-time sealing conflict.
