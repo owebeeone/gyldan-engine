@@ -53,6 +53,11 @@ Proposed cohesive modules are layout/roots, views/reads, schema/conditions,
 builder, record application, commit, and handles/history/merge. All model
 algorithms are templates, with no platform sections.
 
+- Conditions are evaluated, and later indexes searched, by [gyldan-query](../../gyldan-query/dev-docs/DESIGN.md).
+  Engine turns core's condition into gyldan-query's, supplies the values of
+  one view, and checks what needs the schema (ENG-65); gyldan-query owns what
+  a condition means (QRY-10 to QRY-15).
+
 - Writer authority identifies the target handle/unit and live session. After
   receiving it, engine rechecks the newest published state for root existence,
   closed state and other lifecycle preconditions (ENG-5).
@@ -201,7 +206,8 @@ Key enumeration merges logical keys, because local dense numbers differ
 between units. It excludes no-key scalar values and removals. A list has no
 stored length; shortening or insertion is the caller's sequence of ordinary
 position writes/removals (ENG-118). Reference-valued index keys and index-owner
-encoding remain deferred; they are unnecessary for the first-build slot table.
+encoding remain deferred, with gyldan-query (its open decision 2); they are
+unnecessary for the first-build slot table.
 
 ## Views and reads
 
@@ -564,16 +570,15 @@ validate the entire tree: concept and property existence/type, ordered bounds,
 reference-range refusal and empty property names. A malformed leaf anywhere
 refuses the whole query.
 
-Evaluate all/any/not and scalar/one-entry/any-entry leaves against stored
-values. Missing values fail every test except exists; negation therefore
-includes missing values. Any-entry excludes the scalar slot. Empty all-of
-holds and empty any-of fails. Numbers compare exactly across integer, float
-and bigint, without rounding; booleans remain distinct. Ranges order only
-their allowed type: number by value, text by code point, boolean false first.
-Null, reference, NaN and other-type values stay outside even unbounded ranges.
+Translate core's tree into gyldan-query's condition once per query, and
+evaluate it with gyldan-query against each candidate's stored values: what
+all/any/not, the looks, missing values, numbers and ranges mean is designed
+there (QRY-10 to QRY-15). Engine supplies the values of the captured view,
+including the keyed entries an any-entry look reads.
 
-First-build queries scan candidates; indexes and index-owner encoding are
-deferred for alpha. A cursor owns the view that selected its results and
+First-build queries scan candidates; indexes are deferred for alpha, and the
+index key layout, including the part that names the owner, is gyldan-query's
+open decision 2. A cursor owns the view that selected its results and
 supplies the complete identity/class metadata described above; its matching
 set and metadata do not change when another transaction publishes. Raw
 condition semantics come from core, not a second expression language or Python
@@ -586,7 +591,11 @@ post-alpha priority and is expected to be needed for product release; this
 expectation does not create an approved hard release gate. Existing required
 ordered slot/history structures and the B+ tree library remain in alpha.
 Keep the query/result API stable so later indexes change execution cost,
-without changing matching, views or object construction.
+without changing matching, views or object construction. With indexes, engine
+keeps each index current as it applies records and binds it to gyldan-query
+through `IndexTraits` over the B+ tree and the captured view's root;
+gyldan-query plans the condition, chooses among the concept's indexes and runs
+the skip-scan (QRY-20 to QRY-25).
 
 ### Merge
 
@@ -660,9 +669,9 @@ and oracle algorithms independent.
 | ENG-47, ENG-48 | Slot reads/removal: tombstone masks ancestors, earlier value retained, absent remove refuses; one-property read does not gather other properties. |
 | ENG-50, ENG-53, ENG-54, ENG-55, ENG-56 | Validation: pending schema, missing definitions/types, unknown type, empty names, visible/null references, valid target subclasses, no default/required application; target restriction remains open. |
 | ENG-51, ENG-52 | Deferred migration checks/evaluator; first-build schema edits do not scan old instances. |
-| ENG-60, ENG-61, ENG-64, ENG-65, ENG-66, ENG-67, ENG-68 | Queries: inheritance/deduplication, once-only preparation, exact mixed numbers, whole-tree refusal, missing/negation/entries, stable cursor and every range type/bound. |
+| ENG-60, ENG-65, ENG-67, and QRY-10 to QRY-15 of gyldan-query (moved from ENG-61, ENG-64, ENG-66, ENG-68) | Queries: inheritance/deduplication, once-only preparation, exact mixed numbers, whole-tree refusal, missing/negation/entries, stable cursor and every range type/bound. |
 | ENG-69 | Direct result wrapping: actual derived concept, owned deduplicated descriptor graph, complete metadata before each result, recursive types and cold/stale class caches; no per-result identity/schema calls or eager property gathering; pending matching and starting-schema classes remain distinct, with canonical object-handle rules preserved. |
-| ENG-62, ENG-63 | Deferred indexes; first-build scans remain the only query path. |
+| ENG-62, ENG-63 | Deferred indexes; first-build scans remain the only query path. Their search is gyldan-query's (QRY-20 to QRY-25). |
 | ENG-70, ENG-71, ENG-72, ENG-73 | Counting tests grow history/prior writes separately; bounded-chunk boundaries, reused resolution facts and parent publication during child transaction. |
 | ENG-75, ENG-76, ENG-77, ENG-78, ENG-79 | Independent per-handle transactions, complete captured views, read-your-writes for every read form, every state refusal and unchanged transaction after rejected write. |
 | ENG-80, ENG-81, ENG-82, ENG-83, ENG-84, ENG-85, ENG-86 | Bootstrap replay, first-root naming, stable child labels, fixed-version validation, close semantics and visible-instance checks; unresolved bootstrap/child-during-transaction choices stay explicit. |

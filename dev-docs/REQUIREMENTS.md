@@ -17,7 +17,8 @@ between processes. Only the store it is given differs.
 
 - **Uses:** gyldan-core, gyldan-store, gyldan-generations, gyldan-bplus-tree,
   gyldan-grow-list, gyldan-radix-map, gyldan-object-table,
-  gyldan-key-encoding and gyldan-base.
+  [gyldan-query](../../gyldan-query/dev-docs/REQUIREMENTS.md) (for what a condition means and, with
+  indexes, how one is searched), gyldan-key-encoding and gyldan-base.
 - **Used by:** [gyldan-memory](../../gyldan-memory/dev-docs/REQUIREMENTS.md)
   and [gyldan-shared](../../gyldan-shared/dev-docs/REQUIREMENTS.md). See
   [the repository map](../../dev-docs/repo-map.md).
@@ -340,39 +341,34 @@ own changes. A **view** and its **version** are defined in ENG-131.
   from it (CORE-40); an instance has exactly one concept of its own. An
   instance that a child and its parent both hold after a merge is one
   instance and is yielded once.
-- **ENG-61.** A query evaluates its condition for each candidate. Work that
-  does not depend on the candidate is done once for the query. Its answer is
-  exactly the instances that would satisfy the condition if each were read
-  through the handle one by one (CORE-42).
+- **ENG-61.** Moved to
+  [gyldan-query](../../gyldan-query/dev-docs/REQUIREMENTS.md) as QRY-15:
+  a query's answer is exactly the instances the condition holds for.
 - **ENG-62.** *Later.* An index on a property of a concept is a derived
-  structure that applying keeps up to date and a query uses for equality and
-  range tests. With an index a query visits the matching instances, not every
-  instance.
+  structure that applying keeps up to date. How a query searches it, and
+  that the query then visits the matching instances rather than every
+  instance, is [gyldan-query](../../gyldan-query/dev-docs/REQUIREMENTS.md)'s (QRY-20 to QRY-25).
 - **ENG-63.** *Later.* An index can be dropped and built again from the state
   it indexes. It is never the only record of anything, and nothing of it is in
   a record.
-- **ENG-64.** In a query's condition, numbers compare by value, exactly and
-  with no rounding, whatever mix of 64-bit integer, float and integer of any
-  size they are: 5 equals 5.0 (CORE-43). Every other value equals only a
-  value of the same type and content. This is not the equality of stored
-  values (CORE-55, ENG-25), in which an integer and a float differ.
+- **ENG-64.** Moved to
+  [gyldan-query](../../gyldan-query/dev-docs/REQUIREMENTS.md) as QRY-10:
+  numbers compare by value.
 - **ENG-65.** A query is checked before it reads any instance (CORE-47). It is
   refused with a value error for: a concept that is not a concept; a leaf on
   a property the concept does not define, itself or by inheritance; a test
   value or a bound that is not of the property's type, unless the property is
   declared `unknown`; a range on a property that holds references; a bound
   that has no order (a null, a reference or NaN); and an empty property name.
-- **ENG-66.** A test other than "exists" is false for a property with no
-  stored value, whatever its definition's default, so a negation of it is
-  true (CORE-44). A test on any entry is true when at least one keyed entry
-  that holds a value passes it; the single value is not an entry.
+- **ENG-66.** Moved to
+  [gyldan-query](../../gyldan-query/dev-docs/REQUIREMENTS.md) as QRY-11 and QRY-14:
+  no value, negation, and tests on any entry.
 - **ENG-67.** The instances a listing or a query yields are those that matched
   in one state, when it was started (CORE-48). Nothing committed while the
   cursor is read changes what it yields.
-- **ENG-68.** A range orders values of one type (CORE-46): numbers by value
-  (ENG-64), text by code point, and false before true. A null, a reference,
-  NaN and a value of another type than the bounds are outside every range,
-  also a range with no bounds.
+- **ENG-68.** Moved to
+  [gyldan-query](../../gyldan-query/dev-docs/REQUIREMENTS.md) as QRY-13:
+  ranges.
 - **ENG-69.** The C++ listing/query API supplies results from which the
   object layer can construct instances of their actual concepts directly
   (CORE-122). Each result supplies its instance UUID, actual concept identity,
@@ -947,13 +943,13 @@ in all of them while retaining readable stale views (ENG-32, ENG-38).
   alignment against the uniform provider maximum, overflow in size
   calculation, and a transaction whose individually fitting values cross
   several same-capacity segments. Larger-segment success is deferred.
-- Queries: numbers of every mix compared (ENG-64); each refusal of ENG-65;
-  missing values, negation and any entry (ENG-66); a cursor read while
-  commits are made (ENG-67); ranges over each kind, with and without bounds
-  (ENG-68); the order of a listing across inheriting concepts and the open
+- Queries: numbers of every mix compared (QRY-10 of gyldan-query); each
+  refusal of ENG-65; missing values, negation and any entry (QRY-11, QRY-14);
+  a cursor read while commits are made (ENG-67); ranges over each kind, with
+  and without bounds (QRY-13); the order of a listing across inheriting concepts and the open
   transaction (ENG-44); an instance held by a child and its parent after a
   merge yielded once (ENG-60); every query's answer checked against reading
-  each instance through the handle (ENG-61).
+  each instance through the handle (QRY-15 of gyldan-query).
 - ENG-69: a base-concept query yields derived instances with their actual
   concept identities and complete class-construction metadata. Count boundary
   calls to prove wrapping requires no per-result identification/schema reads.
@@ -1011,7 +1007,8 @@ in all of them while retaining readable stale views (ENG-32, ENG-38).
 
 - Files, locks, recovery and readers in other processes:
   [gyldan-shared](../../gyldan-shared/dev-docs/REQUIREMENTS.md).
-- Choosing which index a query uses when there are several.
+- Choosing which index a query uses when there are several:
+  [gyldan-query](../../gyldan-query/dev-docs/REQUIREMENTS.md) (QRY-25).
 - Reclaiming space.
 - Applying a definition's `default`, and insisting on a value for a
   `required` property (ENG-56): the callers above.
@@ -1043,8 +1040,10 @@ undoing what is built first.
   transaction that is open when it runs; the engine starts, commits and
   rolls back none on its account.
 - **Indexes:** ENG-62 and ENG-63. In the first build every query evaluates
-  its condition for each instance of the concept. When they are added, an
-  index changes what a query costs and never what it answers, and whether a
+  its condition for each instance of the concept, with gyldan-query's
+  evaluation (QRY-15). When they are added, gyldan-query searches them
+  (QRY-20), an index changes what a query costs and never what it answers,
+  and whether a
   property is indexed is a value of its definition, written and recorded
   like any other value (ENG-106). Scan queries satisfy the first alpha.
   Query indexing is a near-term post-alpha priority and is expected to be
@@ -1065,9 +1064,10 @@ Decisions that go with them, to be made then:
   gyldan-generations' types. It depends on whether the store's definition
   offers named roots (deferred in gyldan-store).
 - **What an index means** for a handle fixed at an earlier change, for a
-  child layer, and for values read through a migration.
-- **Which part of an index key names an instance,** and with it the part for
-  a reference with no target (KEY-30 and KEY-27 of gyldan-key-encoding).
+  child layer, and for values read through a migration. Shared with
+  gyldan-query (its open decision 7).
+- **Which part of an index key names an instance:** moved to
+  [gyldan-query](../../gyldan-query/dev-docs/REQUIREMENTS.md), open decision 2.
 - **How the evaluator of ENG-52 is supplied** so that the engine still names
   no language. See gyldan-python, where a migration is declared as
   expressions over the old instance.
