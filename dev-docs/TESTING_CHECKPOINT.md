@@ -5,6 +5,30 @@ It does not require a power-off recovery or native storage rebuild. The local
 `gyldan-alpha-0.0.0` tag remains the original development snapshot; subsequent
 fixes are ordinary commits and do not move that tag.
 
+## Pinned sources
+
+- Workspace lock: `268ca689da662f6f16bbd7c85f1592d576e65c82`.
+- Engine: `091ffe24ff80642522bb7da375a9b7099ab35795`.
+- Memory: `1f6d7da0cd32b7f2e0fb263d36f9daff60f106a1`.
+- GCI source snapshot: `b5e310b9d812010c349d289ed70a9ecbe729143c32f72fb153467ca3e0d4d20c`.
+
+The 505-file GCI input contains committed sources and their pinned dependencies.
+Later concurrent Shared/provider changes are outside this checkpoint. The local
+isolated copy is at `gyldan-memory/build/wcp/source`, with dependency sources in
+`_gci_deps` and the commit inventory in `../checkpoint.json`. From that source
+directory, using an installed C++23 toolchain and CMake 3.25 or newer:
+
+```sh
+cmake --preset debug -DGYLDAN_DEPENDENCY_ROOT=E:/projects/limbo/gyldan-wz/gyldan-memory/build/wcp/source/_gci_deps
+cmake --build --preset debug --parallel 2
+ctest --preset debug
+```
+
+If relocated, use the new absolute path to `_gci_deps`. Use `release` for the
+corresponding Release configuration. On the Pi, one
+compiler job avoids competing with other builds. The test configuration can
+fetch its pinned GoogleTest dependency; an existing cache also works.
+
 ## Available for testing
 
 - Heap database ownership, fresh sessions, root bootstrap at change 1 and
@@ -41,9 +65,12 @@ Python wrapper fault-adapter tests are separate from native binding integration.
 The 16 provider regression groups pass strict MSVC Debug and Release, including
 same-session retry, both end acknowledgments, independent unit writers, repair
 refusal without UUID consumption, lifecycle failures and error context.
-The complete local suite, source/install consumers and current platform matrix
-are recorded in [VALIDATION.md](VALIDATION.md). Pending matrix results are not
-represented as passed checks.
+GCI passed all 13 profiles: 24 configurations and 1,360 CTest cases, with no
+failures, errors or skips. This covers Windows 10/11, WSL GCC/Clang, Raspberry
+Pi and macOS arm64/x86_64, plus GCC/Clang ASan+UBSan. The macOS x86_64 profile
+uses Rosetta on Apple Silicon. Exact compilers, source/install consumers,
+JUnit artifacts and report directories are recorded in
+[VALIDATION.md](VALIDATION.md).
 
 Native power-loss durability, crash-cut recovery, sealed restart, native
 rebuilding and multiprocess qualification remain Shared/provider work. They

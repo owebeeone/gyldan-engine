@@ -93,7 +93,8 @@ void indexed_unit_metadata_round_trips_with_previous_roots_and_opaque_publicatio
     Storage reopened(unit.base);
     require(Metadata::require(reopened.latest()) == changed, "descriptor reopen depended on a process cache or journal replay");
     const auto bytes = raw(published, Metadata::key());
-    require(bytes.size() == 90, "core descriptor grew with history/child lists or acquired a baseline/position payload");
+    require(bytes.size() == 98 && Metadata::format(published) == engine::UnitMetadataVersion::child_definitions,
+            "core descriptor lost its fixed versioned layout");
     const auto identity = initial.definition.id.bytes();
     require(std::search(bytes.begin(), bytes.end(), identity.begin(), identity.end()) == bytes.end(), "descriptor duplicated a raw UUID instead of its pool ID");
     const auto label = base::view_of(initial.definition.label);
@@ -132,6 +133,7 @@ struct CountingRead {
     Storage::View view;
     unsigned rows = 0;
     auto get(Storage::KeyView key) { ++rows; return view.get(key); }
+    auto find_intern(Storage::KeyView key) { return view.find_intern(key); }
     auto interned(engine::InternId identity) { return view.interned(identity); }
 };
 void selector_lists_are_indexed_and_loaded_only_by_explicit_history_or_children_access() {
@@ -157,7 +159,7 @@ void selector_lists_are_indexed_and_loaded_only_by_explicit_history_or_children_
     require(Metadata::require(core_read) == descriptor && core_read.rows == 1, "ordinary metadata read scanned transaction selectors or children");
     require(same_history(Metadata::history_metadata(view), history), "indexed large transaction metadata was truncated");
     require(Metadata::children_metadata(view).children == children.children, "indexed ordered child registry was truncated");
-    require(raw(view, Metadata::key()).size() == 90, "main descriptor contains unbounded list payloads");
+    require(raw(view, Metadata::key()).size() == 98, "main descriptor contains unbounded list payloads");
 }
 
 void malformed_metadata_has_named_damage_and_lazy_rows_are_validated_when_reached() {
@@ -180,7 +182,8 @@ void malformed_metadata_has_named_damage_and_lazy_rows_are_validated_when_reache
     bytes = original; std::copy(bytes.begin() + 10, bytes.begin() + 18, bytes.begin() + 18); corrupt_main(bytes, base::Damage::inconsistent);
     bytes = original; std::copy(bytes.begin() + 10, bytes.begin() + 18, bytes.begin() + 26); corrupt_main(bytes, base::Damage::invalid_value);
     bytes = original; std::fill(bytes.begin() + 10, bytes.begin() + 18, 255); corrupt_main(bytes, base::Damage::missing);
-    bytes = original; bytes.back() = 1; corrupt_main(bytes, base::Damage::inconsistent);
+    bytes = original; bytes[89] = 1; corrupt_main(bytes, base::Damage::inconsistent);
+    bytes = original; bytes.back() = 3; corrupt_main(bytes, base::Damage::unknown_kind);
 
     auto corrupt = unit.storage.begin();
     put(*corrupt, Metadata::key(), original);
@@ -249,6 +252,153 @@ void normal_publication_preserves_child_rows_without_decoding_or_rewriting_them(
     require(Metadata::require(initial_view) == initial && Metadata::children_metadata(initial_view).children.empty(),
             "new root could not preserve its named empty registry");
 }
+engine::UnitDefinition adoption_definition(const engine::UnitDescriptor& parent, Uuid child,
+                                           std::uint64_t ordinal, core::HandleMode mode = core::HandleMode::overlay) {
+    std::vector<core::LayerChange> birth{{parent.definition.id, parent.change}};
+    birth.insert(birth.end(), parent.base.begin(), parent.base.end());
+    return {child, parent.definition.id, mode, parent.definition.label + "." + std::to_string(ordinal), std::move(birth)};
+}
+base::Bytes definition_key(const Storage::View& view, Uuid child) {
+    const auto pooled = Layout::find_uuid(view, child);
+    require(pooled.has_value(), "missing child definition fixture pool ID");
+    return subkey(6, engine::InternIdCodec::to_external(*pooled));
+}
+base::Bytes birth_key(const Storage::View& view, Uuid child, std::uint64_t position = 0) {
+    const auto pooled = Layout::find_uuid(view, child);
+    require(pooled.has_value(), "missing child birth fixture pool ID");
+    key_encoding::KeyWriter writer;
+    engine::model_detail::number(writer, 8); engine::model_detail::number(writer, 7);
+    engine::model_detail::number(writer, engine::InternIdCodec::to_external(*pooled));
+    engine::model_detail::number(writer, position);
+    return writer.take();
+}
+void replace_word(base::Bytes& bytes, std::size_t offset, std::uint64_t value) {
+    base::Bytes encoded; engine::model_detail::append_word(encoded, value);
+    std::copy(encoded.begin(), encoded.end(), bytes.begin() + static_cast<std::ptrdiff_t>(offset));
+}
+void committed_child_definitions_are_lazy_transactional_and_survive_rewrites() {
+    Unit unit;
+    auto parent = root_descriptor(); parent.change = number(3);
+    auto initialise = unit.storage.begin(); Metadata::write(*initialise, parent); const auto initial = initialise->commit();
+    const auto first_definition = adoption_definition(parent, id(2), 1);
+    parent.next_child = parent.next_child.next();
+    auto first = unit.storage.begin(); Metadata::write_adopting_child(*first, parent, first_definition); const auto first_view = first->commit();
+    require(!Metadata::child_definition(initial, id(2)) && Metadata::child_definition(first_view, id(2)) == first_definition,
+            "child definition escaped its parent publication or did not persist");
+    const auto second_definition = adoption_definition(parent, id(3), 2, core::HandleMode::cow);
+    parent.next_child = parent.next_child.next();
+    auto second = unit.storage.begin(); Metadata::write_adopting_child(*second, parent, second_definition); const auto published = second->commit();
+    CountingRead selected{published};
+    require(Metadata::child_definition(selected, id(2)) == first_definition && selected.rows == 4,
+            "lazy child lookup hydrated unrelated child IDs/definitions");
+    CountingRead absent{published};
+    require(!Metadata::child_definition(absent, id(99)) && absent.rows == 1, "absent child lookup scanned the registry");
+    Storage reopened(unit.base);
+    require(Metadata::child_definition(reopened.latest(), id(3)) == second_definition, "reopen needed child-file or process-cache definition state");
+    const auto key = definition_key(published, id(2));
+    const auto original_cell = published.get(engine::model_detail::storage_bytes(key));
+    auto rewrite = unit.storage.begin(); parent.change = number(4);
+    Metadata::write_preserving_children(*rewrite, parent); const auto after = rewrite->commit();
+    const auto retained_cell = after.get(engine::model_detail::storage_bytes(key));
+    require(original_cell && retained_cell && original_cell->data() == retained_cell->data() &&
+            Metadata::child_definition(after, id(2)) == first_definition,
+            "ordinary metadata rewrite copied or lost a committed definition");
+    auto complete = unit.storage.begin(); Metadata::write(*complete, parent, {}, {{id(2), id(3)}}); const auto full = complete->commit();
+    require(Metadata::child_definition(full, id(2)) == first_definition && Metadata::child_definition(full, id(3)) == second_definition,
+            "explicit registry rewrite discarded stable child definitions");
+    auto candidate = unit.storage.begin(); auto tentative = parent; tentative.next_child = tentative.next_child.next();
+    const auto third_definition = adoption_definition(parent, id(4), 3);
+    Metadata::write_adopting_child(*candidate, tentative, third_definition);
+    require(Metadata::child_definition(*candidate, id(4)) == third_definition && !Metadata::child_definition(unit.storage.latest(), id(4)),
+            "staged definition was not private to the parent transaction");
+    candidate->abort();
+    require(!Metadata::child_definition(unit.storage.latest(), id(4)) && Metadata::require(unit.storage.latest()) == parent,
+            "abandoning an adoption published its definition or consumed its ordinal");
+    auto damaged_sibling = unit.storage.begin(); put(*damaged_sibling, birth_key(full, id(3)), base::Bytes{1});
+    const auto damaged = damaged_sibling->commit();
+    require(Metadata::child_definition(damaged, id(2)) == first_definition, "unrelated child birth damage broke selected lazy lookup");
+    refuses<base::Damaged>(base::Damage::cut_short, [&] { static_cast<void>(Metadata::child_definition(damaged, id(3))); });
+}
+void legacy_metadata_is_readable_without_inventing_child_definition_authority() {
+    Unit unit;
+    auto parent = root_descriptor(); parent.change = number(2); parent.next_child = parent.next_child.next();
+    auto writer = unit.storage.begin(); Metadata::write(*writer, parent, {}, {{id(2)}}); const auto current = writer->commit();
+    auto original_bytes = raw(current, Metadata::key()); original_bytes.resize(90);
+    auto legacy_writer = unit.storage.begin(); put(*legacy_writer, Metadata::key(), original_bytes); const auto legacy = legacy_writer->commit();
+    require(Metadata::format(legacy) == engine::UnitMetadataVersion::legacy && Metadata::require(legacy) == parent &&
+            Metadata::children_metadata(legacy).children == std::vector{id(2)} && !Metadata::child_definition(legacy, id(2)),
+            "legacy ID-only metadata became unreadable or fabricated birth authority");
+    auto preserve = unit.storage.begin(); parent.change = number(3); Metadata::write_preserving_children(*preserve, parent);
+    const auto kept = preserve->commit();
+    require(Metadata::format(kept) == engine::UnitMetadataVersion::legacy && raw(kept, Metadata::key()).size() == 90 &&
+            !Metadata::child_definition(kept, id(2)), "ordinary legacy rewrite silently invented a definition format");
+    const auto fresh = adoption_definition(parent, id(3), 2, core::HandleMode::cow);
+    parent.next_child = parent.next_child.next();
+    auto append = unit.storage.begin(); Metadata::write_adopting_child(*append, parent, fresh); const auto upgraded = append->commit();
+    require(Metadata::format(upgraded) == engine::UnitMetadataVersion::child_definitions &&
+            Metadata::children_metadata(upgraded).children == std::vector{id(2), id(3)} &&
+            !Metadata::child_definition(upgraded, id(2)) && Metadata::child_definition(upgraded, id(3)) == fresh,
+            "v1 append fabricated an old proof or lost the new committed definition");
+}
+void child_definition_ordinal_owner_and_birth_damage_are_refused() {
+    Unit unit;
+    auto parent = root_descriptor(); parent.change = number(3);
+    auto initial = unit.storage.begin(); Metadata::write(*initial, parent); initial->commit();
+    const auto definition = adoption_definition(parent, id(2), 1);
+    parent.next_child = parent.next_child.next();
+    auto writer = unit.storage.begin(); Metadata::write_adopting_child(*writer, parent, definition); const auto valid = writer->commit();
+    const auto key = definition_key(valid, id(2));
+    const auto original = raw(valid, key);
+    const auto corrupt_header = [&](base::Bytes bytes, base::Damage damage) {
+        auto candidate = unit.storage.begin(); put(*candidate, key, bytes); const auto corrupt = candidate->commit();
+        require(Metadata::require(corrupt) == parent, "descriptor read eagerly decoded child definitions");
+        refuses<base::Damaged>(damage, [&] { static_cast<void>(Metadata::child_definition(corrupt, id(2))); });
+    };
+    auto bytes = original; bytes.pop_back(); corrupt_header(bytes, base::Damage::cut_short);
+    bytes = original; bytes.push_back(0); corrupt_header(bytes, base::Damage::trailing_bytes);
+    bytes = original; replace_word(bytes, 0, 0); corrupt_header(bytes, base::Damage::inconsistent);
+    bytes = original; replace_word(bytes, 0, 2); corrupt_header(bytes, base::Damage::inconsistent);
+    bytes = original; replace_word(bytes, 8, engine::InternIdCodec::to_external(*Layout::find_uuid(valid, parent.definition.id)));
+    corrupt_header(bytes, base::Damage::inconsistent);
+    bytes = original; replace_word(bytes, 16, engine::InternIdCodec::to_external(*Layout::find_uuid(valid, id(2))));
+    corrupt_header(bytes, base::Damage::inconsistent);
+    bytes = original; bytes[24] = 2; corrupt_header(bytes, base::Damage::invalid_value);
+    bytes = original; replace_word(bytes, 25, engine::InternIdCodec::to_external(*Layout::find_name(valid, parent.definition.label)));
+    corrupt_header(bytes, base::Damage::inconsistent);
+    bytes = original; replace_word(bytes, 33, 0); corrupt_header(bytes, base::Damage::inconsistent);
+    auto birth_writer = unit.storage.begin(); put(*birth_writer, key, original);
+    auto birth = raw(valid, birth_key(valid, id(2))); replace_word(birth, 8, 4);
+    put(*birth_writer, birth_key(valid, id(2)), birth); const auto future = birth_writer->commit();
+    refuses<base::Damaged>(base::Damage::inconsistent, [&] { static_cast<void>(Metadata::child_definition(future, id(2))); });
+    auto candidate = unit.storage.begin(); auto next = parent; next.next_child = next.next_child.next();
+    auto foreign = adoption_definition(parent, id(3), 2); foreign.parent = id(99);
+    refuses<base::Damaged>(base::Damage::inconsistent, [&] { Metadata::write_adopting_child(*candidate, next, foreign); });
+    auto wrong_label = adoption_definition(parent, id(3), 2); wrong_label.label = parent.definition.label + ".99";
+    refuses<base::Damaged>(base::Damage::inconsistent, [&] { Metadata::write_adopting_child(*candidate, next, wrong_label); });
+    auto wrong_birth = adoption_definition(parent, id(3), 2); wrong_birth.creation_version.front().change = number(2);
+    refuses<base::Damaged>(base::Damage::inconsistent, [&] { Metadata::write_adopting_child(*candidate, next, wrong_birth); });
+    candidate->abort();
+}
+void nested_birth_is_immutable_but_bounded_by_parent_ancestry() {
+    Unit unit;
+    engine::UnitDescriptor parent{id(1), {id(2), id(1), core::HandleMode::overlay, "main.1", {{id(1), number(2)}}},
+        number(4), {{id(1), number(5)}}, false, engine::ChildOrdinal::first()};
+    auto initial = unit.storage.begin(); Metadata::write(*initial, parent); initial->commit();
+    const auto child = adoption_definition(parent, id(3), 1, core::HandleMode::cow);
+    parent.next_child = parent.next_child.next();
+    auto create = unit.storage.begin(); Metadata::write_adopting_child(*create, parent, child); const auto born = create->commit();
+    auto advance = unit.storage.begin(); parent.change = number(5); parent.base.front().change = number(8);
+    Metadata::write_preserving_children(*advance, parent); const auto latest = advance->commit();
+    require(Metadata::child_definition(latest, id(3)) == child && Metadata::child_definition(born, id(3)) == child,
+            "later parent ancestry changed the committed nested birth view");
+    const auto row = birth_key(latest, id(3), 1);
+    const auto original = raw(latest, row);
+    for (const auto outside : {1U, 9U}) {
+        auto bytes = original; replace_word(bytes, 8, outside);
+        auto writer = unit.storage.begin(); put(*writer, row, bytes); const auto bad = writer->commit();
+        refuses<base::Damaged>(base::Damage::inconsistent, [&] { static_cast<void>(Metadata::child_definition(bad, id(3))); });
+    }
+}
 } // namespace
 
 int main() {
@@ -259,5 +409,9 @@ int main() {
         malformed_metadata_has_named_damage_and_lazy_rows_are_validated_when_reached();
         structural_refusals_and_private_candidate_abort_preserve_the_published_root();
         normal_publication_preserves_child_rows_without_decoding_or_rewriting_them();
+        committed_child_definitions_are_lazy_transactional_and_survive_rewrites();
+        legacy_metadata_is_readable_without_inventing_child_definition_authority();
+        child_definition_ordinal_owner_and_birth_damage_are_refused();
+        nested_birth_is_immutable_but_bounded_by_parent_ancestry();
     } catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }
 }

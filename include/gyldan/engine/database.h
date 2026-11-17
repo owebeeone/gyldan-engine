@@ -277,11 +277,11 @@ private:
     }
     static void record_metadata(State& state, typename Storage::Writer& writer, const std::shared_ptr<Unit>& unit,
                                 const Publication& publication, bool closed = false,
-                                std::optional<std::vector<core::Uuid>> registered = {}) {
-        const auto child_count = registered ? registered->size() : unit->child_ids.size();
+                                std::optional<UnitDefinition> registered = {}) {
+        const auto child_count = unit->child_ids.size() + (registered ? 1U : 0U);
         UnitDescriptor descriptor{state.logical, definition(unit), publication.change, coordinates(publication.base), closed,
             ChildOrdinalCodec::from_external(static_cast<std::uint64_t>(child_count) + 1)};
-        if (registered) { UnitMetadata<Storage>::write(writer, descriptor, {publication.creations, publication.touched}, {std::move(*registered)}); }
+        if (registered) { UnitMetadata<Storage>::write_adopting_child(writer, descriptor, *registered, {publication.creations, publication.touched}); }
         else { UnitMetadata<Storage>::write_preserving_children(writer, descriptor, {publication.creations, publication.touched}); }
     }
 
@@ -941,9 +941,8 @@ private:
             record_metadata(*database, *writer, unit, *publication);
             auto parent_publication = std::make_shared<Publication>(Publication{base.front().storage, base.front().change, {}, {}, {}, attempt_id, recording.publication_bytes()});
             parent_publication->base.assign(base.begin() + 1, base.end());
-            auto children = parent->child_ids; children.push_back(id);
             Layout::publication(*parent_writer, attempt_id, parent_publication->prior);
-            record_metadata(*database, *parent_writer, parent, *parent_publication, false, children);
+            record_metadata(*database, *parent_writer, parent, *parent_publication, false, definition(unit));
             parent->children.reserve(parent->children.size() + 1); parent->child_ids.reserve(parent->child_ids.size() + 1); unit->history.reserve(1);
             database->units.emplace(id, unit);
             try {
@@ -1257,11 +1256,10 @@ public:
                 const auto& layers = candidate.base->layers();
                 auto publication = std::make_shared<Publication>(Publication{layers.front().storage, layers.front().change, {}, {}, {}, candidate.header.transaction, candidate.header.before});
                 publication->base.assign(layers.begin() + 1, layers.end());
-                auto children = candidate.parent->child_ids; children.push_back(candidate.header.handle);
-                candidate.parent->child_ids.reserve(children.size());
+                candidate.parent->child_ids.reserve(candidate.parent->child_ids.size() + 1);
                 state_->outcomes.try_emplace(std::pair{candidate.parent->id, candidate.header.transaction}, core::TransactionOutcome::unknown());
                 Layout::publication(*candidate.parent_writer, candidate.header.transaction, candidate.header.before);
-                record_metadata(*state_, *candidate.parent_writer, candidate.parent, *publication, false, children);
+                record_metadata(*state_, *candidate.parent_writer, candidate.parent, *publication, false, *candidate.child_definition);
                 publication->storage = candidate.parent_writer->commit();
                 candidate.parent->latest = publication; candidate.parent->child_ids.push_back(candidate.header.handle);
                 state_->outcomes.at({candidate.parent->id, candidate.header.transaction}) = core::TransactionOutcome::committed();
@@ -1307,9 +1305,8 @@ public:
                 const auto layers = candidate.base->layers();
                 parent_publication = std::make_shared<Publication>(Publication{layers.front().storage, layers.front().change, {}, {}, {}, candidate.header.transaction, candidate.header.before});
                 parent_publication->base.assign(layers.begin() + 1, layers.end());
-                auto children = candidate.parent->child_ids; children.push_back(candidate.unit->id);
                 Layout::publication(*candidate.parent_writer, candidate.header.transaction, candidate.header.before);
-                record_metadata(*state_, *candidate.parent_writer, candidate.parent, *parent_publication, false, children);
+                record_metadata(*state_, *candidate.parent_writer, candidate.parent, *parent_publication, false, *candidate.child_definition);
             }
             publication->storage = candidate.writer->commit();
             if (parent_publication) { parent_publication->storage = candidate.parent_writer->commit(); candidate.parent->latest = parent_publication; }

@@ -15,9 +15,8 @@ same-session retry, stopped-writer recovery under authority, independent
 writers and diagnostic context. Power-off recovery/rebuild is not a gate.
 
 The original `gyldan-alpha-0.0.0` tag is preserved as a development snapshot.
-Use the later working checkpoint commits for Engine/Memory testing. The
-cross-platform rerun for that correction is separate from the older archived
-runs below; those older runs do not qualify the revised same-session policy.
+Use the later working checkpoint commits for Engine/Memory testing. The GCI
+input below includes the revised same-session policy and portable test oracle.
 
 ## Implementation exercised
 
@@ -35,7 +34,7 @@ runs below; those older runs do not qualify the revised same-session policy.
   first-use schema caching, no ordinary-value read cache, and incremental
   foreign publication refresh independent of older history length.
 
-## Local evidence
+## Archived local evidence
 
 MSVC Release passed the combined 51-case Engine/Memory CTest suite before the
 last isolated merge-staging regression was added. This includes the current
@@ -54,25 +53,65 @@ capture/replay with writable continuation, source/install consumers, independent
 header compilation and source rules. Individual structure-model oracles are
 reused from their owner repositories; they are not copied into this project.
 
-## GCI
+## GCI working checkpoint
 
-Checkpoint snapshot: **f216f6b887f0**, 487 files. Machine groups run concurrently;
-profiles within each host run sequentially. The matrix includes Debug and
-Release, package/source consumers, and GCC/Clang ASan+UBSan profiles. Machine
-login/compiler configuration stays outside the tracked source.
+Pinned sources:
 
-This snapshot exposed a typed-integer mistake in Memory's consumer example;
-the corrected example subsequently passed all four local source/install
-consumer checks. It also precedes the final review corrections for lifecycle
-outcomes, trusted Core record-construction budgets, storage-limit diagnostics
-and accepted no-op record delivery. It is not the final acceptance snapshot.
-Record the replacement snapshot and completed report IDs before claiming
-platform acceptance.
+- Workspace lock: `268ca689da662f6f16bbd7c85f1592d576e65c82`.
+- Engine: `091ffe24ff80642522bb7da375a9b7099ab35795`.
+- Memory: `1f6d7da0cd32b7f2e0fb263d36f9daff60f106a1`.
+- GCI snapshot: `b5e310b9d812010c349d289ed70a9ecbe729143c32f72fb153467ca3e0d4d20c`,
+  505 committed-source files including pinned dependencies.
 
-The preceding checkpoint `bc6881ba45fb` passed WSL GCC/Clang. It exposed and
-led to fixes for a Mac entropy declaration, an older-MSVC test include and an
-MSVC Release test-hook warning. Simultaneous Pi filesystem builds hit their
-deadlines under load; the final run serializes those profiles.
+Machine groups ran concurrently; profiles within each host ran sequentially.
+GCI's normal workers checked the source, compiler identity and architecture,
+configured C++23, built, ran CTest and installed the packages. The suites include
+standalone public headers, structure models, Core conformance and four
+source/installed-package consumer checks per configuration. Login and compiler
+configuration remains outside the tracked source.
+
+| Profiles | Compiler | Configurations | Result |
+| --- | --- | --- | --- |
+| `win11-x64-ntfs`, `win11-x64-refs` | MSVC 19.44.35228 | Debug, Release | Passed |
+| `win10-x64-ntfs`, `win10-x64-refs` | MSVC 19.33.31630 | Debug, Release | Passed |
+| `wsl-gcc` | GCC 14.3.0 | Debug, Release | Passed |
+| `wsl-clang` | Clang 18.1.8 | Debug, Release | Passed |
+| `macos-arm`, `macos-x86` | Apple Clang 21.0.0 | Debug, Release | Passed |
+| `rpi-xfs`, `rpi-btrfs` | GCC 14.2.0, aarch64 | Debug, Release | Passed |
+| `rpi` | GCC 14.2.0, aarch64 | Debug, Release | Passed on retry |
+| `wsl-gcc-sanitize` | GCC 14.3.0, ASan + UBSan | Sanitize | Passed |
+| `wsl-clang-sanitize` | Clang 18.1.8, ASan + UBSan | Sanitize | Passed |
+
+The actual CTest JUnit artifacts confirm **1,360 passed test cases across 24
+configurations and 13 profiles**, with **zero failures, errors or skips**.
+There are 56 cases per Windows configuration and 57 per POSIX configuration.
+These totals include 22 Debug/Release configurations and two sanitizer
+configurations; they do not count the earlier failed primary Pi build.
+
+The macOS x86_64 binaries ran through Rosetta on Apple Silicon; this does not
+qualify native Intel hardware. Filesystem profiles exercise heap Engine/Memory
+builds and tests, not native database persistence. Concurrent Shared/provider
+edits made after the pinned commits are outside this checkpoint.
+
+Report directories under `~/.gci/runs/`:
+
+| Directory | Evidence |
+| --- | --- |
+| `20261117-174301-accept-cwxnv5sw` | Windows 11, WSL GCC/Clang and both sanitizers |
+| `20261117-174302-accept-twe6mhsq` | Windows 10 NTFS/ReFS |
+| `20261117-174302-accept-s8we25ow` | macOS arm64 and Rosetta x86_64 |
+| `20261117-174305-accept-3q7ik0b3` | Pi XFS/Btrfs and failed initial primary attempt |
+| `20261117-175328-accept-fa7v2zb5` | Primary Pi retry |
+
+The initial primary Pi build exhausted compiler temporary space on the SD
+filesystem. Its retry uses the identical snapshot, a roomier lab-disk cache
+and one compiler job. The failed log is retained; it is not counted as a pass.
+Raw JUnit XML is collected locally in `gyldan-memory/build/gci-junit/`, with
+the parsed inventory in `gyldan-memory/build/gci-junit-summary.json`.
+
+Earlier snapshots `bc6881ba45fb` and `f216f6b887f0` exposed portable-header,
+test-warning and consumer-example issues that were corrected before this
+checkpoint. Their results do not qualify the revised same-session policy.
 
 ## Limits
 

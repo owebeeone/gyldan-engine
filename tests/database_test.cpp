@@ -349,9 +349,20 @@ void parent_adoption_and_required_unit_loading_do_not_touch_siblings() {
     auto storage = original.open(base::CountingUuidSource{}); auto parent = storage->get_handle("main"); const auto fixture = populate(parent);
     auto first = parent.create_handle(core::HandleMode::overlay); auto second = parent.create_handle(core::HandleMode::cow);
     const auto root_storage = factory.open(parent.uuid()); factory.state->blocked = second.uuid(); const auto opened = factory.state->opens;
+    using Metadata = engine::UnitMetadata<RetainedFactory::Storage>;
+    const auto first_definition = Metadata::require(factory.state->units.at(first.uuid()).latest()).definition;
+    const auto second_definition = Metadata::require(factory.state->units.at(second.uuid()).latest()).definition;
+    require(Metadata::child_definition(root_storage.latest(), first.uuid()) == first_definition &&
+            Metadata::child_definition(root_storage.latest(), second.uuid()) == second_definition && factory.state->opens == opened,
+            "lazy parent definition lookup opened a child or lost actual creation metadata");
     Database adopted(database_id, factory); adopted.adopt(root_storage);
     auto session = adopted.open(base::CountingUuidSource{}); auto root = session->get_handle("main");
     require(factory.state->opens == opened && root.concept_of(fixture.instance) == fixture.concept_id, "adopting/reading parent opened a child");
+    root.start_transaction(); root.set_store("preserve-child-definitions", core::Key::none(), integer(9)); root.commit();
+    root.start_transaction(); root.set_store("preserve-child-definitions", core::Key::none(), integer(10)); root.rollback();
+    require(Metadata::child_definition(root_storage.latest(), first.uuid()) == first_definition &&
+            Metadata::child_definition(root_storage.latest(), second.uuid()) == second_definition && factory.state->opens == opened,
+            "ordinary parent commit/rollback changed definitions or opened a sibling");
     adopted.ensure_required_unit(first.uuid());
     require(factory.state->opens == opened + 1, "selected child loading opened its sibling");
     bool failed = false; try { adopted.ensure_required_unit(second.uuid()); } catch (const std::runtime_error&) { failed = true; }
@@ -395,8 +406,16 @@ void parent_replay_adopts_without_child_io_then_repairs_only_required_child() {
     Receiver receiver(Database(database_id, replacement), typename Database::OrdinalMarkEncoding{}, Database::ReplayMode::fresh, Database::ChildReplayPolicy::adoption_only);
     for (const auto& unit : parent_changes) { auto validated = engine::validate_change(unit); engine::apply_change(receiver, validated); }
     require(replacement.state->makes == 1 && replacement.state->opens == 0, "parent reconstruction made/opened a child or merge source");
+    const auto saved_definition = engine::UnitMetadata<RetainedFactory::Storage>::child_definition(
+        replacement.state->units.at(root.uuid()).latest(), child.uuid());
+    require(saved_definition == birth && replacement.state->makes == 1 && replacement.state->opens == 0,
+            "adoption-only replay did not persist an independent parent definition proof");
+    Database checkpoint_owner(database_id, replacement); checkpoint_owner.adopt(replacement.state->units.at(root.uuid()));
+    require(engine::UnitMetadata<RetainedFactory::Storage>::child_definition(
+        replacement.state->units.at(root.uuid()).latest(), child.uuid()) == birth && replacement.state->opens == 0,
+        "reopened checkpoint owner needed an unrelated child file to establish definition authority");
     const auto parent_generation = replacement.state->units.at(root.uuid()).latest().generation();
-    receiver.initialize_required_unit(*birth);
+    receiver.initialize_required_unit(*saved_definition);
     require(replacement.state->units.at(root.uuid()).latest().generation() == parent_generation, "child initialization republished parent adoption");
     for (const auto& unit : child_changes) { auto validated = engine::validate_change(unit); engine::apply_change(receiver, validated); }
     auto repaired = receiver.finish(); auto session = repaired.open(base::CountingUuidSource{}); auto after = session->get_handle("main");
@@ -549,8 +568,33 @@ void known_staging_io_is_unit_local_consumed_once_and_repairs_under_authority() 
         root.rollback();
     }
 }
+void failed_child_staging_publishes_no_definition_and_retry_keeps_the_ordinal() {
+    using Database = engine::BasicDatabase<RetainedFactory>;
+    using Metadata = engine::UnitMetadata<RetainedFactory::Storage>;
+    RetainedFactory factory; CountedSource source; ControlledJournal journal;
+    Database database(database_id, factory); auto session = database.open(source, journal); auto root = session->get_handle("main");
+    const auto baseline = root.version(); const auto root_storage = factory.state->units.at(root.uuid());
+    const auto initial = root_storage.latest(); const auto descriptor = Metadata::require(initial);
+    journal.state->staging_io = true;
+    bool failed = false;
+    try { static_cast<void>(root.create_handle(core::HandleMode::overlay)); }
+    catch (const engine::JournalError& error) { failed = error.phase() == engine::JournalPhase::staging && error.known_noncommit(); }
+    require(failed && root.children().empty() && root.version() == baseline, "staging failure published child adoption state");
+    std::optional<core::Uuid> orphan;
+    for (const auto& [id, storage] : factory.state->units) {
+        if (id != root.uuid()) { orphan = id; require(storage.latest().empty(), "failed child unexpectedly acquired committed metadata"); }
+    }
+    require(orphan && !Metadata::child_definition(root_storage.latest(), *orphan) && Metadata::require(root_storage.latest()) == descriptor,
+            "failed lifecycle staged a definition or consumed the parent ordinal");
+    auto child = root.create_handle(core::HandleMode::cow);
+    const engine::UnitDefinition expected{child.uuid(), root.uuid(), core::HandleMode::cow, child.label(), baseline.layers()};
+    require(child.label() == "main.1" && Metadata::child_definition(root_storage.latest(), child.uuid()) == expected &&
+            !Metadata::child_definition(root_storage.latest(), *orphan) && journal.state->repairs == 1 && factory.state->stales == 0,
+            "healthy same-session lifecycle retry lost exact definition/ordinal or revived an orphan");
+    require(!Metadata::child_definition(initial, child.uuid()), "later adoption rewrote the old checkpoint");
+}
 }
 int main() {
-    try { lifecycle_versions_transactions_and_reopen(); layered_modes_merge_store_and_history(); distinct_sessions_and_shared_handle_copies(); complete_capture_replays_without_historical_source_draws(); failed_bootstrap_retries_without_a_second_root_lifecycle(); trusted_root_adoption_rebuilds_only_metadata_and_refreshes_published_roots(); child_refusal_precedes_source_journal_factory_and_storage_work(); journal_failures_retain_accepted_pending_and_preserve_committed_outcomes(); parent_adoption_and_required_unit_loading_do_not_touch_siblings(); merge_requires_child_and_parent_authorities_across_engine_owners(); parent_replay_adopts_without_child_io_then_repairs_only_required_child(); foreign_newest_reads_walk_only_new_roots_and_abandoned_attempts_are_known(); merge_staging_failures_are_classified_without_an_open_endpoint(); lifecycle_staging_failures_always_have_outcomes_and_retry_cleanly(); lifecycle_factory_storage_and_metadata_failures_are_known_noncommits(); known_staging_io_is_unit_local_consumed_once_and_repairs_under_authority(); }
+    try { lifecycle_versions_transactions_and_reopen(); layered_modes_merge_store_and_history(); distinct_sessions_and_shared_handle_copies(); complete_capture_replays_without_historical_source_draws(); failed_bootstrap_retries_without_a_second_root_lifecycle(); trusted_root_adoption_rebuilds_only_metadata_and_refreshes_published_roots(); child_refusal_precedes_source_journal_factory_and_storage_work(); journal_failures_retain_accepted_pending_and_preserve_committed_outcomes(); parent_adoption_and_required_unit_loading_do_not_touch_siblings(); merge_requires_child_and_parent_authorities_across_engine_owners(); parent_replay_adopts_without_child_io_then_repairs_only_required_child(); foreign_newest_reads_walk_only_new_roots_and_abandoned_attempts_are_known(); merge_staging_failures_are_classified_without_an_open_endpoint(); lifecycle_staging_failures_always_have_outcomes_and_retry_cleanly(); lifecycle_factory_storage_and_metadata_failures_are_known_noncommits(); known_staging_io_is_unit_local_consumed_once_and_repairs_under_authority(); failed_child_staging_publishes_no_definition_and_retry_keeps_the_ordinal(); }
     catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }
 }

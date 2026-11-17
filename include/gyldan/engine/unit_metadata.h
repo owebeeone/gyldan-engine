@@ -2,6 +2,7 @@
 // Every UUID/name field uses the unit's canonical pool. Lists use indexed rows,
 // so one transaction's metadata is not limited to one allocation/object.
 #pragma once
+#include <algorithm>
 #include <cstdint>
 #include <limits>
 #include <optional>
@@ -63,6 +64,7 @@ struct UnitChildrenMetadata {
     // may include abandoned children and cannot add entries to this list.
     std::vector<core::Uuid> children;
 };
+enum class UnitMetadataVersion : std::uint64_t { legacy = 1, child_definitions = 2 };
 
 template<class Storage> struct UnitMetadata {
     using Layout = ModelLayout<Storage>;
@@ -91,12 +93,11 @@ template<class Storage> struct UnitMetadata {
         validate(descriptor);
         validate(history);
         std::uint64_t children = 0;
+        auto version = UnitMetadataVersion::child_definitions;
         const auto row = key();
         if (const auto found = writer.get(model_detail::storage_bytes(row))) {
             const auto bytes = model_detail::model_bytes(*found);
-            if (bytes.size() != descriptor_bytes) {
-                throw base::Damaged(bytes.size() < descriptor_bytes ? base::Damage::cut_short : base::Damage::trailing_bytes);
-            }
+            version = descriptor_version(bytes);
             children = model_detail::word(bytes.subspan(child_count_offset, 8));
             const auto previous_next = ChildOrdinalCodec::from_external(model_detail::word(bytes.subspan(next_child_offset, 8)));
             if (children == std::numeric_limits<std::uint64_t>::max() || ChildOrdinalCodec::to_external(previous_next) != children + 1) {
@@ -106,11 +107,59 @@ template<class Storage> struct UnitMetadata {
         if (children == std::numeric_limits<std::uint64_t>::max() || ChildOrdinalCodec::to_external(descriptor.next_child) != children + 1) {
             throw base::Damaged(base::Damage::inconsistent, "preserved child ordinal");
         }
-        write_body(writer, descriptor, history, children, nullptr);
+        write_body(writer, descriptor, history, children, nullptr, version);
+    }
+    // Append one actual creation definition in the parent's private
+    // publication. Existing IDs/definitions are retained without hydration.
+    static void write_adopting_child(Writer& writer, const UnitDescriptor& parent,
+                                     const UnitDefinition& child, const UnitHistoryMetadata& history = {}) {
+        validate(parent); validate(history);
+        const auto previous = require(writer);
+        if (previous.database_uuid != parent.database_uuid || previous.definition != parent.definition ||
+            previous.change != parent.change || previous.closed || parent.closed ||
+            parent.next_child != previous.next_child.next()) {
+            throw base::Damaged(base::Damage::inconsistent, "child adoption publication/ordinal");
+        }
+        const auto ordinal = ChildOrdinalCodec::to_external(previous.next_child);
+        validate_child(child, parent, ordinal);
+        std::vector<core::LayerChange> expected{{parent.definition.id, parent.change}};
+        expected.insert(expected.end(), parent.base.begin(), parent.base.end());
+        if (child.creation_version != expected) {
+            throw base::Damaged(base::Damage::inconsistent, "child adoption did not capture parent view");
+        }
+        if (const auto pooled = Layout::find_uuid(writer, child.id)) {
+            const auto raw = InternIdCodec::to_external(*pooled);
+            for (std::uint64_t position = 0; position + 1 < ordinal; ++position) {
+                const auto row = entry_key(Entry::child, position);
+                const auto found = writer.get(model_detail::storage_bytes(row));
+                if (!found) { throw base::Damaged(base::Damage::missing, "committed child row"); }
+                const auto bytes = model_detail::model_bytes(*found);
+                if (bytes.size() != 8) { throw base::Damaged(base::Damage::inconsistent, "committed child row"); }
+                if (model_detail::word(bytes) == raw) { throw base::Damaged(base::Damage::not_canonical, "repeated child adoption"); }
+            }
+        }
+        const auto child_id = Layout::intern_uuid(writer, child.id);
+        const auto child_index = InternIdCodec::to_external(child_id);
+        base::Bytes cell; append_id(cell, child_id);
+        put(writer, Entry::child, ordinal - 1, cell);
+        cell.clear(); model_detail::append_word(cell, ordinal);
+        append_id(cell, child_id); append_id(cell, Layout::intern_uuid(writer, *child.parent));
+        cell.push_back(mode(child.mode)); append_id(cell, Layout::intern_text(writer, child.label));
+        model_detail::append_word(cell, static_cast<std::uint64_t>(child.creation_version.size()));
+        put(writer, Entry::child_definition, child_index, cell);
+        std::uint64_t position = 0;
+        for (const auto point : child.creation_version) {
+            cell.clear(); append_id(cell, Layout::intern_uuid(writer, point.handle));
+            model_detail::append_word(cell, core::ChangeNumberCodec::to_external(point.change));
+            const auto row = child_birth_key(child_index, position++);
+            writer.put(model_detail::storage_bytes(row), model_detail::storage_bytes(cell));
+        }
+        write_body(writer, parent, history, ordinal, nullptr, UnitMetadataVersion::child_definitions);
     }
 private:
     static void write_body(Writer& writer, const UnitDescriptor& descriptor, const UnitHistoryMetadata& history,
-                           std::uint64_t child_count, const UnitChildrenMetadata* children) {
+                           std::uint64_t child_count, const UnitChildrenMetadata* children,
+                           UnitMetadataVersion version = UnitMetadataVersion::child_definitions) {
         base::Bytes bytes;
         bytes.push_back(mode(descriptor.definition.mode));
         bytes.push_back(static_cast<std::uint8_t>(descriptor.closed ? Flag::yes : Flag::no));
@@ -126,6 +175,9 @@ private:
         model_detail::append_word(bytes, static_cast<std::uint64_t>(history.creations.size()));
         model_detail::append_word(bytes, static_cast<std::uint64_t>(history.touched.size()));
         model_detail::append_word(bytes, child_count);
+        if (version == UnitMetadataVersion::child_definitions) {
+            model_detail::append_word(bytes, static_cast<std::uint64_t>(version));
+        }
         write_layers(writer, Entry::birth, descriptor.definition.creation_version);
         write_layers(writer, Entry::base, descriptor.base);
         std::uint64_t position = 0;
@@ -182,14 +234,45 @@ public:
         Decoder<std::remove_reference_t<Read>> decode(reader, model_detail::model_bytes(*found));
         return decode.children();
     }
+    template<class Read> static UnitMetadataVersion format(Read&& reader) {
+        const auto row = key();
+        const auto found = reader.get(model_detail::storage_bytes(row));
+        if (!found) { throw base::Damaged(base::Damage::missing, "Engine unit descriptor"); }
+        return descriptor_version(model_detail::model_bytes(*found));
+    }
+    // This lookup never opens a child and reads no other child's definition.
+    // A legacy ID-only adoption supplies no invented birth/mode authority.
+    template<class Read> static std::optional<UnitDefinition> child_definition(Read&& reader, core::Uuid child) {
+        const auto row = key();
+        const auto found = reader.get(model_detail::storage_bytes(row));
+        if (!found) { throw base::Damaged(base::Damage::missing, "Engine unit descriptor"); }
+        Decoder<std::remove_reference_t<Read>> decode(reader, model_detail::model_bytes(*found));
+        return decode.child_definition(child);
+    }
 private:
     enum class Flag : std::uint8_t { no = 0, yes = 1 };
     enum class Mode : std::uint8_t { overlay = 0, cow = 1 };
-    enum class Entry : std::uint64_t { birth = 1, base = 2, creation = 3, touched = 4, child = 5 };
+    enum class Entry : std::uint64_t { birth = 1, base = 2, creation = 3, touched = 4, child = 5,
+                                     child_definition = 6, child_birth = 7 };
     static constexpr std::uint64_t absent_parent = 0;
     static constexpr std::size_t descriptor_bytes = 90;
+    static constexpr std::size_t current_descriptor_bytes = descriptor_bytes + 8;
     static constexpr std::size_t next_child_offset = 42;
     static constexpr std::size_t child_count_offset = 82;
+    static UnitMetadataVersion descriptor_version(base::ByteView bytes) {
+        if (bytes.size() < descriptor_bytes) { throw base::Damaged(base::Damage::cut_short); }
+        if (bytes.size() == descriptor_bytes) { return UnitMetadataVersion::legacy; }
+        if (bytes.size() < current_descriptor_bytes) { throw base::Damaged(base::Damage::cut_short); }
+        if (bytes.size() > current_descriptor_bytes) { throw base::Damaged(base::Damage::trailing_bytes); }
+        if (model_detail::word(bytes.subspan(descriptor_bytes)) != static_cast<std::uint64_t>(UnitMetadataVersion::child_definitions)) {
+            throw base::Damaged(base::Damage::unknown_kind, "unit metadata version");
+        }
+        return UnitMetadataVersion::child_definitions;
+    }
+    static base::ByteView descriptor_payload(base::ByteView bytes) {
+        static_cast<void>(descriptor_version(bytes));
+        return bytes.first(descriptor_bytes);
+    }
     static std::uint8_t mode(core::HandleMode value) {
         switch (value) {
         case core::HandleMode::overlay: return static_cast<std::uint8_t>(Mode::overlay);
@@ -202,6 +285,13 @@ private:
         model_detail::number(writer, static_cast<std::uint64_t>(Index::descriptor));
         model_detail::number(writer, static_cast<std::uint64_t>(kind));
         model_detail::number(writer, position);
+        return writer.take();
+    }
+    static base::Bytes child_birth_key(std::uint64_t child, std::uint64_t position) {
+        key_encoding::KeyWriter writer;
+        model_detail::number(writer, static_cast<std::uint64_t>(Index::descriptor));
+        model_detail::number(writer, static_cast<std::uint64_t>(Entry::child_birth));
+        model_detail::number(writer, child); model_detail::number(writer, position);
         return writer.take();
     }
     static void put(Writer& writer, Entry kind, std::uint64_t position, base::ByteView cell) {
@@ -269,9 +359,28 @@ private:
             }
         }
     }
+    static void validate_child(const UnitDefinition& child, const UnitDescriptor& parent, std::uint64_t ordinal) {
+        static_cast<void>(mode(child.mode));
+        if (child.id.is_nil() || child.id == parent.definition.id || child.parent != parent.definition.id || ordinal == 0 ||
+            ordinal >= ChildOrdinalCodec::to_external(parent.next_child) ||
+            child.label != parent.definition.label + "." + std::to_string(ordinal) ||
+            child.creation_version.size() != parent.base.size() + 1 ||
+            child.creation_version.front().handle != parent.definition.id || child.creation_version.front().change > parent.change ||
+            std::ranges::any_of(child.creation_version, [&](const auto point) { return point.handle == child.id; })) {
+            throw base::Damaged(base::Damage::inconsistent, "committed child definition ownership/ordinal/birth");
+        }
+        for (std::size_t index = 0; index < parent.base.size(); ++index) {
+            const auto point = child.creation_version[index + 1];
+            if (point.handle != parent.base[index].handle || point.change > parent.base[index].change ||
+                point.change < parent.definition.creation_version[index].change) {
+                throw base::Damaged(base::Damage::inconsistent, "committed child ancestry bounds");
+            }
+        }
+    }
     template<class Read> class Decoder {
     public:
-        Decoder(Read& reader, base::ByteView bytes) : reader_(reader), bytes_(bytes) {}
+        Decoder(Read& reader, base::ByteView bytes)
+            : reader_(reader), bytes_(descriptor_payload(bytes)), version_(descriptor_version(bytes)) {}
         UnitDescriptor descriptor() {
             const auto mode_byte = byte();
             core::HandleMode handle_mode;
@@ -313,6 +422,45 @@ private:
             }
             validate(result, core);
             return result;
+        }
+        std::optional<UnitDefinition> child_definition(core::Uuid child) {
+            const auto parent = descriptor();
+            if (version_ == UnitMetadataVersion::legacy) { return std::nullopt; }
+            const auto pooled = Layout::find_uuid(reader_, child);
+            if (!pooled) { return std::nullopt; }
+            const auto child_index = InternIdCodec::to_external(*pooled);
+            const auto row = entry_key(Entry::child_definition, child_index);
+            const auto found = reader_.get(model_detail::storage_bytes(row));
+            if (!found) { return std::nullopt; }
+            bytes_ = model_detail::model_bytes(*found);
+            const auto ordinal = word();
+            const auto id = uuid(), owner = uuid();
+            const auto encoded_mode = byte();
+            if (encoded_mode > static_cast<std::uint8_t>(Mode::cow)) { throw base::Damaged(base::Damage::invalid_value, "child mode"); }
+            auto label = name();
+            const auto count = word();
+            if (!bytes_.empty()) { throw base::Damaged(base::Damage::trailing_bytes); }
+            if (id != child || ordinal == 0 || ordinal >= ChildOrdinalCodec::to_external(parent.next_child) ||
+                count != parent.base.size() + 1) {
+                throw base::Damaged(base::Damage::inconsistent, "child definition registry/arity");
+            }
+            const auto adopted = entry(Entry::child, ordinal - 1);
+            if (adopted.size() != 8 || model_detail::word(adopted) != child_index) {
+                throw base::Damaged(base::Damage::inconsistent, "child definition registry identity");
+            }
+            std::vector<core::LayerChange> birth;
+            for (std::uint64_t position = 0; position < count; ++position) {
+                const auto key = child_birth_key(child_index, position);
+                const auto value = reader_.get(model_detail::storage_bytes(key));
+                if (!value) { throw base::Damaged(base::Damage::missing, "child birth entry"); }
+                const auto cell = model_detail::model_bytes(*value);
+                if (cell.size() != 16) { throw base::Damaged(cell.size() < 16 ? base::Damage::cut_short : base::Damage::trailing_bytes); }
+                birth.push_back({resolve_uuid(model_detail::word(cell.first(8))), core::ChangeNumberCodec::from_external(model_detail::word(cell.subspan(8)))});
+            }
+            UnitDefinition definition{id, owner, encoded_mode == static_cast<std::uint8_t>(Mode::overlay)
+                ? core::HandleMode::overlay : core::HandleMode::cow, std::move(label), std::move(birth)};
+            validate_child(definition, parent, ordinal);
+            return definition;
         }
         UnitHistoryMetadata history() {
             static_cast<void>(descriptor());
@@ -380,6 +528,7 @@ private:
         std::uint64_t creations_ = 0;
         std::uint64_t touched_ = 0;
         std::uint64_t children_ = 0;
+        UnitMetadataVersion version_;
     };
 };
 } // namespace gyldan::engine

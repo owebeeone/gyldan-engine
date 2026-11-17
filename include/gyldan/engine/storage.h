@@ -430,8 +430,23 @@ public:
         const auto base = context_->base->latest();
         return View(context_, context_->table.hold(base, table_state(*context_, base)), model_root(*context_, base), anchor(*context_, base));
     }
+    View latest_from_checkpoint(const generations::Checkpoint& checkpoint) const
+        requires requires(const Base& provider) { provider.published_from_checkpoint(checkpoint); }
+    {
+        const auto base = context_->base->published_from_checkpoint(checkpoint);
+        return View(context_, context_->table.hold(base, table_state(*context_, base)), model_root(*context_, base), anchor(*context_, base));
+    }
     std::unique_ptr<Writer> begin() {
         auto base_tx = std::make_unique<typename Base::transaction>(context_->base->begin());
+        const auto base = base_tx->base();
+        const auto state = table_state(*context_, base);
+        const auto root = model_root(*context_, base);
+        return std::unique_ptr<Writer>(new Writer(context_, std::move(base_tx), state, root));
+    }
+    std::unique_ptr<Writer> begin_from_checkpoint(const generations::Checkpoint& checkpoint)
+        requires requires(Base& provider) { provider.begin_from(checkpoint); }
+    {
+        auto base_tx = std::make_unique<typename Base::transaction>(context_->base->begin_from(checkpoint));
         const auto base = base_tx->base();
         const auto state = table_state(*context_, base);
         const auto root = model_root(*context_, base);
