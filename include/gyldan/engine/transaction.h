@@ -14,11 +14,11 @@
 #include <gyldan/engine/model_view.h>
 
 namespace gyldan::engine {
-template<class Storage, class Attempt>
-class Transaction {
-public:
+template <class Storage, class Attempt> class Transaction {
+  public:
     using View = ModelView<Storage>;
     using Layout = ModelLayout<Storage>;
+
     struct Prepared {
         std::optional<core::ChangeNumber> change;
         std::optional<core::CommitBody> body;
@@ -26,7 +26,8 @@ public:
         std::vector<SlotDelta> writes;
         std::vector<StoreDelta> store_writes;
     };
-private:
+
+  private:
     struct Operation {
         core::Record record;
         std::optional<core::PropertyRef> slot;
@@ -34,8 +35,15 @@ private:
         bool store;
         core::OperationNumber number;
     };
-    struct Original { std::optional<core::Value> value; };
-    struct Concept { std::optional<core::Uuid> identity; };
+
+    struct Original {
+        std::optional<core::Value> value;
+    };
+
+    struct Concept {
+        std::optional<core::Uuid> identity;
+    };
+
     View base_;
     core::Uuid attempt_;
     Attempt journal_;
@@ -57,143 +65,208 @@ private:
         if (kind == core::builtins::concept_id) {
             return property == "name" || property == "extends" || property == "properties";
         }
-        if (kind != core::builtins::property_id) { return false; }
-        return property == "name" || property == "property_type" || property == "required"
-            || property == "default" || property == "target_concept" || property == "python_name"
-            || property == "shape" || property == "element_type" || property == "value_type";
+        if (kind != core::builtins::property_id) {
+            return false;
+        }
+        return property == "name" || property == "property_type" || property == "required" ||
+               property == "default" || property == "target_concept" || property == "python_name" ||
+               property == "shape" || property == "element_type" || property == "value_type";
     }
+
     std::optional<core::Uuid> committed_concept(core::Uuid instance) const {
         const auto key = model_detail::pending_instance_key(instance);
-        if (const auto cached = concepts_.find(key)) { return cached->identity; }
+        if (const auto cached = concepts_.find(key)) {
+            return cached->identity;
+        }
         std::optional<core::Uuid> result;
-        for (const auto& layer : base_.layers()) {
-            if (const auto found = Layout::instance(layer.storage, instance)) { result = found->concept_id; break; }
+        for (const auto &layer : base_.layers()) {
+            if (const auto found = Layout::instance(layer.storage, instance)) {
+                result = found->concept_id;
+                break;
+            }
         }
         concepts_ = concepts_.with(key, Concept{result});
         return result;
     }
-    std::optional<core::Value> committed_slot(const core::PropertyRef& slot, bool schema) const {
+
+    std::optional<core::Value> committed_slot(const core::PropertyRef &slot, bool schema) const {
         const auto key = model_detail::pending_slot_key(slot);
         if (schema) {
-            if (const auto cached = schema_values_.find(key)) { return cached->value; }
+            if (const auto cached = schema_values_.find(key)) {
+                return cached->value;
+            }
         }
         std::optional<core::Value> result;
-        for (const auto& layer : base_.layers()) {
+        for (const auto &layer : base_.layers()) {
             const auto found = Layout::slot(layer.storage, slot);
-            if (found.found) { result = found.value; break; }
+            if (found.found) {
+                result = found.value;
+                break;
+            }
         }
-        if (schema) { schema_values_ = schema_values_.with(key, Original{result}); }
+        if (schema) {
+            schema_values_ = schema_values_.with(key, Original{result});
+        }
         return result;
     }
-    std::vector<core::Key> committed_keys(core::Uuid instance, std::string_view property, bool schema) const {
+
+    std::vector<core::Key> committed_keys(core::Uuid instance, std::string_view property,
+                                          bool schema) const {
         const auto key = model_detail::pending_slot_prefix(instance, property);
         if (schema) {
-            if (const auto cached = schema_keys_.find(key)) { return *cached; }
+            if (const auto cached = schema_keys_.find(key)) {
+                return *cached;
+            }
         }
         std::vector<core::Key> seen, result;
-        for (const auto& layer : base_.layers()) {
-            Layout::for_slots(layer.storage, instance, property, [&](const auto& slot, const typename Layout::Slot& value) {
-                if (std::ranges::find(seen, slot.key) != seen.end()) { return; }
-                seen.push_back(slot.key);
-                if (!value.tombstone && !slot.key.is_none()) { result.push_back(slot.key); }
-            });
+        for (const auto &layer : base_.layers()) {
+            Layout::for_slots(layer.storage, instance, property,
+                              [&](const auto &slot, const typename Layout::Slot &value) {
+                                  if (std::ranges::find(seen, slot.key) != seen.end()) {
+                                      return;
+                                  }
+                                  seen.push_back(slot.key);
+                                  if (!value.tombstone && !slot.key.is_none()) {
+                                      result.push_back(slot.key);
+                                  }
+                              });
         }
-        if (schema) { schema_keys_ = schema_keys_.with(key, result); }
+        if (schema) {
+            schema_keys_ = schema_keys_.with(key, result);
+        }
         return result;
     }
-    const std::vector<core::Uuid>& committed_concepts() const {
+
+    const std::vector<core::Uuid> &committed_concepts() const {
         if (!visible_concepts_) {
             std::vector<core::Uuid> result;
-            for (const auto& layer : base_.layers()) {
-                for (const auto instance : Layout::instances_of(layer.storage, core::builtins::concept_id)) {
-                    if (std::ranges::find(result, instance) == result.end()) { result.push_back(instance); }
+            for (const auto &layer : base_.layers()) {
+                for (const auto instance :
+                     Layout::instances_of(layer.storage, core::builtins::concept_id)) {
+                    if (std::ranges::find(result, instance) == result.end()) {
+                        result.push_back(instance);
+                    }
                 }
             }
             visible_concepts_ = std::move(result);
         }
         return *visible_concepts_;
     }
+
     class SchemaReader {
-        const Transaction& owner_;
+        const Transaction &owner_;
         std::shared_ptr<const PendingDelta> pending_;
+
         bool created(core::Uuid instance) const {
-            return pending_ && pending_->instances.find(model_detail::pending_instance_key(instance));
+            return pending_ &&
+                   pending_->instances.find(model_detail::pending_instance_key(instance));
         }
-    public:
-        SchemaReader(const Transaction& owner, std::shared_ptr<const PendingDelta> pending)
+
+      public:
+        SchemaReader(const Transaction &owner, std::shared_ptr<const PendingDelta> pending)
             : owner_(owner), pending_(std::move(pending)) {}
+
         core::Uuid concept_of(core::Uuid instance) const {
             if (pending_) {
-                if (const auto found = pending_->instances.find(model_detail::pending_instance_key(instance))) {
+                if (const auto found =
+                        pending_->instances.find(model_detail::pending_instance_key(instance))) {
                     return found->concept_id;
                 }
             }
-            if (const auto found = owner_.committed_concept(instance)) { return *found; }
+            if (const auto found = owner_.committed_concept(instance)) {
+                return *found;
+            }
             throw core::KeyError(core::KeyFault::unknown_instance);
         }
+
         std::optional<core::Value> try_get(core::Uuid instance, std::string_view property,
-                                          const core::Key& key = core::Key::none()) const {
+                                           const core::Key &key = core::Key::none()) const {
             core::require_property_name(property);
             const auto kind = concept_of(instance);
             const core::PropertyRef slot{instance, std::string(property), key};
             if (pending_) {
-                if (const auto found = pending_->slots.find(model_detail::pending_slot_key(slot))) { return found->value; }
+                if (const auto found = pending_->slots.find(model_detail::pending_slot_key(slot))) {
+                    return found->value;
+                }
             }
-            if (created(instance)) { return std::nullopt; }
+            if (created(instance)) {
+                return std::nullopt;
+            }
             return owner_.committed_slot(slot, schema_property(kind, property));
         }
+
         std::vector<core::Key> keys(core::Uuid instance, std::string_view property) const {
             core::require_property_name(property);
             const auto kind = concept_of(instance);
-            auto result = created(instance) ? std::vector<core::Key>{}
-                : owner_.committed_keys(instance, property, schema_property(kind, property));
+            auto result =
+                created(instance)
+                    ? std::vector<core::Key>{}
+                    : owner_.committed_keys(instance, property, schema_property(kind, property));
             if (pending_) {
                 const auto prefix = model_detail::pending_slot_prefix(instance, property);
-                pending_->slots.for_prefix(prefix, [&](const SlotDelta& slot) {
-                    if (slot.slot.key.is_none()) { return; }
+                pending_->slots.for_prefix(prefix, [&](const SlotDelta &slot) {
+                    if (slot.slot.key.is_none()) {
+                        return;
+                    }
                     const auto found = std::ranges::find(result, slot.slot.key);
-                    if (!slot.value && found != result.end()) { result.erase(found); }
-                    if (slot.value && found == result.end()) { result.push_back(slot.slot.key); }
+                    if (!slot.value && found != result.end()) {
+                        result.erase(found);
+                    }
+                    if (slot.value && found == result.end()) {
+                        result.push_back(slot.slot.key);
+                    }
                 });
             }
             std::ranges::sort(result);
             return result;
         }
+
         std::vector<core::Uuid> visible_concepts() const {
             auto result = owner_.committed_concepts();
             if (pending_) {
-                for (const auto& created : pending_->creation_order()) {
-                    if (created.concept_id == core::builtins::concept_id
-                        && std::ranges::find(result, created.instance) == result.end()) { result.push_back(created.instance); }
+                for (const auto &created : pending_->creation_order()) {
+                    if (created.concept_id == core::builtins::concept_id &&
+                        std::ranges::find(result, created.instance) == result.end()) {
+                        result.push_back(created.instance);
+                    }
                 }
             }
             return result;
         }
     };
 
-    static base::Bytes store_key(std::string_view name, const core::Key& entry) {
+    static base::Bytes store_key(std::string_view name, const core::Key &entry) {
         key_encoding::KeyWriter key;
         key.text(name);
         KeyCodec<>::append(key, entry);
         return key.take();
     }
-    static base::Bytes operation_key(const core::PropertyRef& slot, bool store) {
-        auto key = store ? store_key(slot.property, slot.key) : model_detail::pending_slot_key(slot);
+
+    static base::Bytes operation_key(const core::PropertyRef &slot, bool store) {
+        auto key =
+            store ? store_key(slot.property, slot.key) : model_detail::pending_slot_key(slot);
         key.insert(key.begin(), static_cast<std::uint8_t>(store));
         return key;
     }
+
     static PendingTrie<Original> remember_original(PendingTrie<Original> originals,
-                const core::PropertyRef& slot, bool store, std::optional<core::Value> value) {
+                                                   const core::PropertyRef &slot, bool store,
+                                                   std::optional<core::Value> value) {
         const auto key = operation_key(slot, store);
-        if (!originals.find(key)) { return originals.with(key, Original{std::move(value)}); }
+        if (!originals.find(key)) {
+            return originals.with(key, Original{std::move(value)});
+        }
         return originals;
     }
+
     core::OperationNumber next_operation() const {
         if (operations_.size() == std::numeric_limits<std::uint64_t>::max()) {
             throw core::StateError(core::StateFault::number_exhausted);
         }
-        return core::NumericCodec::from_external<core::OperationNumber>(static_cast<std::uint64_t>(operations_.size()) + 1);
+        return core::NumericCodec::from_external<core::OperationNumber>(
+            static_cast<std::uint64_t>(operations_.size()) + 1);
     }
+
     core::Uuid revision() const {
         auto bytes = attempt_.bytes();
         auto count = static_cast<std::uint64_t>(operations_.size());
@@ -203,59 +276,85 @@ private:
         }
         return core::Uuid::from_bytes(bytes);
     }
+
     View with_pending(std::shared_ptr<const PendingDelta> delta) const {
         return View(base_.layers(), base_.database_identity(), std::move(delta), revision());
     }
+
     void require_open() const {
-        if (!open_) { throw core::StateError(core::StateFault::no_transaction); }
+        if (!open_) {
+            throw core::StateError(core::StateFault::no_transaction);
+        }
     }
+
     void accept(std::shared_ptr<const PendingDelta> delta, PendingTrie<StoreDelta> stores,
                 PendingTrie<Original> originals, std::vector<Operation> batch) {
         static_assert(std::is_nothrow_move_constructible_v<Operation>);
         auto last = last_;
         std::vector<core::Record> records;
         records.reserve(batch.size());
-        for (const auto& operation : batch) {
+        for (const auto &operation : batch) {
             records.push_back(operation.record);
             if (operation.slot) {
                 last = last.with(operation_key(*operation.slot, operation.store), operation.number);
             }
         }
-        if (batch.size() > operations_.max_size() - operations_.size()) { throw std::bad_alloc(); }
+        if (batch.size() > operations_.max_size() - operations_.size()) {
+            throw std::bad_alloc();
+        }
         const auto required = operations_.size() + batch.size();
         if (required > operations_.capacity()) {
             const auto capacity = operations_.capacity();
             const auto increment = std::max(capacity, std::size_t{8});
             const auto grown = increment > operations_.max_size() - capacity
-                ? operations_.max_size() : capacity + increment;
+                                   ? operations_.max_size()
+                                   : capacity + increment;
             operations_.reserve(std::max(required, grown));
         }
         // Admission of the entire successful call precedes the no-throw install.
         journal_.add_batch(records);
-        operations_.insert(operations_.end(), std::make_move_iterator(batch.begin()), std::make_move_iterator(batch.end()));
+        operations_.insert(operations_.end(), std::make_move_iterator(batch.begin()),
+                           std::make_move_iterator(batch.end()));
         last_ = std::move(last);
         originals_ = std::move(originals);
         stores_ = std::move(stores);
         pending_ = std::move(delta);
     }
-    void validate_candidate(const SchemaReader& view, core::Uuid instance, std::string_view property) const {
-        if ((view.concept_of(instance) == core::builtins::concept_id)
-            && (property == "extends" || property == "properties" || property == "name")) {
+
+    void validate_candidate(const SchemaReader &view, core::Uuid instance,
+                            std::string_view property) const {
+        if ((view.concept_of(instance) == core::builtins::concept_id) &&
+            (property == "extends" || property == "properties" || property == "name")) {
             const auto concepts = view.visible_concepts();
             schema::validate_schema(view, concepts);
         }
     }
-public:
+
+  public:
     Transaction(View base, core::Uuid attempt, Attempt journal)
         : base_(std::move(base)), attempt_(attempt), journal_(std::move(journal)) {
         journal_.add(core::Records::begin(base_.layers().front().handle, base_.version()));
     }
-    Transaction(const Transaction&) = delete;
-    Transaction& operator=(const Transaction&) = delete;
-    ~Transaction() { rollback(); }
-    const View& base_view() const noexcept { return base_; }
-    core::Uuid attempt_id() const noexcept { return attempt_; }
-    View view() const { return with_pending(pending_); }
+
+    Transaction(const Transaction &) = delete;
+    Transaction &operator=(const Transaction &) = delete;
+
+    ~Transaction() {
+        rollback();
+    }
+
+    const View &base_view() const noexcept {
+        return base_;
+    }
+
+    core::Uuid attempt_id() const noexcept {
+        return attempt_;
+    }
+
+    View view() const {
+        return with_pending(pending_);
+    }
+
     void set(core::PropertyRef slot, core::Value value) {
         require_open();
         const SchemaReader current(*this, pending_);
@@ -267,18 +366,26 @@ public:
         auto candidate = std::make_shared<const PendingDelta>(pending_->with_slot(slot, value));
         validate_candidate(SchemaReader(*this, candidate), slot.instance, slot.property);
         const auto record = core::Records::set(slot, value);
-        accept(std::move(candidate), stores_, std::move(originals), {{record, std::move(slot), std::nullopt, false, next_operation()}});
+        accept(std::move(candidate), stores_, std::move(originals),
+               {{record, std::move(slot), std::nullopt, false, next_operation()}});
     }
+
     void remove(core::PropertyRef slot) {
         require_open();
-        const auto previous = SchemaReader(*this, pending_).try_get(slot.instance, slot.property, slot.key);
-        if (!previous) { throw core::KeyError(core::KeyFault::missing_value); }
+        const auto previous =
+            SchemaReader(*this, pending_).try_get(slot.instance, slot.property, slot.key);
+        if (!previous) {
+            throw core::KeyError(core::KeyFault::missing_value);
+        }
         auto originals = remember_original(originals_, slot, false, previous);
-        auto candidate = std::make_shared<const PendingDelta>(pending_->with_slot(slot, std::nullopt));
+        auto candidate =
+            std::make_shared<const PendingDelta>(pending_->with_slot(slot, std::nullopt));
         validate_candidate(SchemaReader(*this, candidate), slot.instance, slot.property);
         const auto record = core::Records::remove(slot);
-        accept(std::move(candidate), stores_, std::move(originals), {{record, std::move(slot), std::nullopt, false, next_operation()}});
+        accept(std::move(candidate), stores_, std::move(originals),
+               {{record, std::move(slot), std::nullopt, false, next_operation()}});
     }
+
     void create(core::Uuid instance, core::Uuid concept_id, std::string_view name,
                 std::span<const core::InitialProperty> initial) {
         require_open();
@@ -289,12 +396,15 @@ public:
         try {
             static_cast<void>(current.concept_of(instance));
             throw core::ValueError(core::ValueFault::conflicting_definition);
-        } catch (const core::KeyError&) {}
+        } catch (const core::KeyError &) {
+        }
         auto delta = pending_->with_instance(instance, concept_id);
         std::vector<core::InitialProperty> values;
-        if (!name.empty()) { values.push_back({"name", core::Key::none(), core::Value::string(std::string(name))}); }
+        if (!name.empty()) {
+            values.push_back({"name", core::Key::none(), core::Value::string(std::string(name))});
+        }
         values.insert(values.end(), initial.begin(), initial.end());
-        for (const auto& value : values) {
+        for (const auto &value : values) {
             delta = delta.with_slot({instance, value.property, value.key}, value.value);
         }
         auto candidate = std::make_shared<const PendingDelta>(std::move(delta));
@@ -302,13 +412,15 @@ public:
         std::vector<Operation> records;
         auto originals = originals_;
         auto number = next_operation();
-        records.push_back({core::Records::create(instance, concept_id), std::nullopt, instance, false, number});
-        for (const auto& value : values) {
+        records.push_back(
+            {core::Records::create(instance, concept_id), std::nullopt, instance, false, number});
+        for (const auto &value : values) {
             schema::validate_slot(selected, instance, value.property, value.key, value.value);
             number = number.next();
             core::PropertyRef slot{instance, value.property, value.key};
             originals = remember_original(std::move(originals), slot, false, std::nullopt);
-            records.push_back({core::Records::set(slot, value.value), std::move(slot), std::nullopt, false, number});
+            records.push_back({core::Records::set(slot, value.value), std::move(slot), std::nullopt,
+                               false, number});
         }
         if (concept_id == core::builtins::concept_id) {
             const auto concepts = selected.visible_concepts();
@@ -316,74 +428,116 @@ public:
         }
         accept(std::move(candidate), stores_, std::move(originals), std::move(records));
     }
-    std::optional<core::Value> try_get_store(std::string_view property, const core::Key& key) const {
+
+    std::optional<core::Value> try_get_store(std::string_view property,
+                                             const core::Key &key) const {
         core::require_property_name(property);
-        if (const auto value = stores_.find(store_key(property, key))) { return value->value; }
+        if (const auto value = stores_.find(store_key(property, key))) {
+            return value->value;
+        }
         return Layout::store_slot(base_.layers().front().storage, property, key).value;
     }
-    void set_store(std::string_view property, const core::Key& key, core::Value value) {
+
+    void set_store(std::string_view property, const core::Key &key, core::Value value) {
         require_open();
         core::require_property_name(property);
         if (value.is_reference() && value.as_reference()) {
-            try { static_cast<void>(SchemaReader(*this, pending_).concept_of(*value.as_reference())); }
-            catch (const core::KeyError&) { throw core::ValueError(core::ValueFault::wrong_reference_target); }
+            try {
+                static_cast<void>(SchemaReader(*this, pending_).concept_of(*value.as_reference()));
+            } catch (const core::KeyError &) {
+                throw core::ValueError(core::ValueFault::wrong_reference_target);
+            }
         }
         const auto previous = try_get_store(property, key);
         const core::PropertyRef slot{core::Uuid{}, std::string(property), key};
         auto originals = remember_original(originals_, slot, true, previous);
-        auto stores = stores_.with(store_key(property, key), StoreDelta{std::string(property), key, value});
-        auto candidate = std::make_shared<const PendingDelta>(pending_->with_store(std::string(property), key, value));
+        auto stores =
+            stores_.with(store_key(property, key), StoreDelta{std::string(property), key, value});
+        auto candidate = std::make_shared<const PendingDelta>(
+            pending_->with_store(std::string(property), key, value));
         const auto record = core::Records::set_store(property, key, value);
-        accept(std::move(candidate), std::move(stores), std::move(originals), {{record, slot,
-                                          std::nullopt, true, next_operation()}});
+        accept(std::move(candidate), std::move(stores), std::move(originals),
+               {{record, slot, std::nullopt, true, next_operation()}});
     }
+
     Prepared prepare(core::ChangeNumber after) const {
         require_open();
         Prepared result;
         result.creations = pending_->creation_order();
         std::vector<core::ReplayDecision> decisions;
-        for (const auto& operation : operations_) {
+        for (const auto &operation : operations_) {
             bool effective = operation.created.has_value();
             if (operation.slot) {
                 const auto key = operation_key(*operation.slot, operation.store);
-                const auto* last = last_.find(key);
+                const auto *last = last_.find(key);
                 if (last && *last == operation.number) {
-                    const auto* original = originals_.find(key);
-                    if (!original) { throw base::Damaged(base::Damage::inconsistent, "missing pending original"); }
+                    const auto *original = originals_.find(key);
+                    if (!original) {
+                        throw base::Damaged(base::Damage::inconsistent, "missing pending original");
+                    }
                     if (operation.store) {
-                        const auto* final = stores_.find(store_key(operation.slot->property, operation.slot->key));
+                        const auto *final =
+                            stores_.find(store_key(operation.slot->property, operation.slot->key));
                         effective = final && original->value != final->value;
-                        if (effective) { result.store_writes.push_back(*final); }
+                        if (effective) {
+                            result.store_writes.push_back(*final);
+                        }
                     } else {
-                        const auto* final = pending_->slots.find(model_detail::pending_slot_key(*operation.slot));
+                        const auto *final =
+                            pending_->slots.find(model_detail::pending_slot_key(*operation.slot));
                         effective = final && final->value != original->value;
-                        if (effective) { result.writes.push_back(*final); }
+                        if (effective) {
+                            result.writes.push_back(*final);
+                        }
                     }
                 }
             }
-            decisions.push_back({operation.number, effective ? core::ReplayEffect::effective : core::ReplayEffect::dropped});
+            decisions.push_back({operation.number, effective ? core::ReplayEffect::effective
+                                                             : core::ReplayEffect::dropped});
         }
-        if (result.creations.empty() && result.writes.empty() && result.store_writes.empty()) { return result; }
+        if (result.creations.empty() && result.writes.empty() && result.store_writes.empty()) {
+            return result;
+        }
         result.change = after.next();
         std::vector<core::Uuid> creations;
-        for (const auto& value : result.creations) { creations.push_back(value.instance); }
+        for (const auto &value : result.creations) {
+            creations.push_back(value.instance);
+        }
         result.body = core::Commits::make(result.change, after, decisions, creations);
         return result;
     }
-    static void apply(typename Storage::Writer& writer, const Prepared& prepared) {
-        for (const auto& value : prepared.creations) { Layout::create(writer, value.instance, value.concept_id); }
-        for (const auto& value : prepared.writes) { Layout::write(writer, value.slot, value.value); }
-        for (const auto& value : prepared.store_writes) { Layout::write_store(writer, value.property, value.key, value.value); }
+
+    static void apply(typename Storage::Writer &writer, const Prepared &prepared) {
+        for (const auto &value : prepared.creations) {
+            Layout::create(writer, value.instance, value.concept_id);
+        }
+        for (const auto &value : prepared.writes) {
+            Layout::write(writer, value.slot, value.value);
+        }
+        for (const auto &value : prepared.store_writes) {
+            Layout::write_store(writer, value.property, value.key, value.value);
+        }
     }
-    JournalResult make_durable(const Prepared& prepared) {
+
+    JournalResult make_durable(const Prepared &prepared) {
         require_open();
-        if (!prepared.body) { journal_.rollback(); open_ = false; return JournalResult::confirmed(); }
+        if (!prepared.body) {
+            journal_.rollback();
+            open_ = false;
+            return JournalResult::confirmed();
+        }
         const auto result = journal_.make_durable(*prepared.body);
-        if (result.durability == Durability::confirmed) { open_ = false; }
+        if (result.durability == Durability::confirmed) {
+            open_ = false;
+        }
         return result;
     }
+
     void rollback() noexcept {
-        if (open_) { journal_.rollback(); open_ = false; }
+        if (open_) {
+            journal_.rollback();
+            open_ = false;
+        }
     }
 };
 } // namespace gyldan::engine

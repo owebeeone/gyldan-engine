@@ -19,15 +19,17 @@
 namespace gyldan::engine {
 namespace query_detail {
 
-template<class Reader>
-void validate_condition(const Reader& reader, core::Uuid concept_id,
-                        const std::optional<core::Condition>& condition) {
+template <class Reader>
+void validate_condition(const Reader &reader, core::Uuid concept_id,
+                        const std::optional<core::Condition> &condition) {
     // This touches only concept/definition objects, never candidate instances.
     schema::detail::require_concept(reader, concept_id);
-    if (!condition) { return; }
-    std::vector<const core::Condition*> pending{&*condition};
+    if (!condition) {
+        return;
+    }
+    std::vector<const core::Condition *> pending{&*condition};
     while (!pending.empty()) {
-        const auto& current = *pending.back();
+        const auto &current = *pending.back();
         pending.pop_back();
         if (current.kind() != core::ConditionKind::leaf) {
             for (auto part = current.parts().rbegin(); part != current.parts().rend(); ++part) {
@@ -36,19 +38,24 @@ void validate_condition(const Reader& reader, core::Uuid concept_id,
             continue;
         }
         const auto definition = schema::property_definition(reader, concept_id, current.property());
-        if (!definition) { throw core::ValueError(core::ValueFault::wrong_value_kind); }
-        const auto& test = current.test();
-        const auto check_value = [&](const core::Value& value) {
-            if (definition->type != core::PropertyType::unknown && definition->type != value.type()) {
+        if (!definition) {
+            throw core::ValueError(core::ValueFault::wrong_value_kind);
+        }
+        const auto &test = current.test();
+        const auto check_value = [&](const core::Value &value) {
+            if (definition->type != core::PropertyType::unknown &&
+                definition->type != value.type()) {
                 throw core::ValueError(core::ValueFault::wrong_value_kind);
             }
         };
-        for (const auto& value : test.values()) { check_value(value); }
+        for (const auto &value : test.values()) {
+            check_value(value);
+        }
         if (test.kind() == core::TestKind::in_range) {
             if (definition->type == core::PropertyType::concept_instance) {
                 throw core::ValueError(core::ValueFault::unordered_condition_range);
             }
-            for (const auto* bound : {&test.lower(), &test.upper()}) {
+            for (const auto *bound : {&test.lower(), &test.upper()}) {
                 if (*bound) {
                     check_value((*bound)->value);
                     if (!core::QueryBinding::ordered((*bound)->value)) {
@@ -60,39 +67,48 @@ void validate_condition(const Reader& reader, core::Uuid concept_id,
     }
 }
 
-template<class Reader>
-class InstanceReader {
-public:
-    InstanceReader(const Reader& reader, core::Uuid instance) : reader_(reader), instance_(instance) {}
-    const core::Value* single(std::string_view property) const {
+template <class Reader> class InstanceReader {
+  public:
+    InstanceReader(const Reader &reader, core::Uuid instance)
+        : reader_(reader), instance_(instance) {}
+
+    const core::Value *single(std::string_view property) const {
         value_ = reader_.try_get(instance_, property, core::Key::none());
         return value_ ? &*value_ : nullptr;
     }
-    const core::Value* entry(std::string_view property, const core::Key& key) const {
+
+    const core::Value *entry(std::string_view property, const core::Key &key) const {
         value_ = reader_.try_get(instance_, property, key);
         return value_ ? &*value_ : nullptr;
     }
-    template<class Predicate>
-    bool any_entry(std::string_view property, const Predicate& predicate) const {
-        for (const auto& key : reader_.keys(instance_, property)) {
-            if (key.is_none()) { continue; }
+
+    template <class Predicate>
+    bool any_entry(std::string_view property, const Predicate &predicate) const {
+        for (const auto &key : reader_.keys(instance_, property)) {
+            if (key.is_none()) {
+                continue;
+            }
             const auto value = reader_.try_get(instance_, property, key);
-            if (value && predicate(*value)) { return true; }
+            if (value && predicate(*value)) {
+                return true;
+            }
         }
         return false;
     }
-private:
-    const Reader& reader_;
+
+  private:
+    const Reader &reader_;
     core::Uuid instance_;
     mutable std::optional<core::Value> value_;
 };
 
-template<class Reader>
-bool has_concept(const Reader& reader, core::Uuid id) {
+template <class Reader> bool has_concept(const Reader &reader, core::Uuid id) {
     core::Uuid kind;
-    try { kind = reader.concept_of(id); }
-    catch (const core::KeyError& error) {
-        if (error.reason() == core::KeyFault::unknown_instance || error.reason() == core::KeyFault::unknown_concept) {
+    try {
+        kind = reader.concept_of(id);
+    } catch (const core::KeyError &error) {
+        if (error.reason() == core::KeyFault::unknown_instance ||
+            error.reason() == core::KeyFault::unknown_concept) {
             return false;
         }
         throw;
@@ -103,16 +119,21 @@ bool has_concept(const Reader& reader, core::Uuid id) {
     return true;
 }
 
-template<class SchemaReader>
-class Descriptors {
-public:
-    explicit Descriptors(const SchemaReader& schema) : schema_(schema) {}
+template <class SchemaReader> class Descriptors {
+  public:
+    explicit Descriptors(const SchemaReader &schema) : schema_(schema) {}
+
     bool add(core::Uuid id) {
-        if (!has_concept(schema_, id)) { return false; }
-        if (!seen_.insert(id).second) { return true; }
+        if (!has_concept(schema_, id)) {
+            return false;
+        }
+        if (!seen_.insert(id).second) {
+            return true;
+        }
         pending_.push_back(id);
         return true;
     }
+
     std::vector<core::ConceptDescriptor> finish() {
         // A queue rather than recursive expansion permits recursive reference
         // target types. Inheritance cycles are refused by schema/QueryMetadata.
@@ -124,42 +145,56 @@ public:
             }
             auto parents = schema::detail::parents(schema_, id);
             auto properties = schema::all_property_definitions(schema_, id);
-            for (const auto parent : parents) { require_reached(parent); }
-            for (const auto& property : properties) {
-                if (property.target_concept) { require_reached(*property.target_concept); }
+            for (const auto parent : parents) {
+                require_reached(parent);
+            }
+            for (const auto &property : properties) {
+                if (property.target_concept) {
+                    require_reached(*property.target_concept);
+                }
             }
             std::optional<std::string> python_name;
             if (const auto value = schema_.try_get(id, "python_name", core::Key::none())) {
-                if (!value->is_string()) { throw base::Damaged(base::Damage::invalid_value, "concept Python name"); }
+                if (!value->is_string()) {
+                    throw base::Damaged(base::Damage::invalid_value, "concept Python name");
+                }
                 python_name = value->as_string();
             }
-            result_.push_back({id, name->as_string(), std::move(parents), std::move(properties), std::move(python_name)});
+            result_.push_back({id, name->as_string(), std::move(parents), std::move(properties),
+                               std::move(python_name)});
         }
         return std::move(result_);
     }
-private:
+
+  private:
     void require_reached(core::Uuid id) {
-        if (!add(id)) { throw base::Damaged(base::Damage::missing, "query schema reference"); }
+        if (!add(id)) {
+            throw base::Damaged(base::Damage::missing, "query schema reference");
+        }
     }
-    const SchemaReader& schema_;
+
+    const SchemaReader &schema_;
     std::set<core::Uuid> seen_;
     std::vector<core::Uuid> pending_;
     std::vector<core::ConceptDescriptor> result_;
 };
 
-template<class Reader, class SchemaReader>
-struct Context {
+template <class Reader, class SchemaReader> struct Context {
     Reader matching;
     SchemaReader schema;
 };
 
-template<class Context>
-class PinnedGuard final : public core::ViewGuard {
-public:
-    PinnedGuard(std::shared_ptr<const Context> context, std::shared_ptr<const core::ViewGuard> guard)
+template <class Context> class PinnedGuard final : public core::ViewGuard {
+  public:
+    PinnedGuard(std::shared_ptr<const Context> context,
+                std::shared_ptr<const core::ViewGuard> guard)
         : context_(std::move(context)), guard_(std::move(guard)) {}
-    void check() const override { guard_->check(); }
-private:
+
+    void check() const override {
+        guard_->check();
+    }
+
+  private:
     // Results retain reader/storage ownership as well as the finite descriptors.
     std::shared_ptr<const Context> context_;
     std::shared_ptr<const core::ViewGuard> guard_;
@@ -171,28 +206,32 @@ struct Candidate {
     core::SchemaAvailability schema;
 };
 
-template<class Context>
-class Provider final : public core::CursorProvider {
-public:
+template <class Context> class Provider final : public core::CursorProvider {
+  public:
     Provider(std::shared_ptr<const Context> context, std::optional<core::Condition> condition,
              std::vector<Candidate> candidates, std::shared_ptr<const core::QueryMetadata> metadata)
         : context_(std::move(context)), condition_(std::move(condition)),
           candidates_(std::move(candidates)), metadata_(std::move(metadata)) {}
+
     std::optional<core::QueryResult> next() override {
         metadata_->check();
         while (next_ != candidates_.size()) {
-            const auto& candidate = candidates_[next_];
-            const bool matches = !condition_ || core::evaluate_condition(*condition_,
-                InstanceReader(context_->matching, candidate.instance));
+            const auto &candidate = candidates_[next_];
+            const bool matches =
+                !condition_ ||
+                core::evaluate_condition(*condition_,
+                                         InstanceReader(context_->matching, candidate.instance));
             // A reader failure leaves this candidate unconsumed.
             ++next_;
             if (matches) {
-                return core::QueryResult(candidate.instance, candidate.concept_id, candidate.schema, metadata_);
+                return core::QueryResult(candidate.instance, candidate.concept_id, candidate.schema,
+                                         metadata_);
             }
         }
         return std::nullopt;
     }
-private:
+
+  private:
     std::shared_ptr<const Context> context_;
     std::optional<core::Condition> condition_;
     std::vector<Candidate> candidates_;
@@ -218,15 +257,20 @@ private:
 // A pending-only actual concept remains a match with schema explicitly absent.
 // Predicate evaluation is lazy, direct over the shared AST, and only reads slots
 // selected by the condition. Results retain pins through their metadata guard.
-template<class Reader, class SchemaReader>
+template <class Reader, class SchemaReader>
 core::InstanceCursor make_query_cursor(Reader reader, SchemaReader schema_reader,
-                                      core::Uuid concept_id, std::optional<core::Condition> condition,
-                                      std::shared_ptr<const core::ViewGuard> guard) {
-    if (!guard) { throw core::StateError(core::StateFault::no_provider); }
+                                       core::Uuid concept_id,
+                                       std::optional<core::Condition> condition,
+                                       std::shared_ptr<const core::ViewGuard> guard) {
+    if (!guard) {
+        throw core::StateError(core::StateFault::no_provider);
+    }
     guard->check();
     using Context = query_detail::Context<Reader, SchemaReader>;
-    auto context = std::make_shared<const Context>(Context{std::move(reader), std::move(schema_reader)});
-    core::with_query_errors([&] { query_detail::validate_condition(context->matching, concept_id, condition); });
+    auto context =
+        std::make_shared<const Context>(Context{std::move(reader), std::move(schema_reader)});
+    core::with_query_errors(
+        [&] { query_detail::validate_condition(context->matching, concept_id, condition); });
     const auto matching_view = context->matching.view_identity();
     const auto schema_view = context->schema.view_identity();
     if (matching_view.database != schema_view.database || schema_view.pending_revision) {
@@ -238,32 +282,35 @@ core::InstanceCursor make_query_cursor(Reader reader, SchemaReader schema_reader
     std::map<core::Uuid, core::SchemaAvailability> classes;
     std::vector<query_detail::Candidate> candidates;
     for (const auto instance : context->matching.instances_of(concept_id)) {
-        if (!seen.insert(instance).second) { continue; }
+        if (!seen.insert(instance).second) {
+            continue;
+        }
         const auto actual = context->matching.concept_of(instance);
         auto found = classes.find(actual);
         if (found == classes.end()) {
             if (!schema::concept_is_a(context->matching, actual, concept_id)) {
                 throw base::Damaged(base::Damage::inconsistent, "query candidate concept");
             }
-            const auto availability = descriptors.add(actual)
-                ? core::SchemaAvailability::available : core::SchemaAvailability::absent;
+            const auto availability = descriptors.add(actual) ? core::SchemaAvailability::available
+                                                              : core::SchemaAvailability::absent;
             found = classes.emplace(actual, availability).first;
         }
         candidates.push_back({instance, actual, found->second});
     }
-    auto metadata_guard = std::make_shared<const query_detail::PinnedGuard<Context>>(context, std::move(guard));
-    auto metadata = std::make_shared<const core::QueryMetadata>(matching_view, schema_view,
-        descriptors.finish(), std::move(metadata_guard));
+    auto metadata_guard =
+        std::make_shared<const query_detail::PinnedGuard<Context>>(context, std::move(guard));
+    auto metadata = std::make_shared<const core::QueryMetadata>(
+        matching_view, schema_view, descriptors.finish(), std::move(metadata_guard));
     return core::InstanceCursor(std::make_unique<query_detail::Provider<Context>>(
         std::move(context), std::move(condition), std::move(candidates), std::move(metadata)));
 }
 
-template<class Reader>
+template <class Reader>
 core::InstanceCursor make_query_cursor(Reader reader, core::Uuid concept_id,
-                                      std::optional<core::Condition> condition,
-                                      std::shared_ptr<const core::ViewGuard> guard) {
+                                       std::optional<core::Condition> condition,
+                                       std::shared_ptr<const core::ViewGuard> guard) {
     auto schema_reader = reader.schema_reader();
     return make_query_cursor(std::move(reader), std::move(schema_reader), concept_id,
-        std::move(condition), std::move(guard));
+                             std::move(condition), std::move(guard));
 }
 } // namespace gyldan::engine

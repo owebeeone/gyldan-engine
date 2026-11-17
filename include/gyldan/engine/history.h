@@ -18,8 +18,7 @@ namespace gyldan::engine {
 // are same_layer(a,b), less(a,b), is_initial(a), and initial_for(a). less is
 // called only for coordinates in the same layer. Initial means before that
 // layer's first committed transaction, not an invented transaction.
-template<class Traits>
-struct HistoryCheckpoint {
+template <class Traits> struct HistoryCheckpoint {
     using coordinate_type = typename Traits::coordinate_type;
     coordinate_type at;
     coordinate_type previous;
@@ -33,22 +32,23 @@ namespace history_detail {
     throw base::Damaged(base::Damage::inconsistent, "captured history checkpoints");
 }
 
-template<class Traits>
-void require_local(const typename Traits::coordinate_type& coordinate,
-                   const typename Traits::coordinate_type& upper) {
+template <class Traits>
+void require_local(const typename Traits::coordinate_type &coordinate,
+                   const typename Traits::coordinate_type &upper) {
     if (!Traits::same_layer(coordinate, upper) || Traits::less(upper, coordinate)) {
         inconsistent();
     }
     const auto initial = Traits::initial_for(upper);
-    if (Traits::less(coordinate, initial)) { inconsistent(); }
+    if (Traits::less(coordinate, initial)) {
+        inconsistent();
+    }
 }
 
-template<class Traits, class CapturedReader>
-auto local_checkpoint(const CapturedReader& captured,
-                      const typename Traits::coordinate_type& coordinate) {
+template <class Traits, class CapturedReader>
+auto local_checkpoint(const CapturedReader &captured,
+                      const typename Traits::coordinate_type &coordinate) {
     auto checkpoint = captured.checkpoint(coordinate);
-    if (checkpoint.at != coordinate ||
-        !Traits::same_layer(checkpoint.previous, coordinate) ||
+    if (checkpoint.at != coordinate || !Traits::same_layer(checkpoint.previous, coordinate) ||
         !Traits::less(checkpoint.previous, coordinate) ||
         Traits::less(checkpoint.previous, Traits::initial_for(coordinate))) {
         inconsistent();
@@ -61,30 +61,41 @@ auto local_checkpoint(const CapturedReader& captured,
 // the same metadata protocol as HistoryCursor's captured reader. Initial is
 // accepted as a starting position for next, but is never returned as a commit.
 // Unknown local coordinates must be refused by checkpoint/next_local.
-template<class Traits, class CapturedReader>
-std::optional<typename Traits::coordinate_type> previous_transaction(
-    const CapturedReader& captured, const typename Traits::coordinate_type& coordinate) {
+template <class Traits, class CapturedReader>
+std::optional<typename Traits::coordinate_type>
+previous_transaction(const CapturedReader &captured,
+                     const typename Traits::coordinate_type &coordinate) {
     const auto frontier = captured.frontier();
-    if (frontier.empty()) { history_detail::inconsistent(); }
+    if (frontier.empty()) {
+        history_detail::inconsistent();
+    }
     history_detail::require_local<Traits>(coordinate, frontier.front());
-    if (Traits::is_initial(coordinate)) { return std::nullopt; }
+    if (Traits::is_initial(coordinate)) {
+        return std::nullopt;
+    }
     const auto checkpoint = history_detail::local_checkpoint<Traits>(captured, coordinate);
-    if (Traits::is_initial(checkpoint.previous)) { return std::nullopt; }
+    if (Traits::is_initial(checkpoint.previous)) {
+        return std::nullopt;
+    }
     return checkpoint.previous;
 }
 
-template<class Traits, class CapturedReader>
-std::optional<typename Traits::coordinate_type> next_transaction(
-    const CapturedReader& captured, const typename Traits::coordinate_type& coordinate) {
+template <class Traits, class CapturedReader>
+std::optional<typename Traits::coordinate_type>
+next_transaction(const CapturedReader &captured,
+                 const typename Traits::coordinate_type &coordinate) {
     const auto frontier = captured.frontier();
-    if (frontier.empty()) { history_detail::inconsistent(); }
-    const auto& upper = frontier.front();
+    if (frontier.empty()) {
+        history_detail::inconsistent();
+    }
+    const auto &upper = frontier.front();
     history_detail::require_local<Traits>(coordinate, upper);
-    if (coordinate == upper) { return std::nullopt; }
+    if (coordinate == upper) {
+        return std::nullopt;
+    }
     const auto next = captured.next_local(coordinate);
-    if (!next || !Traits::same_layer(*next, upper) ||
-        !Traits::less(coordinate, *next) || Traits::less(upper, *next) ||
-        Traits::is_initial(*next)) {
+    if (!next || !Traits::same_layer(*next, upper) || !Traits::less(coordinate, *next) ||
+        Traits::less(upper, *next) || Traits::is_initial(*next)) {
         history_detail::inconsistent();
     }
     // Check the forward link against the committed backward chain as well.
@@ -123,40 +134,49 @@ std::optional<typename Traits::coordinate_type> next_transaction(
 // traversal from stepping behind the enclosing transaction's captured base.
 // A COW capture simply supplies its frozen ancestry cutoff. Child overrides
 // are respected by state/equivalent, so an invisible parent write is omitted.
-template<class Traits, class Reader>
-class HistoryCursor {
-public:
+template <class Traits, class Reader> class HistoryCursor {
+  public:
     using coordinate_type = typename Traits::coordinate_type;
     using source_change_type = typename Traits::source_change_type;
     using item_state_type = typename Traits::item_state_type;
     using selector_type = typename Traits::selector_type;
-    using captured_reader_type = std::remove_cvref_t<decltype(
-        std::declval<Reader&>().capture(std::declval<const selector_type&>()))>;
+    using captured_reader_type = std::remove_cvref_t<decltype(std::declval<Reader &>().capture(
+        std::declval<const selector_type &>()))>;
 
     class Entry {
-    public:
-        const source_change_type& source_change() const noexcept { return source_; }
-        const item_state_type& state() const noexcept { return state_; }
-    private:
+      public:
+        const source_change_type &source_change() const noexcept {
+            return source_;
+        }
+
+        const item_state_type &state() const noexcept {
+            return state_;
+        }
+
+      private:
         friend class HistoryCursor;
-        Entry(std::shared_ptr<const captured_reader_type> capture,
-              source_change_type source, item_state_type state)
+
+        Entry(std::shared_ptr<const captured_reader_type> capture, source_change_type source,
+              item_state_type state)
             : capture_(std::move(capture)), source_(std::move(source)), state_(std::move(state)) {}
+
         std::shared_ptr<const captured_reader_type> capture_;
         source_change_type source_;
         item_state_type state_;
     };
 
-    HistoryCursor(Reader& reader, const selector_type& selector)
+    HistoryCursor(Reader &reader, const selector_type &selector)
         : captured_(std::make_shared<const captured_reader_type>(reader.capture(selector))) {
         const auto captured_frontier = captured_->frontier();
         frontier_.assign(captured_frontier.begin(), captured_frontier.end());
-        if (frontier_.empty()) { history_detail::inconsistent(); }
+        if (frontier_.empty()) {
+            history_detail::inconsistent();
+        }
         initial_.reserve(frontier_.size());
         for (std::size_t i = 0; i != frontier_.size(); ++i) {
             const auto initial = Traits::initial_for(frontier_[i]);
-            if (!Traits::same_layer(initial, frontier_[i]) ||
-                !Traits::is_initial(initial) || Traits::less(frontier_[i], initial)) {
+            if (!Traits::same_layer(initial, frontier_[i]) || !Traits::is_initial(initial) ||
+                Traits::less(frontier_[i], initial)) {
                 history_detail::inconsistent();
             }
             for (std::size_t j = 0; j != i; ++j) {
@@ -170,21 +190,29 @@ public:
 
     // Copies only traversal metadata and shared capture ownership. Entries and
     // copied cursors remain usable after the originating facade is destroyed.
-    const captured_reader_type& captured_reader() const noexcept { return *captured_; }
+    const captured_reader_type &captured_reader() const noexcept {
+        return *captured_;
+    }
 
     // Move past a committed source checkpoint, even if it did not touch the
     // selected item or its effect was hidden. This uses ALL checkpoint bases.
     // Search begins at the current position; an initial/out-of-range/missing
     // anchor returns false and leaves that position unchanged. A Core-facing
     // adapter maps false to unknown_change rather than silently clamping it.
-    bool seek_before(const coordinate_type& anchor) {
-        if constexpr (requires { captured_->check(); }) { captured_->check(); }
-        if (Traits::is_initial(anchor)) { return false; }
+    bool seek_before(const coordinate_type &anchor) {
+        if constexpr (requires { captured_->check(); }) {
+            captured_->check();
+        }
+        if (Traits::is_initial(anchor)) {
+            return false;
+        }
         auto saved = frontier_;
         try {
             while (auto selected = select(0, initial_)) {
                 frontier_[selected->index] = selected->checkpoint.previous;
-                if (selected->checkpoint.at == anchor) { return true; }
+                if (selected->checkpoint.at == anchor) {
+                    return true;
+                }
             }
         } catch (...) {
             frontier_.swap(saved);
@@ -195,10 +223,14 @@ public:
     }
 
     std::optional<Entry> next() {
-        if constexpr (requires { captured_->check(); }) { captured_->check(); }
+        if constexpr (requires { captured_->check(); }) {
+            captured_->check();
+        }
         for (;;) {
             auto selected = select(0, initial_);
-            if (!selected) { return std::nullopt; }
+            if (!selected) {
+                return std::nullopt;
+            }
             auto following = frontier_;
             following[selected->index] = selected->checkpoint.previous;
             if (!captured_->touches(selected->checkpoint)) {
@@ -219,25 +251,38 @@ public:
         }
     }
 
-private:
+  private:
     using checkpoint_type = HistoryCheckpoint<Traits>;
+
     struct Selection {
         std::size_t index;
         checkpoint_type checkpoint;
     };
 
-    static std::span<const coordinate_type> projection(const std::vector<coordinate_type>& frontier) {
+    static std::span<const coordinate_type>
+    projection(const std::vector<coordinate_type> &frontier) {
         std::size_t first = 0;
-        while (first != frontier.size() && Traits::is_initial(frontier[first])) { ++first; }
+        while (first != frontier.size() && Traits::is_initial(frontier[first])) {
+            ++first;
+        }
         return std::span<const coordinate_type>(frontier).subspan(first);
     }
 
-    std::optional<Selection> select(std::size_t index, const std::vector<coordinate_type>& floor) const {
-        if (index == frontier_.size()) { return std::nullopt; }
-        const auto& current = frontier_[index];
-        if (Traits::less(current, floor[index])) { history_detail::inconsistent(); }
-        if (current == floor[index]) { return select(index + 1, floor); }
-        if (Traits::is_initial(current)) { history_detail::inconsistent(); }
+    std::optional<Selection> select(std::size_t index,
+                                    const std::vector<coordinate_type> &floor) const {
+        if (index == frontier_.size()) {
+            return std::nullopt;
+        }
+        const auto &current = frontier_[index];
+        if (Traits::less(current, floor[index])) {
+            history_detail::inconsistent();
+        }
+        if (current == floor[index]) {
+            return select(index + 1, floor);
+        }
+        if (Traits::is_initial(current)) {
+            history_detail::inconsistent();
+        }
         auto checkpoint = history_detail::local_checkpoint<Traits>(*captured_, current);
         if (checkpoint.ancestors.size() != frontier_.size() - index - 1 ||
             Traits::less(checkpoint.previous, floor[index])) {
@@ -245,14 +290,18 @@ private:
         }
         auto ancestor_floor = floor;
         for (std::size_t j = index + 1; j != frontier_.size(); ++j) {
-            const auto& base = checkpoint.ancestors[j - index - 1];
+            const auto &base = checkpoint.ancestors[j - index - 1];
             if (!Traits::same_layer(base, frontier_[j]) || Traits::less(frontier_[j], base) ||
                 Traits::less(base, initial_[j])) {
                 history_detail::inconsistent();
             }
-            if (Traits::less(ancestor_floor[j], base)) { ancestor_floor[j] = base; }
+            if (Traits::less(ancestor_floor[j], base)) {
+                ancestor_floor[j] = base;
+            }
         }
-        if (auto ancestor = select(index + 1, ancestor_floor)) { return ancestor; }
+        if (auto ancestor = select(index + 1, ancestor_floor)) {
+            return ancestor;
+        }
         return Selection{index, std::move(checkpoint)};
     }
 
