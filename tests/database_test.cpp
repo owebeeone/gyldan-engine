@@ -56,7 +56,62 @@ Fixture populate(core::Handle &root) {
     return {concept_id, definition, instance};
 }
 
+void snapshots_retain_pending_state_and_report_selected_changes() {
+    engine::BasicDatabase<Factory> database(database_id, {});
+    auto storage = database.open(base::CountingUuidSource{});
+    auto root = storage->get_handle("main");
+    const auto fixture = populate(root);
+    root.start_transaction();
+    root.set(fixture.instance, "payload", core::Key::none(), integer(1));
+    const auto captured = root.snapshot();
+    const auto committed = root.snapshot(core::SnapshotState::committed);
+    const auto identity = captured.view_identity();
+    require(identity.pending_revision.has_value(), "pending snapshot lost its revision identity");
+    require(!committed.try_get(fixture.instance, "payload"),
+            "committed snapshot included pending data");
+    root.set(fixture.instance, "payload", core::Key::none(), integer(2));
+    require(captured.get(fixture.instance, "payload") == integer(1) &&
+                captured.view_identity() == identity,
+            "pending snapshot retargeted after another write");
+    root.rollback();
+    require(captured.get(fixture.instance, "payload") == integer(1),
+            "rollback invalidated captured pending data");
+    refuses<core::StateError>(core::StateFault::fixed_handle, [&] {
+        auto fixed = captured;
+        fixed.start_transaction();
+    });
+    root.start_transaction();
+    root.set(fixture.instance, "payload", core::Key::none(), integer(3));
+    const auto change = root.commit();
+    const auto changed = root.changed_properties({root.uuid(), change});
+    require(changed.size() == 1 && changed.front().instance == fixture.instance &&
+                changed.front().property == "payload" && changed.front().key.is_none(),
+            "changed selectors did not match publication");
+    refuses<core::KeyError>(core::KeyFault::unknown_change,
+                            [&] { committed.changed_properties({root.uuid(), change}); });
+    auto child = root.create_handle(core::HandleMode::overlay);
+    child.start_transaction();
+    const auto cutoff = child.version();
+    root.start_transaction();
+    root.set(fixture.instance, "payload", core::Key::none(), integer(4));
+    const auto newer_parent = root.commit();
+    std::vector<core::LayerChange> newer(cutoff.layers().begin(), cutoff.layers().end());
+    newer.back().change = newer_parent;
+    refuses<core::KeyError>(core::KeyFault::unknown_change, [&] { child.at(core::Version(newer)); });
+    const auto ancestor = child.ancestor(root.uuid());
+    require(ancestor.get(fixture.instance, "payload") == integer(3),
+            "ancestor capture escaped the transaction's parent frontier");
+    refuses<core::KeyError>(core::KeyFault::unknown_change, [&] { child.ancestor(fixture.concept_id); });
+    child.rollback();
+    require(root.closure() == core::ClosureState::open, "live handle reported closed");
+    auto alias = root;
+    root.close();
+    require(alias.closure() == core::ClosureState::closed,
+            "alias failed to observe persisted close");
+}
+
 void lifecycle_versions_transactions_and_reopen() {
+    snapshots_retain_pending_state_and_report_selected_changes();
     engine::BasicDatabase<Factory> database(database_id, {});
     auto storage = database.open(base::CountingUuidSource{});
     auto root = storage->get_handle("main");

@@ -198,3 +198,15 @@ state or preserve a known-published outcome if later return/admission work fails
 In particular, a fallible `latest()` after publication cannot be reported as an
 ordinary unpublished rollback. Native sealing/protection completion is a
 separate fact and cannot undo an already visible model commit.
+## Native Python view captures
+
+Core's `SnapshotState::visible` capture pins the immutable `PendingDelta` and
+base roots already used by Engine query captures. `SnapshotState::committed`
+retains only the transaction-start roots. Neither capture copies a model into a
+Python-side database. Their `ViewIdentity` preserves the actual transaction UUID
+and accepted-operation revision for Core-Py freshness tokens.
+
+The provider also exposes persisted unit closure and effective changed-property
+selectors. Historical selectors are loaded through the publication's existing
+lazy metadata path, so reopening does not require retaining live-only vectors.
+

@@ -142,9 +142,12 @@ template <class Storage> class ModelView {
 
     ModelView(std::vector<Layer> layers, core::DatabaseIdentity database,
               std::shared_ptr<const PendingDelta> pending = {},
-              std::optional<core::Uuid> pending_revision = {})
+              std::optional<core::Uuid> pending_revision = {},
+              std::optional<core::Uuid> transaction_uuid = {},
+              core::RevisionNumber revision = core::RevisionNumber::initial())
         : layers_(std::move(layers)), database_(std::move(database)), pending_(std::move(pending)),
-          pending_revision_(pending_revision) {
+          pending_revision_(pending_revision), transaction_uuid_(transaction_uuid),
+          revision_(revision) {
         (void)version(); // Refuse empty/repeated ancestry before a captured view escapes.
         if (!pending_ || pending_->empty()) {
             pending_revision_.reset();
@@ -176,7 +179,7 @@ template <class Storage> class ModelView {
     }
 
     core::ViewIdentity view_identity() const {
-        return {database_, version(), pending_revision_};
+        return {database_, version(), pending_revision_, transaction_uuid_, revision_};
     }
 
     std::optional<core::Value> try_get_store(std::string_view property,
@@ -338,5 +341,7 @@ template <class Storage> class ModelView {
     core::DatabaseIdentity database_;
     std::shared_ptr<const PendingDelta> pending_;
     std::optional<core::Uuid> pending_revision_;
+    std::optional<core::Uuid> transaction_uuid_;
+    core::RevisionNumber revision_ = core::RevisionNumber::initial();
 };
 } // namespace gyldan::engine

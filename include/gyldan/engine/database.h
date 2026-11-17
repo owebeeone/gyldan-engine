@@ -1244,6 +1244,17 @@ template <class Factory> class BasicDatabase {
                 return fixed_ ? core::Pinning::fixed : core::Pinning::live;
             }
 
+            core::ClosureState closure() const override {
+                session_->check();
+                std::lock_guard lock(session_->database->metadata);
+                session_->database->refresh_unlocked(unit_);
+                return unit_->closed ? core::ClosureState::closed : core::ClosureState::open;
+            }
+
+            core::ViewIdentity view_identity() const override {
+                return current().view_identity();
+            }
+
             core::Handle at(core::ChangeNumber change) const override {
                 session_->check();
                 if (fixed_ && change > fixed_->layers().front().change) {
@@ -1254,13 +1265,14 @@ template <class Factory> class BasicDatabase {
 
             core::Handle at(const core::Version &view) const override {
                 session_->check();
-                if (fixed_) {
-                    if (view.layers().size() != fixed_->layers().size()) {
+                if (fixed_ || endpoint_->transaction) {
+                    const auto frontier = fixed_ ? *fixed_ : endpoint_->transaction->logical->base_view();
+                    if (view.layers().size() != frontier.layers().size()) {
                         throw core::KeyError(core::KeyFault::unknown_change);
                     }
                     for (std::size_t i = 0; i != view.layers().size(); ++i) {
-                        if (view.layers()[i].handle != fixed_->layers()[i].handle ||
-                            view.layers()[i].change > fixed_->layers()[i].change) {
+                        if (view.layers()[i].handle != frontier.layers()[i].handle ||
+                            view.layers()[i].change > frontier.layers()[i].change) {
                             throw core::KeyError(core::KeyFault::unknown_change);
                         }
                     }
@@ -1275,6 +1287,26 @@ template <class Factory> class BasicDatabase {
                                       ? endpoint_->transaction->logical->base_view()
                                       : current();
                 return session_->handle(unit_, view.committed());
+            }
+
+            core::Handle snapshot(core::SnapshotState state) const override {
+                if (state == core::SnapshotState::committed) {
+                    return fixed();
+                }
+                return session_->handle(unit_, current());
+            }
+            core::Handle ancestor(const core::Uuid &identity) const override {
+                const auto view = current();
+                const auto from = std::ranges::find_if(view.layers(), [&](const auto &layer) { return layer.handle == identity; });
+                if (from == view.layers().end()) { throw core::KeyError(core::KeyFault::unknown_change); }
+                if (from == view.layers().begin()) { return session_->handle(unit_, view); }
+                std::shared_ptr<Unit> selected;
+                {
+                    std::lock_guard lock(session_->database->metadata);
+                    selected = session_->database->units.at(identity);
+                }
+                std::vector<Layer> suffix(from, view.layers().end());
+                return session_->handle(std::move(selected), View(std::move(suffix), view.database_identity()));
             }
 
             core::Handle create_handle(core::HandleMode mode) override {
@@ -1507,6 +1539,18 @@ template <class Factory> class BasicDatabase {
             std::vector<core::LayerChange>
             changes_touching(const std::vector<core::PropertyRef> &selection) const override {
                 return history_changes_touching(current(), lookup(), selection, session_->guard());
+            }
+
+            std::vector<core::PropertyRef>
+            changed_properties(const core::LayerChange &change) const override {
+                const auto view = current();
+                const auto layer = std::ranges::find_if(view.layers(), [&](const auto &selected) {
+                    return selected.handle == change.handle;
+                });
+                if (layer == view.layers().end() || change.change > layer->change) {
+                    throw core::KeyError(core::KeyFault::unknown_change);
+                }
+                return lookup()(change)->history_metadata().touched;
             }
 
             core::ChangeNumber

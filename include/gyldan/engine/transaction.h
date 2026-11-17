@@ -278,7 +278,10 @@ template <class Storage, class Attempt> class Transaction {
     }
 
     View with_pending(std::shared_ptr<const PendingDelta> delta) const {
-        return View(base_.layers(), base_.database_identity(), std::move(delta), revision());
+        return View(base_.layers(), base_.database_identity(), std::move(delta), revision(),
+                    attempt_,
+                    core::NumericCodec::from_external<core::RevisionNumber>(
+                        static_cast<std::uint64_t>(operations_.size())));
     }
 
     void require_open() const {
