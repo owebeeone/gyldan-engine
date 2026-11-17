@@ -1,0 +1,27 @@
+include_guard(GLOBAL)
+
+# Test-only support. Production consumers need only gyldan::engine and its
+# exported dependencies; this module is not loaded by the package config.
+function(gyldan_engine_register_package_checks)
+    get_filename_component(engine_source "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/.." ABSOLUTE)
+    if(NOT COMMAND gyldan_check_headers)
+        if(EXISTS "${GYLDAN_DEPENDENCY_ROOT}/gyldan-testing/cmake/GyldanTesting.cmake")
+            include("${GYLDAN_DEPENDENCY_ROOT}/gyldan-testing/cmake/GyldanTesting.cmake")
+        else()
+            find_package(gyldan-testing CONFIG REQUIRED)
+        endif()
+    endif()
+    add_library(gyldan_engine_header_probe OBJECT)
+    target_link_libraries(gyldan_engine_header_probe PRIVATE gyldan::engine)
+    if(MSVC)
+        target_compile_options(gyldan_engine_header_probe PRIVATE /W4 /WX /permissive- /Zc:__cplusplus /bigobj)
+    else()
+        target_compile_options(gyldan_engine_header_probe PRIVATE -Wall -Wextra -Wpedantic
+            -Wconversion -Wsign-conversion -Werror)
+    endif()
+    gyldan_check_headers(gyldan_engine_header_probe ${engine_source})
+    gyldan_check_sources(Engine.SourceRules ${engine_source})
+    if(GYLDAN_ENGINE_INSTALL)
+        gyldan_check_consumers(${engine_source} ${PROJECT_BINARY_DIR})
+    endif()
+endfunction()

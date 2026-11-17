@@ -1,0 +1,307 @@
+#include <functional>
+#include <iostream>
+#include <map>
+#include <memory>
+#include <optional>
+#include <stdexcept>
+#include <string>
+#include <utility>
+#include <vector>
+#include <gyldan/engine/database_history.h>
+#include <gyldan/engine/storage.h>
+#include <gyldan/engine/unit_metadata.h>
+
+namespace {
+using namespace gyldan;
+using Base = generations::GenerationStore<>;
+using Storage = engine::UnitStorage<Base>;
+using Layout = engine::ModelLayout<Storage>;
+using View = engine::ModelView<Storage>;
+using core::Uuid;
+using core::Key;
+using core::Value;
+using core::ChangeNumber;
+using core::LayerChange;
+void require(bool condition, const char* message) { if (!condition) { throw std::runtime_error(message); } }
+template<class Error, class Reason, class Operation>
+void refuses(Reason reason, Operation&& operation) {
+    try { operation(); }
+    catch (const Error& error) { require(error.reason() == reason, "wrong real-history refusal"); return; }
+    throw std::runtime_error("expected real-history refusal");
+}
+Uuid id(std::uint16_t number) {
+    Uuid::Bytes bytes{}; bytes[14] = static_cast<std::uint8_t>(number >> 8); bytes[15] = static_cast<std::uint8_t>(number);
+    return Uuid::from_bytes(bytes);
+}
+ChangeNumber number(unsigned value) { return core::NumericCodec::from_external<ChangeNumber>(value); }
+const Uuid parent_unit_id = id(500), overlay_unit_id = id(501), cow = id(502), test_concept_id = id(100), document = id(200), unrelated_instance_id = id(201);
+LayerChange point(Uuid layer, unsigned change) { return {layer, number(change)}; }
+core::PropertyRef slot(Uuid instance, std::string property, Key key = Key::none()) { return {instance, std::move(property), std::move(key)}; }
+struct Publication {
+    Storage::View storage;
+    ChangeNumber change;
+    std::vector<View::Layer> base;
+    std::vector<Uuid> creations;
+    std::vector<core::PropertyRef> touched;
+};
+struct Archive {
+    std::map<std::pair<Uuid, ChangeNumber>, std::shared_ptr<const Publication>> points;
+    std::shared_ptr<const Publication> get(LayerChange coordinate) const {
+        const auto found = points.find({coordinate.handle, coordinate.change});
+        if (found == points.end()) { throw core::KeyError(core::KeyFault::unknown_change); }
+        return found->second;
+    }
+    View::Layer layer(Uuid owner, unsigned change) const { return {owner, number(change), get(point(owner, change))->storage}; }
+    void add(Uuid owner, unsigned change, Storage::View storage, std::vector<View::Layer> base,
+             std::vector<Uuid> created, std::vector<core::PropertyRef> touched) {
+        points.emplace(std::pair{owner, number(change)}, std::make_shared<const Publication>(Publication{
+            std::move(storage), number(change), std::move(base), std::move(created), std::move(touched)}));
+    }
+};
+using Lookup = std::function<std::shared_ptr<const Publication>(LayerChange)>;
+struct Unit {
+    std::shared_ptr<Base> base = std::make_shared<Base>(generations::SegmentSize::smallest());
+    Storage storage{base};
+};
+struct Fixture {
+    Unit parent, child, frozen;
+    std::shared_ptr<Archive> archive = std::make_shared<Archive>();
+    core::DatabaseIdentity database = core::DatabaseIdentity::create();
+    Fixture() {
+        auto baseline = parent.storage.begin();
+        for (const auto& instance : core::builtins::instances()) {
+            Layout::create(*baseline, instance.identity, instance.concept_identity);
+            for (const auto& property : instance.properties) {
+                Layout::write(*baseline, slot(instance.identity, property.property, property.key), property.value);
+            }
+        }
+        archive->add(parent_unit_id, 0, baseline->commit(), {}, {}, {});
+        auto first = parent.storage.begin();
+        Layout::create(*first, test_concept_id, core::builtins::concept_id);
+        Layout::write(*first, slot(test_concept_id, "name"), Value::string("Document"));
+        Layout::create(*first, document, test_concept_id);
+        Layout::create(*first, unrelated_instance_id, test_concept_id);
+        Layout::write(*first, slot(document, "title"), Value::string("A1"));
+        Layout::write(*first, slot(document, "author"), Value::string("Alice"));
+        archive->add(parent_unit_id, 1, first->commit(), {}, {test_concept_id, document, unrelated_instance_id}, {slot(document, "title"), slot(document, "author")});
+        auto noise = parent.storage.begin();
+        Layout::write(*noise, slot(unrelated_instance_id, "noise"), Value::string("A2"));
+        archive->add(parent_unit_id, 2, noise->commit(), {}, {}, {slot(unrelated_instance_id, "noise")});
+        auto author = parent.storage.begin();
+        Layout::write(*author, slot(document, "author"), Value::string("Bob"));
+        archive->add(parent_unit_id, 3, author->commit(), {}, {}, {slot(document, "author")});
+        archive->add(overlay_unit_id, 0, child.storage.latest(), {archive->layer(parent_unit_id, 1)}, {}, {});
+        auto title = child.storage.begin();
+        Layout::write(*title, slot(document, "title"), Value::string("B1"));
+        archive->add(overlay_unit_id, 1, title->commit(), {archive->layer(parent_unit_id, 1)}, {}, {slot(document, "title")});
+        auto child_noise = child.storage.begin();
+        Layout::write(*child_noise, slot(unrelated_instance_id, "noise"), Value::string("B2"));
+        archive->add(overlay_unit_id, 2, child_noise->commit(), {archive->layer(parent_unit_id, 3)}, {}, {slot(unrelated_instance_id, "noise")});
+        auto last = child.storage.begin();
+        Layout::write(*last, slot(document, "title"), Value::string("B3"));
+        archive->add(overlay_unit_id, 3, last->commit(), {archive->layer(parent_unit_id, 3)}, {}, {slot(document, "title")});
+        archive->add(cow, 0, frozen.storage.latest(), {archive->layer(parent_unit_id, 1)}, {}, {});
+        auto cow_first = frozen.storage.begin();
+        Layout::write(*cow_first, slot(document, "title"), Value::string("C1"));
+        archive->add(cow, 1, cow_first->commit(), {archive->layer(parent_unit_id, 1)}, {}, {slot(document, "title")});
+        auto cow_last = frozen.storage.begin();
+        Layout::write(*cow_last, slot(document, "title"), Value::string("C2"));
+        archive->add(cow, 2, cow_last->commit(), {archive->layer(parent_unit_id, 1)}, {}, {slot(document, "title")});
+    }
+    Lookup lookup() const { return [owned = archive](LayerChange coordinate) { return owned->get(coordinate); }; }
+    View overlay() const { return View({archive->layer(overlay_unit_id, 3), archive->layer(parent_unit_id, 3)}, database); }
+    View copied() const { return View({archive->layer(cow, 2), archive->layer(parent_unit_id, 1)}, database); }
+};
+template<class Cursor> std::vector<LayerChange> sources(Cursor& cursor) {
+    std::vector<LayerChange> result;
+    while (auto entry = cursor.next()) { result.push_back(entry->source_change()); }
+    return result;
+}
+
+void actual_generations_storage_projects_mixed_history_and_cow_cutoffs() {
+    Fixture fixture;
+    auto cursor = engine::make_instance_history(fixture.overlay(), fixture.lookup(), document);
+    auto newest = cursor.next();
+    require(newest && newest->source_change() == point(overlay_unit_id, 3) && newest->state().try_get("title") == Value::string("B3") &&
+            newest->state().try_get("author") == Value::string("Bob"), "latest real stored item state is wrong");
+    auto parent = cursor.next();
+    require(parent && parent->source_change() == point(parent_unit_id, 3) && parent->state().try_get("title") == Value::string("B1") &&
+            parent->state().try_get("author") == Value::string("Bob"), "actual stored roots did not reconstruct parent_unit_id mixed view");
+    auto child = cursor.next();
+    require(child && child->source_change() == point(overlay_unit_id, 1) && child->state().try_get("author") == Value::string("Alice"),
+            "non-touching checkpoint bases were skipped");
+    auto creation = cursor.next();
+    require(creation && creation->source_change() == point(parent_unit_id, 1) && creation->state().version().layers().size() == 1 &&
+            creation->state().concept_uuid() == test_concept_id && !cursor.next(), "pre-child creation was not an ancestor-only projection");
+    auto copied = engine::make_instance_history(fixture.copied(), fixture.lookup(), document);
+    require(sources(copied) == std::vector{point(cow, 2), point(cow, 1), point(parent_unit_id, 1)}, "actual storage COW history crossed its recorded cutoff");
+}
+
+void core_convenience_history_uses_all_anchors_and_preserves_ascending_legacy_order() {
+    Fixture fixture;
+    require(engine::history_last_change(fixture.overlay(), fixture.lookup(), document) == point(overlay_unit_id, 3), "Core last_change missed parent_unit_id local override");
+    require(engine::history_change_before(fixture.overlay(), fixture.lookup(), document, point(overlay_unit_id, 2)) == point(parent_unit_id, 3),
+            "nontouching local anchor was clamped to an item event or lost parent chronology");
+    require(engine::history_change_before(fixture.overlay(), fixture.lookup(), document, point(parent_unit_id, 3)) == point(overlay_unit_id, 1),
+            "qualified parent anchor was reinterpreted as parent_unit_id local number");
+    require(!engine::history_change_before(fixture.overlay(), fixture.lookup(), document, point(parent_unit_id, 1)), "history continued before object creation");
+    const auto selected = engine::history_changes_touching(fixture.overlay(), fixture.lookup(),
+        {slot(document, "title"), slot(document, "author"), slot(document, "title")});
+    require(selected == std::vector{point(parent_unit_id, 1), point(overlay_unit_id, 1), point(parent_unit_id, 3), point(overlay_unit_id, 3)}, "legacy changes_touching order/deduplication changed");
+    refuses<core::KeyError>(core::KeyFault::unknown_change, [&] {
+        static_cast<void>(engine::history_change_before(fixture.copied(), fixture.lookup(), document, point(parent_unit_id, 3)));
+    });
+    refuses<core::KeyError>(core::KeyFault::unknown_change, [&] {
+        static_cast<void>(engine::history_change_before(fixture.overlay(), fixture.lookup(), document, point(id(900), 1)));
+    });
+    refuses<core::KeyError>(core::KeyFault::unknown_instance, [&] {
+        static_cast<void>(engine::history_last_change(fixture.overlay(), fixture.lookup(), id(999)));
+    });
+}
+
+void actual_tombstones_and_hidden_parent_writes_keep_exact_property_history() {
+    Fixture fixture;
+    auto parent = fixture.parent.storage.begin();
+    Layout::write(*parent, slot(document, "title"), Value::string("hidden"));
+    fixture.archive->add(parent_unit_id, 4, parent->commit(), {}, {}, {slot(document, "title")});
+    auto remove = fixture.child.storage.begin();
+    Layout::write(*remove, slot(document, "title"), std::nullopt);
+    Layout::write(*remove, slot(document, "title", Key::text("entry")), Value::null());
+    fixture.archive->add(overlay_unit_id, 4, remove->commit(), {fixture.archive->layer(parent_unit_id, 4)}, {},
+        {slot(document, "title"), slot(document, "title", Key::text("entry"))});
+    const View captured({fixture.archive->layer(overlay_unit_id, 4), fixture.archive->layer(parent_unit_id, 4)}, fixture.database);
+    auto cursor = engine::make_property_history(captured, fixture.lookup(), slot(document, "title"));
+    const auto tombstone = cursor.next();
+    require(tombstone && tombstone->source_change() == point(overlay_unit_id, 4) && !tombstone->state().present() && !tombstone->state().value(),
+            "stored tombstone was mistaken for null or cursor exhaustion");
+    require(sources(cursor) == std::vector{point(overlay_unit_id, 3), point(overlay_unit_id, 1), point(parent_unit_id, 1)}, "hidden parent write escaped exact-slot history");
+    auto keyed = engine::make_property_history(captured, fixture.lookup(), slot(document, "title", Key::text("entry")));
+    const auto explicit_null = keyed.next();
+    require(explicit_null && explicit_null->state().present() && explicit_null->state().value() == Value::null() && !keyed.next(),
+            "keyed explicit null became scalar absence or inherited another entry");
+}
+
+struct Guard final : core::ViewGuard {
+    bool open = true;
+    void check() const override { if (!open) { throw core::StateError(core::StateFault::closed_handle); } }
+};
+void pins_pending_and_guards_are_connected_to_real_stored_history() {
+    using Cursor = decltype(engine::make_instance_history(std::declval<View>(), std::declval<Lookup>(), document));
+    std::optional<typename Cursor::Entry> retained;
+    std::weak_ptr<Archive> pinned;
+    auto guard = std::make_shared<Guard>();
+    {
+        Fixture fixture;
+        pinned = fixture.archive;
+        auto cursor = engine::make_instance_history(fixture.overlay(), fixture.lookup(), document, guard);
+        retained = cursor.next();
+        auto next = fixture.parent.storage.begin();
+        Layout::write(*next, slot(document, "author"), Value::string("Later"));
+        fixture.archive->add(parent_unit_id, 4, next->commit(), {}, {}, {slot(document, "author")});
+        require(sources(cursor) == std::vector{point(parent_unit_id, 3), point(overlay_unit_id, 1), point(parent_unit_id, 1)}, "real publication appended after capture retargeted history");
+        engine::PendingDelta pending;
+        pending = pending.with_instance(id(900), test_concept_id).with_slot(slot(id(900), "title"), Value::string("pending"));
+        const View staged(fixture.overlay().layers(), fixture.database, std::make_shared<const engine::PendingDelta>(pending), id(901));
+        refuses<core::KeyError>(core::KeyFault::unknown_change, [&] {
+            static_cast<void>(engine::history_last_change(staged, fixture.lookup(), id(900)));
+        });
+        auto pending_history = engine::make_instance_history(staged, fixture.lookup(), id(900));
+        require(!pending_history.next(), "pending-only creation invented committed history");
+    }
+    require(!pinned.expired() && retained->state().try_get("title") == Value::string("B3"), "owned historical item lost actual storage pins");
+    guard->open = false;
+    refuses<core::StateError>(core::StateFault::closed_handle, [&] { static_cast<void>(retained->state().try_get("title")); });
+    retained.reset();
+    require(pinned.expired(), "historical entry leaked its archive after release");
+}
+
+void local_transaction_navigation_and_initial_baseline_are_not_item_events() {
+    Fixture fixture;
+    auto cursor = engine::make_instance_history(fixture.overlay(), fixture.lookup(), document);
+    const auto& capture = cursor.captured_reader();
+    using Traits = engine::DatabaseHistoryTraits<Storage>;
+    require(engine::previous_transaction<Traits>(capture, point(overlay_unit_id, 3)) == point(overlay_unit_id, 2) &&
+            engine::next_transaction<Traits>(capture, point(overlay_unit_id, 1)) == point(overlay_unit_id, 2), "local navigation filtered nontouching transactions");
+    require(!engine::previous_transaction<Traits>(capture, point(overlay_unit_id, 1)), "local transaction navigation crossed into parent_unit_id parent");
+    const View initial({fixture.archive->layer(parent_unit_id, 0)}, fixture.database);
+    auto guard = std::make_shared<Guard>();
+    auto baseline_history = engine::make_instance_history(initial, fixture.lookup(), core::builtins::concept_id, guard);
+    require(!baseline_history.next(), "direct baseline was reported as parent_unit_id synthetic transaction");
+    guard->open = false;
+    refuses<core::StateError>(core::StateFault::closed_handle, [&] { static_cast<void>(baseline_history.next()); });
+    refuses<core::KeyError>(core::KeyFault::unknown_change, [&] {
+        static_cast<void>(engine::history_last_change(initial, fixture.lookup(), core::builtins::concept_id));
+    });
+}
+
+void adopted_publications_load_indexed_selectors_lazily_once_per_captured_cursor() {
+    struct AdoptedPublication {
+        Storage::View storage;
+        ChangeNumber change;
+        std::vector<View::Layer> base;
+        std::vector<Uuid> creations;
+        std::vector<core::PropertyRef> touched;
+        bool lazy_history = true;
+        std::shared_ptr<unsigned> reads = std::make_shared<unsigned>(0);
+        engine::UnitHistoryMetadata history_metadata() const {
+            ++*reads;
+            return engine::UnitMetadata<Storage>::history_metadata(storage);
+        }
+    };
+    using Points = std::map<ChangeNumber, std::shared_ptr<const AdoptedPublication>>;
+    const auto points = std::make_shared<Points>();
+    Unit unit;
+    const auto save = [&](unsigned change, auto&& write, engine::UnitHistoryMetadata selectors) {
+        auto writer = unit.storage.begin();
+        write(*writer);
+        const engine::UnitDescriptor descriptor{id(700), {parent_unit_id, std::nullopt, core::HandleMode::overlay, "main", {}},
+            number(change), {}, false, engine::ChildOrdinal::first()};
+        engine::UnitMetadata<Storage>::write(*writer, descriptor, selectors);
+        points->emplace(number(change), std::make_shared<const AdoptedPublication>(AdoptedPublication{writer->commit(), number(change), {}, {}, {}}));
+    };
+    save(0, [](auto&) {}, {});
+    save(1, [](auto& writer) {
+        for (const auto& builtin : core::builtins::instances()) {
+            Layout::create(writer, builtin.identity, builtin.concept_identity);
+            for (const auto& property : builtin.properties) { Layout::write(writer, slot(builtin.identity, property.property, property.key), property.value); }
+        }
+    }, {});
+    save(2, [](auto& writer) {
+        Layout::create(writer, test_concept_id, core::builtins::concept_id);
+        Layout::create(writer, document, test_concept_id);
+        Layout::write(writer, slot(document, "title"), Value::string("created"));
+    }, {{test_concept_id, document}, {slot(document, "title")}});
+    save(3, [](auto& writer) { Layout::write_store(writer, "noise", Key::none(), Value::string("unrelated")); }, {});
+    save(4, [](auto& writer) { Layout::write(writer, slot(document, "title"), Value::string("changed")); }, {{}, {slot(document, "title")}});
+    auto lookup = [points](LayerChange coordinate) {
+        if (coordinate.handle != parent_unit_id) { throw core::KeyError(core::KeyFault::unknown_change); }
+        return points->at(coordinate.change);
+    };
+    const View view({{parent_unit_id, number(4), points->at(number(4))->storage}}, core::DatabaseIdentity::create());
+    auto cursor = engine::make_instance_history(view, lookup, document);
+    auto copy = cursor;
+    for (const auto& [change, publication] : *points) {
+        static_cast<void>(change);
+        require(*publication->reads == 0, "history construction eagerly decoded adopted selector lists");
+    }
+    require(sources(cursor) == std::vector{point(parent_unit_id, 4), point(parent_unit_id, 2)} && sources(copy) == std::vector{point(parent_unit_id, 4), point(parent_unit_id, 2)},
+            "lazy indexed checkpoint metadata changed history membership/order");
+    for (const auto& [change, publication] : *points) {
+        require(*publication->reads == (change == number(0) ? 0U : 1U), "lazy selector cache reread metadata or cached broad model state");
+    }
+}
+} // namespace
+
+int main() {
+    try {
+        actual_generations_storage_projects_mixed_history_and_cow_cutoffs();
+        core_convenience_history_uses_all_anchors_and_preserves_ascending_legacy_order();
+        actual_tombstones_and_hidden_parent_writes_keep_exact_property_history();
+        pins_pending_and_guards_are_connected_to_real_stored_history();
+        local_transaction_navigation_and_initial_baseline_are_not_item_events();
+        adopted_publications_load_indexed_selectors_lazily_once_per_captured_cursor();
+    } catch (const std::exception& error) {
+        std::cerr << error.what() << '\n';
+        return 1;
+    }
+}

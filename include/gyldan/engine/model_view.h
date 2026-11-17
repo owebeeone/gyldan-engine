@@ -1,0 +1,211 @@
+// Captured indexed model reads. Layers are nearest first; local intern IDs
+// are resolved anew in every layer and never cross the owning unit boundary.
+#pragma once
+#include <algorithm>
+#include <memory>
+#include <optional>
+#include <string_view>
+#include <utility>
+#include <vector>
+#include <gyldan/core/cursor.h>
+#include <gyldan/engine/model_layout.h>
+#include <gyldan/engine/pending_trie.h>
+#include <gyldan/engine/schema.h>
+
+namespace gyldan::engine {
+struct InstanceDelta { core::Uuid instance; core::Uuid concept_id; };
+struct SlotDelta { core::PropertyRef slot; std::optional<core::Value> value; };
+struct StoreDelta { std::string property; core::Key key; core::Value value; };
+struct CreationLink { InstanceDelta instance; std::shared_ptr<const CreationLink> previous; };
+namespace model_detail {
+inline base::Bytes pending_instance_key(core::Uuid instance) {
+    key_encoding::KeyWriter key; key.uuid(instance.bytes()); return key.take();
+}
+inline base::Bytes pending_slot_prefix(core::Uuid instance, std::optional<std::string_view> property = std::nullopt) {
+    key_encoding::KeyWriter key; key.uuid(instance.bytes());
+    if (property) { key.text(*property); } return key.take();
+}
+inline base::Bytes pending_slot_key(const core::PropertyRef& slot) {
+    auto key = pending_slot_prefix(slot.instance, slot.property);
+    key_encoding::KeyWriter entry; KeyCodec<>::append(entry, slot.key); base::append(key, entry.bytes()); return key;
+}
+inline base::Bytes pending_store_key(std::string_view property, const core::Key& key) {
+    key_encoding::KeyWriter row; row.text(property); KeyCodec<>::append(row, key); return row.take();
+}
+inline bool same_slot(const core::PropertyRef& a, const core::PropertyRef& b) {
+    return a.instance == b.instance && a.property == b.property && a.key == b.key;
+}
+} // namespace model_detail
+
+// Copying a delta copies immutable trie roots and one chain head. Each helper
+// prepares new paths before returning; an exception leaves every old view and
+// the caller's current delta untouched. These are process-private C++ objects.
+struct PendingDelta {
+    PendingTrie<SlotDelta> slots;
+    PendingTrie<InstanceDelta> instances;
+    PendingTrie<StoreDelta> stores;
+    std::shared_ptr<const CreationLink> creations;
+    bool empty() const noexcept { return slots.empty() && instances.empty() && stores.empty(); }
+    PendingDelta with_store(std::string property, core::Key key, core::Value value) const {
+        core::require_property_name(property);
+        const auto encoded = model_detail::pending_store_key(property, key);
+        auto result = *this; result.stores = stores.with(encoded, StoreDelta{std::move(property), std::move(key), std::move(value)}); return result;
+    }
+    PendingDelta with_slot(core::PropertyRef slot, std::optional<core::Value> value) const {
+        core::require_property_name(slot.property);
+        const auto key = model_detail::pending_slot_key(slot);
+        auto result = *this; result.slots = slots.with(key, SlotDelta{std::move(slot), std::move(value)}); return result;
+    }
+    PendingDelta without_slot(const core::PropertyRef& slot) const {
+        const auto key = model_detail::pending_slot_key(slot);
+        auto result = *this; result.slots = slots.without(key); return result;
+    }
+    PendingDelta with_instance(core::Uuid instance, core::Uuid concept_id) const {
+        const auto key = model_detail::pending_instance_key(instance);
+        if (instances.find(key)) { throw core::ValueError(core::ValueFault::conflicting_definition); }
+        const InstanceDelta value{instance, concept_id};
+        auto result = *this; result.instances = instances.with(key, value);
+        result.creations = std::make_shared<const CreationLink>(CreationLink{value, creations}); return result;
+    }
+    std::vector<InstanceDelta> creation_order() const {
+        std::vector<InstanceDelta> result;
+        for (auto current = creations; current; current = current->previous) { result.push_back(current->instance); }
+        std::ranges::reverse(result); return result;
+    }
+};
+
+template<class Storage> class ModelView {
+public:
+    using Layout = ModelLayout<Storage>;
+    struct Layer { core::Uuid handle; core::ChangeNumber change; typename Storage::View storage; };
+    ModelView(std::vector<Layer> layers, core::DatabaseIdentity database,
+              std::shared_ptr<const PendingDelta> pending = {}, std::optional<core::Uuid> pending_revision = {})
+        : layers_(std::move(layers)), database_(std::move(database)), pending_(std::move(pending)), pending_revision_(pending_revision) {
+        (void)version(); // Refuse empty/repeated ancestry before a captured view escapes.
+        if (!pending_ || pending_->empty()) { pending_revision_.reset(); }
+    }
+    const std::vector<Layer>& layers() const noexcept { return layers_; }
+    const std::shared_ptr<const PendingDelta>& pending() const noexcept { return pending_; }
+    core::DatabaseIdentity database_identity() const { return database_; }
+    ModelView committed() const { return ModelView(layers_, database_); }
+    core::Version version() const {
+        std::vector<core::LayerChange> result;
+        for (const auto& layer : layers_) { result.push_back({layer.handle, layer.change}); }
+        return core::Version(std::move(result));
+    }
+    core::ViewIdentity view_identity() const { return {database_, version(), pending_revision_}; }
+    std::optional<core::Value> try_get_store(std::string_view property, const core::Key& key = core::Key::none()) const {
+        core::require_property_name(property);
+        if (pending_) {
+            const auto encoded = model_detail::pending_store_key(property, key);
+            if (const auto found = pending_->stores.find(encoded)) { return found->value; }
+        }
+        return Layout::store_slot(layers_.front().storage, property, key).value;
+    }
+    core::Uuid concept_of(core::Uuid instance) const {
+        if (pending_) {
+            const auto key = model_detail::pending_instance_key(instance);
+            if (const auto found = pending_->instances.find(key)) { return found->concept_id; }
+        }
+        for (const auto& layer : layers_) {
+            if (const auto found = Layout::instance(layer.storage, instance)) { return found->concept_id; }
+        }
+        throw core::KeyError(core::KeyFault::unknown_instance);
+    }
+    std::optional<core::Value> try_get(core::Uuid instance, std::string_view property,
+                                      const core::Key& key = core::Key::none()) const {
+        core::require_property_name(property); (void)concept_of(instance);
+        const core::PropertyRef slot{instance, std::string(property), key};
+        if (pending_) {
+            const auto encoded = model_detail::pending_slot_key(slot);
+            if (const auto found = pending_->slots.find(encoded)) { return found->value; }
+        }
+        for (const auto& layer : layers_) {
+            const auto found = Layout::slot(layer.storage, slot);
+            if (found.found) { return found.value; }
+        }
+        return std::nullopt;
+    }
+    std::vector<core::Key> keys(core::Uuid instance, std::string_view property) const {
+        core::require_property_name(property); (void)concept_of(instance);
+        std::vector<core::Key> seen, result;
+        const auto accept = [&](const core::PropertyRef& slot, bool present) {
+            if (std::ranges::find(seen, slot.key) != seen.end()) { return; }
+            seen.push_back(slot.key);
+            // Single-valued data has no keyed entry in keys() (ENG-113).
+            if (present && !slot.key.is_none()) { result.push_back(slot.key); }
+        };
+        if (pending_) {
+            const auto prefix = model_detail::pending_slot_prefix(instance, property);
+            pending_->slots.for_prefix(prefix, [&](const SlotDelta& slot) { accept(slot.slot, slot.value.has_value()); });
+        }
+        for (const auto& layer : layers_) {
+            Layout::for_slots(layer.storage, instance, property, [&](const auto& slot, const typename Layout::Slot& value) {
+                accept(slot, !value.tombstone);
+            });
+        }
+        std::ranges::sort(result); return result;
+    }
+    std::vector<core::Uuid> own_creations() const {
+        auto result = Layout::own_creations(layers_.front().storage);
+        if (pending_) {
+            for (const auto& created : pending_->creation_order()) {
+                if (std::ranges::find(result, created.instance) == result.end()) { result.push_back(created.instance); }
+            }
+        }
+        return result;
+    }
+    std::vector<core::PropertyRef> own_slots(core::Uuid instance) const {
+        auto result = Layout::own_slots(layers_.front().storage, instance);
+        if (pending_) {
+            const auto prefix = model_detail::pending_slot_prefix(instance);
+            pending_->slots.for_prefix(prefix, [&](const SlotDelta& value) {
+                if (std::ranges::none_of(result, [&](const auto& slot) { return model_detail::same_slot(slot, value.slot); })) {
+                    result.push_back(value.slot);
+                }
+            });
+        }
+        return result;
+    }
+    template<class Visit> void for_each_own_slot(Visit&& visit) const {
+        Layout::for_each_own_slot(layers_.front().storage, [&](const auto& slot, const typename Layout::Slot&) { std::invoke(visit, slot); });
+        if (pending_) {
+            pending_->slots.for_each([&](const SlotDelta& value) {
+                // The local persisted slot already reports the same selector.
+                if (!Layout::slot(layers_.front().storage, value.slot).found) { std::invoke(visit, value.slot); }
+            });
+        }
+    }
+    std::vector<core::Uuid> visible_concepts() const { return exact_instances(core::builtins::concept_id); }
+    std::vector<core::Uuid> instances_of(core::Uuid concept_id) const {
+        schema::detail::require_concept(*this, concept_id);
+        auto result = exact_instances(concept_id);
+        for (const auto candidate : visible_concepts()) {
+            if (candidate == concept_id || !schema::concept_is_a(*this, candidate, concept_id)) { continue; }
+            auto derived = exact_instances(candidate); result.insert(result.end(), derived.begin(), derived.end());
+        }
+        return result;
+    }
+private:
+    std::vector<core::Uuid> exact_instances(core::Uuid concept_id) const {
+        std::vector<core::Uuid> result;
+        for (const auto& layer : layers_) {
+            for (const auto instance : Layout::instances_of(layer.storage, concept_id)) {
+                if (std::ranges::find(result, instance) == result.end()) { result.push_back(instance); }
+            }
+        }
+        if (pending_) {
+            for (const auto& created : pending_->creation_order()) {
+                if (created.concept_id == concept_id && std::ranges::find(result, created.instance) == result.end()) {
+                    result.push_back(created.instance);
+                }
+            }
+        }
+        return result;
+    }
+    std::vector<Layer> layers_;
+    core::DatabaseIdentity database_;
+    std::shared_ptr<const PendingDelta> pending_;
+    std::optional<core::Uuid> pending_revision_;
+};
+} // namespace gyldan::engine

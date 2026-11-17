@@ -1,0 +1,1377 @@
+// Core provider assembly over the shared indexed Engine model. Factories own
+// storage capabilities; journals/sources/process guards are explicit inputs.
+#pragma once
+#include <algorithm>
+#include <functional>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <optional>
+#include <set>
+#include <string>
+#include <utility>
+#include <vector>
+#include <gyldan/base/uuid_source.h>
+#include <gyldan/core/storage.h>
+#include <gyldan/engine/merge.h>
+#include <gyldan/engine/query.h>
+#include <gyldan/engine/transaction.h>
+#include <gyldan/engine/database_history.h>
+#include <gyldan/engine/replay.h>
+#include <gyldan/engine/unit_metadata.h>
+#include <gyldan/engine/core_history.h>
+
+namespace gyldan::engine {
+class JournalCommitOutcomeUnknown : public core::CommitOutcomeUnknown {
+    JournalResult result_;
+public:
+    JournalCommitOutcomeUnknown(core::Uuid unit, core::Uuid attempt, JournalResult result)
+        : core::CommitOutcomeUnknown(unit, attempt), result_(std::move(result)) {}
+    const JournalResult& result() const noexcept { return result_; }
+};
+// Factory contract (all optional hooks are detected by their exact expressions):
+//   Storage; make(const UnitDefinition&) -> Storage, or make(Uuid) for simple
+//   heap bindings; lookup_root(name) -> optional<Storage>; open(Uuid) -> Storage.
+// lookup/open return trusted eligible ModelRoots, not speculative child files.
+// root_uuid() may override the fresh root identity independently of database UUID.
+// ready(definition, publishedView) runs after complete bootstrap/adopted child
+// visibility. A thrown ready error is known committed and quarantines this session.
+// check_write() precedes mutations/authority/UUID draws; check_new_handle()
+// precedes new public handles; mark_stale() withdraws actor write admission.
+// retire_writing() noexcept follows release of every private writer, preserving
+// only read pins and allowing the assembly to release its database-open lease.
+// read_only() is a simple additional guard. Session lifetime/process guards keep
+// retained fixed snapshots readable and do not perform current-readiness checks.
+// Journal.resolve(unit,attempt), when present, is the outcome authority; otherwise
+// the heap implementation uses evidence retained by this database owner.
+template<class Factory> class BasicDatabase {
+public:
+    using Storage = typename Factory::Storage;
+    using View = ModelView<Storage>;
+    using Layout = ModelLayout<Storage>;
+    using Layer = typename View::Layer;
+    struct Publication {
+        typename Storage::View storage;
+        core::ChangeNumber change;
+        std::vector<Layer> base;
+        std::vector<core::Uuid> creations;
+        std::vector<core::PropertyRef> touched;
+        std::optional<core::Uuid> attempt;
+        base::Bytes prior{};
+        bool lazy_history = false;
+        UnitHistoryMetadata history_metadata() const {
+            return lazy_history ? UnitMetadata<Storage>::history_metadata(storage) : UnitHistoryMetadata{creations, touched};
+        }
+    };
+private:
+    struct Unit {
+        core::Uuid id;
+        Storage storage;
+        std::string label;
+        core::HandleMode mode = core::HandleMode::overlay;
+        std::weak_ptr<Unit> parent;
+        std::vector<Layer> creation_base;
+        std::vector<std::shared_ptr<Unit>> children;
+        std::vector<core::Uuid> child_ids;
+        std::shared_ptr<const Publication> latest;
+        std::vector<std::shared_ptr<const Publication>> history;
+        bool closed = false;
+        bool writer_open = false;
+        std::optional<core::ChangeNumber> recovery_change;
+        std::optional<core::Uuid> recovery_attempt;
+        Unit(core::Uuid identity, Storage supplied, std::string name)
+            : id(identity), storage(std::move(supplied)), label(std::move(name)) {}
+    };
+    struct State {
+        core::Uuid logical;
+        core::DatabaseIdentity identity = core::DatabaseIdentity::create();
+        Factory factory;
+        mutable std::mutex metadata;
+        mutable std::mutex sources;
+        std::set<core::Uuid> drawn;
+        std::map<core::Uuid, std::shared_ptr<Unit>> units;
+        std::map<std::pair<core::Uuid, core::Uuid>, core::TransactionOutcome> outcomes;
+        std::shared_ptr<Unit> root;
+        std::string root_name;
+        bool rebuilding = false;
+        State(core::Uuid id, Factory supplied) : logical(id), factory(std::move(supplied)) { drawn.insert(id); }
+        std::vector<Layer> capture_unlocked(const std::shared_ptr<Unit>& unit) const {
+            const_cast<State*>(this)->refresh_unlocked(unit);
+            std::vector<Layer> result{{unit->id, unit->latest->change, unit->latest->storage}};
+            if (const auto parent = unit->parent.lock()) {
+                auto ancestors = unit->mode == core::HandleMode::cow ? unit->creation_base : capture_unlocked(parent);
+                result.insert(result.end(), ancestors.begin(), ancestors.end());
+            }
+            return result;
+        }
+        View capture(const std::shared_ptr<Unit>& unit) const {
+            std::lock_guard lock(metadata);
+            if (rebuilding) { throw core::StateError(core::StateFault::rebuilding); }
+            return View(capture_unlocked(unit), identity);
+        }
+        std::shared_ptr<const Publication> checkpoint_unlocked(const std::shared_ptr<Unit>& unit, core::ChangeNumber change) const {
+            const auto found = std::lower_bound(unit->history.begin(), unit->history.end(), change,
+                [](const auto& item, core::ChangeNumber requested) { return item->change < requested; });
+            if (found == unit->history.end() || (*found)->change != change) { throw core::KeyError(core::KeyFault::unknown_change); }
+            return *found;
+        }
+        View historical(const std::shared_ptr<Unit>& unit, core::ChangeNumber change) const {
+            std::lock_guard lock(metadata);
+            const auto point = checkpoint_unlocked(unit, change);
+            std::vector<Layer> layers{{unit->id, point->change, point->storage}};
+            layers.insert(layers.end(), point->base.begin(), point->base.end()); return View(std::move(layers), identity);
+        }
+        View historical(const std::shared_ptr<Unit>& unit, const core::Version& version) const {
+            std::lock_guard lock(metadata);
+            std::vector<Layer> layers;
+            auto current = unit;
+            for (const auto& coordinate : version.layers()) {
+                if (!current || current->id != coordinate.handle) { throw core::KeyError(core::KeyFault::unknown_change); }
+                const auto point = checkpoint_unlocked(current, coordinate.change);
+                layers.push_back({current->id, point->change, point->storage}); current = current->parent.lock();
+            }
+            if (current) { throw core::KeyError(core::KeyFault::unknown_change); }
+            return View(std::move(layers), identity);
+        }
+        std::vector<Layer> layers_unlocked(const std::vector<core::LayerChange>& coordinates) const {
+            std::vector<Layer> layers;
+            for (const auto& coordinate : coordinates) {
+                const auto found = units.find(coordinate.handle);
+                if (found == units.end()) { throw base::Damaged(base::Damage::missing, "unit metadata ancestor"); }
+                const auto point = checkpoint_unlocked(found->second, coordinate.change);
+                layers.push_back({coordinate.handle, coordinate.change, point->storage});
+            }
+            return layers;
+        }
+        void hydrate_unlocked(const std::shared_ptr<Unit>& unit, typename Storage::View latest) {
+            struct Saved { typename Storage::View storage; UnitDescriptor descriptor; std::optional<typename Layout::PublicationLink> link; };
+            std::vector<Saved> saved;
+            auto current = latest;
+            bool incremental = false;
+            while (!current.empty()) {
+                if (unit->latest && current.generation() == unit->latest->storage.generation()) { incremental = true; break; }
+                const auto descriptor = UnitMetadata<Storage>::require(current);
+                if (descriptor.database_uuid != logical || descriptor.definition.id != unit->id) {
+                    throw base::Damaged(base::Damage::inconsistent, "unit metadata identity");
+                }
+                saved.push_back({current, descriptor, Layout::publication(current)});
+                const auto previous = current.previous(); if (!previous) { break; } current = *previous;
+            }
+            if (saved.empty()) { throw base::Damaged(base::Damage::missing, "unit metadata history"); }
+            std::ranges::reverse(saved);
+            const auto& last = saved.back().descriptor;
+            const auto parent = unit->parent.lock();
+            if (last.definition.parent != (parent ? std::optional(parent->id) : std::nullopt)) {
+                throw base::Damaged(base::Damage::inconsistent, "unit metadata parent");
+            }
+            if (unit->latest && definition(unit) != last.definition) { throw base::Damaged(base::Damage::inconsistent, "unit definition changed"); }
+            std::vector<std::shared_ptr<const Publication>> history;
+            std::optional<core::ChangeNumber> previous_change;
+            if (incremental) {
+                if (definition(unit) != last.definition || unit->history.empty()) { throw base::Damaged(base::Damage::inconsistent, "unit definition changed"); }
+                previous_change = unit->history.back()->change;
+            }
+            std::shared_ptr<const Publication> newest;
+            for (auto& item : saved) {
+                if (item.descriptor.definition != last.definition || (previous_change && item.descriptor.change < *previous_change)) {
+                    throw base::Damaged(base::Damage::inconsistent, "unit metadata progression");
+                }
+                auto publication = std::make_shared<Publication>(Publication{item.storage, item.descriptor.change,
+                    layers_unlocked(item.descriptor.base), {}, {},
+                    item.link ? std::optional(item.link->attempt) : std::nullopt, item.link ? std::move(item.link->prior) : base::Bytes{}, true});
+                const auto first_at_change = !previous_change || *previous_change != publication->change;
+                if (first_at_change) { history.push_back(publication); }
+                previous_change = publication->change;
+                { std::lock_guard lock(sources);
+                  if (publication->attempt) { drawn.insert(*publication->attempt); }
+                }
+                if (publication->attempt) {
+                    const auto numbered = publication->change != core::ChangeNumber::before_first() && first_at_change;
+                    outcomes.insert_or_assign({unit->id, *publication->attempt}, core::TransactionOutcome::committed(numbered ? std::optional(publication->change) : std::nullopt));
+                }
+                newest = std::move(publication);
+            }
+            auto birth = incremental ? std::vector<Layer>{} : layers_unlocked(last.definition.creation_version);
+            std::optional<UnitChildrenMetadata> registry;
+            if (!incremental || ChildOrdinalCodec::to_external(last.next_child) != static_cast<std::uint64_t>(unit->child_ids.size()) + 1) {
+                registry = UnitMetadata<Storage>::children_metadata(latest);
+            }
+            if (incremental) { reserve_history(unit, history.size()); }
+            // Every parse/allocation precedes cache installation. Warm refresh
+            // appends only new numbered roots and retains all old pins.
+            if (incremental) { unit->history.insert(unit->history.end(), history.begin(), history.end()); }
+            else { unit->history = std::move(history); unit->creation_base = std::move(birth); }
+            unit->mode = last.definition.mode; unit->closed = last.closed; unit->latest = std::move(newest);
+            if (registry) {
+                unit->child_ids = std::move(registry->children);
+                // Child files/journals are independent fault domains. The
+                // unchanged registry costs nothing during scalar refresh.
+                std::erase_if(unit->children, [&](const auto& child) { return std::ranges::find(unit->child_ids, child->id) == unit->child_ids.end(); });
+            }
+        }
+        std::shared_ptr<Unit> load_unlocked(Storage storage, std::shared_ptr<Unit> parent = {}) {
+            const auto latest = storage.latest(); const auto descriptor = UnitMetadata<Storage>::require(latest);
+            if (descriptor.database_uuid != logical || descriptor.definition.parent != (parent ? std::optional(parent->id) : std::nullopt)
+                || units.contains(descriptor.definition.id)) { throw base::Damaged(base::Damage::inconsistent, "adopted unit identity"); }
+            auto unit = std::make_shared<Unit>(descriptor.definition.id, std::move(storage), descriptor.definition.label);
+            unit->parent = parent; units.emplace(unit->id, unit); drawn.insert(unit->id);
+            try { hydrate_unlocked(unit, latest); }
+            catch (...) { units.erase(unit->id); throw; }
+            return unit;
+        }
+        std::shared_ptr<Unit> ensure_unlocked(core::Uuid id, std::vector<core::Uuid> active = {}) {
+            const auto known = units.find(id);
+            if (known != units.end()) { return known->second; }
+            if (std::ranges::find(active, id) != active.end()) { throw base::Damaged(base::Damage::inconsistent, "required unit ancestry cycle"); }
+            active.push_back(id);
+            if constexpr (requires { factory.open(id); }) {
+                auto storage = factory.open(id); const auto descriptor = UnitMetadata<Storage>::require(storage.latest());
+                if (!descriptor.definition.parent || descriptor.definition.id != id || descriptor.database_uuid != logical) {
+                    throw core::KeyError(core::KeyFault::unknown_instance);
+                }
+                const auto parent = ensure_unlocked(*descriptor.definition.parent, std::move(active)); refresh_unlocked(parent);
+                if (std::ranges::find(parent->child_ids, id) == parent->child_ids.end()) { throw core::KeyError(core::KeyFault::unknown_instance); }
+                auto unit = load_unlocked(std::move(storage), parent); parent->children.push_back(unit); return unit;
+            } else { throw core::KeyError(core::KeyFault::unknown_instance); }
+        }
+        void refresh_unlocked(const std::shared_ptr<Unit>& unit) {
+            if (const auto parent = unit->parent.lock()) { refresh_unlocked(parent); }
+            if (unit->writer_open) { return; }
+            const auto latest = unit->storage.latest();
+            if (!unit->latest || latest.generation() != unit->latest->storage.generation()) { hydrate_unlocked(unit, latest); }
+            if (unit->recovery_attempt) {
+                const auto link = Layout::publication(unit->latest->storage);
+                if (!link || link->attempt != *unit->recovery_attempt) { throw core::StateError(core::StateFault::rebuilding); }
+                unit->recovery_attempt.reset();
+            }
+            if (unit->recovery_change) {
+                if (unit->latest->change < *unit->recovery_change) { throw core::StateError(core::StateFault::rebuilding); }
+                unit->recovery_change.reset();
+            }
+        }
+    };
+    std::shared_ptr<State> state_;
+    explicit BasicDatabase(std::shared_ptr<State> state) : state_(std::move(state)) {}
+    static std::vector<core::LayerChange> coordinates(const std::vector<Layer>& layers) {
+        std::vector<core::LayerChange> result;
+        for (const auto& layer : layers) { result.push_back({layer.handle, layer.change}); } return result;
+    }
+    static UnitDefinition definition(const std::shared_ptr<Unit>& unit) {
+        const auto parent = unit->parent.lock();
+        return {unit->id, parent ? std::optional(parent->id) : std::nullopt, unit->mode, unit->label, coordinates(unit->creation_base)};
+    }
+    static Storage make_storage(State& state, const UnitDefinition& unit) {
+        if constexpr (requires { state.factory.make(unit); }) { return state.factory.make(unit); }
+        else { return state.factory.make(unit.id); }
+    }
+    static void reserve_history(const std::shared_ptr<Unit>& unit, std::size_t additional = 1) {
+        if (additional > unit->history.max_size() - unit->history.size()) { throw std::bad_alloc(); }
+        const auto needed = unit->history.size() + additional;
+        if (needed <= unit->history.capacity()) { return; }
+        const auto capacity = unit->history.capacity();
+        const auto grown = capacity > unit->history.max_size() / 2 ? unit->history.max_size() : std::max<std::size_t>(1, capacity * 2);
+        unit->history.reserve(std::max(needed, grown));
+    }
+    static void record_metadata(State& state, typename Storage::Writer& writer, const std::shared_ptr<Unit>& unit,
+                                const Publication& publication, bool closed = false,
+                                std::optional<std::vector<core::Uuid>> registered = {}) {
+        const auto child_count = registered ? registered->size() : unit->child_ids.size();
+        UnitDescriptor descriptor{state.logical, definition(unit), publication.change, coordinates(publication.base), closed,
+            ChildOrdinalCodec::from_external(static_cast<std::uint64_t>(child_count) + 1)};
+        if (registered) { UnitMetadata<Storage>::write(writer, descriptor, {publication.creations, publication.touched}, {std::move(*registered)}); }
+        else { UnitMetadata<Storage>::write_preserving_children(writer, descriptor, {publication.creations, publication.touched}); }
+    }
+
+    class NullGuard final : public core::ViewGuard { public: void check() const override {} };
+    template<class Uuids, class Journal> struct Session : std::enable_shared_from_this<Session<Uuids, Journal>> {
+        using Attempt = decltype(std::declval<Journal&>().begin(core::Uuid{}, core::Uuid{}));
+        using Txn = Transaction<Storage, Attempt>;
+        struct Open {
+            std::unique_ptr<typename Storage::Writer> writer;
+            std::unique_ptr<Txn> logical;
+            base::Bytes prior;
+            Open(std::unique_ptr<typename Storage::Writer> storage, std::unique_ptr<Txn> transaction, base::Bytes mark)
+                : writer(std::move(storage)), logical(std::move(transaction)), prior(std::move(mark)) {}
+            ~Open() { if (writer) { try { writer->abort(); } catch (...) {} } }
+        };
+        struct Endpoint {
+            std::unique_ptr<Open> transaction;
+            std::optional<View> retained, failure_backup, base_failure_backup;
+            std::exception_ptr rollback_error{};
+        };
+        struct Repair { std::optional<core::Uuid> attempt{}; std::shared_ptr<Unit> unit{}; };
+        struct PrivateWriter {
+            std::unique_ptr<typename Storage::Writer> writer{};
+            ~PrivateWriter() { if (writer) { try { writer->abort(); } catch (...) {} } }
+        };
+        // Reserve outcome evidence before drawing the attempt. Every fallible
+        // lifecycle step after that identity exists runs through this guard.
+        struct LifecycleAttempt {
+            using Outcomes = decltype(State::outcomes);
+            Session& session;
+            typename Outcomes::node_type reserved;
+            core::Uuid owner;
+            core::Uuid attempt;
+            std::shared_ptr<Unit> affected;
+            std::optional<core::ChangeNumber> change;
+            bool metadata_held;
+            JournalResult result{Durability::refused, JournalFailure::ordinary};
+            static typename Outcomes::node_type reservation() {
+                Outcomes temporary;
+                temporary.emplace(std::pair{core::Uuid{}, core::Uuid{}}, core::TransactionOutcome::unknown());
+                return temporary.extract(temporary.begin());
+            }
+            LifecycleAttempt(Session& value, core::Uuid unit, std::shared_ptr<Unit> target,
+                             std::optional<core::ChangeNumber> number, bool held)
+                : session(value), reserved(reservation()), owner(unit), attempt(session.reserve_repair_and_next(unit)), affected(std::move(target)), change(number), metadata_held(held) {
+                reserved.key() = {owner, attempt};
+                std::unique_lock lock(session.database->metadata, std::defer_lock); if (!metadata_held) { lock.lock(); }
+                session.database->outcomes.insert(std::move(reserved));
+            }
+            void failure() {
+                std::unique_lock lock(session.database->metadata, std::defer_lock); if (!metadata_held) { lock.lock(); }
+                session.database->outcomes.at({owner, attempt}) = result.durability == Durability::confirmed ? core::TransactionOutcome::committed(change)
+                    : result.durability == Durability::unknown ? core::TransactionOutcome::unknown() : core::TransactionOutcome::not_committed();
+                if (affected && result.durability != Durability::refused) { affected->recovery_attempt = attempt; affected->recovery_change = change; }
+            }
+            template<class Function> decltype(auto) run(Function&& function) {
+                try { return std::forward<Function>(function)(); }
+                catch (const JournalError& error) {
+                    result = error.result(); failure();
+                    if (known_staging_io(error)) { session.schedule_repair(owner, attempt, affected); }
+                    throw;
+                }
+                catch (const JournalCommitOutcomeUnknown& error) { result = error.result(); failure(); throw; }
+                catch (...) { failure(); throw; }
+            }
+        };
+        std::shared_ptr<State> database;
+        Uuids uuids;
+        Journal journal;
+        std::shared_ptr<const core::ViewGuard> process;
+        std::map<core::Uuid, std::shared_ptr<Endpoint>> endpoints;
+        std::map<core::Uuid, Repair> repairs;
+        bool closed = false;
+        bool stale = false;
+        Session(std::shared_ptr<State> owner, Uuids source, Journal recording, std::shared_ptr<const core::ViewGuard> guard)
+            : database(std::move(owner)), uuids(std::move(source)), journal(std::move(recording)), process(std::move(guard)) {}
+        void check(bool writing = false) const {
+            process->check();
+            if (closed) { throw core::StateError(core::StateFault::closed_handle); }
+            if (writing && stale) { throw core::StateError(core::StateFault::stale_after_io_failure); }
+            if (writing) {
+                if (database->rebuilding) { throw core::StateError(core::StateFault::rebuilding); }
+                if constexpr (requires { database->factory.check_write(); }) { database->factory.check_write(); }
+                if constexpr (requires { database->factory.read_only(); }) {
+                    if (database->factory.read_only()) { throw core::StateError(core::StateFault::read_only); }
+                }
+            }
+        }
+        core::Uuid next() {
+            std::lock_guard lock(database->sources);
+            for (;;) {
+                const auto id = uuids.next();
+                if (database->drawn.insert(id).second) { return id; }
+            }
+        }
+        core::Uuid reserve_repair_and_next(core::Uuid unit) { repairs.try_emplace(unit); return next(); }
+        static bool known_staging_io(const JournalError& error) {
+            return error.phase() == JournalPhase::staging && error.result().failure == JournalFailure::io
+                && error.result().durability == Durability::refused;
+        }
+        void schedule_repair(core::Uuid owner, core::Uuid attempt, std::shared_ptr<Unit> unit) noexcept {
+            auto& repair = repairs.at(owner); repair.attempt = attempt; repair.unit = std::move(unit);
+        }
+        // The caller holds the supplied storage writer/proof. The stopped
+        // journal binding owns repair of its opaque prior mark, before any new
+        // attempt identity is drawn. A failed repair remains retryable.
+        void recover_if_needed(core::Uuid unit) {
+            const auto found = repairs.find(unit);
+            if (found == repairs.end() || !found->second.attempt) { return; }
+            if constexpr (requires { journal.recover_after_staging_failure(unit, *found->second.attempt); }) {
+                journal.recover_after_staging_failure(unit, *found->second.attempt);
+            }
+            found->second.attempt.reset(); found->second.unit.reset();
+        }
+        std::shared_ptr<Endpoint> endpoint(const std::shared_ptr<Unit>& unit) {
+            const auto found = endpoints.find(unit->id); if (found != endpoints.end()) { return found->second; }
+            repairs.try_emplace(unit->id);
+            auto result = std::make_shared<Endpoint>(); endpoints.emplace(unit->id, result); return result;
+        }
+        View read(const std::shared_ptr<Unit>& unit, const std::shared_ptr<Endpoint>& endpoint) const {
+            check();
+            if (endpoint->retained) { return *endpoint->retained; }
+            if (endpoint->transaction) { return endpoint->transaction->logical->view(); }
+            return database->capture(unit);
+        }
+        void release(const std::shared_ptr<Unit>& unit, const std::shared_ptr<Endpoint>& endpoint, bool abandoned = false) noexcept {
+            if (abandoned && endpoint->transaction) {
+                std::lock_guard lock(database->metadata);
+                const auto found = database->outcomes.find({unit->id, endpoint->transaction->logical->attempt_id()});
+                if (found != database->outcomes.end()) { found->second = core::TransactionOutcome::not_committed(); }
+            }
+            endpoint->transaction.reset();
+            std::lock_guard lock(database->metadata); unit->writer_open = false;
+        }
+        void prepare_failure_views() {
+            for (const auto& [id, endpoint] : endpoints) {
+                endpoint->failure_backup = read(database->units.at(id), endpoint);
+                endpoint->base_failure_backup = endpoint->transaction ? endpoint->transaction->logical->base_view() : endpoint->failure_backup->committed();
+            }
+        }
+        void fail_session(std::optional<core::Uuid> failed_attempt = {}, bool rollback_visible = false) {
+            if (stale) { return; }
+            // Prepare complete logical retained views before candidate storage
+            // is abandoned; their pending tries do not point at new allocations.
+            for (const auto& [id, endpoint] : endpoints) {
+                if (!endpoint->failure_backup || !endpoint->base_failure_backup) {
+                    endpoint->failure_backup = read(database->units.at(id), endpoint);
+                    endpoint->base_failure_backup = endpoint->transaction ? endpoint->transaction->logical->base_view() : endpoint->failure_backup->committed();
+                }
+            }
+            for (const auto& [id, endpoint] : endpoints) {
+                (void)id; endpoint->retained = rollback_visible ? std::move(endpoint->base_failure_backup) : std::move(endpoint->failure_backup);
+                endpoint->failure_backup.reset(); endpoint->base_failure_backup.reset();
+            }
+            stale = true;
+            if constexpr (requires { database->factory.mark_stale(); }) { try { database->factory.mark_stale(); } catch (...) {} }
+            for (const auto& [id, endpoint] : endpoints) {
+                if (endpoint->transaction) {
+                    const auto attempt = endpoint->transaction->logical->attempt_id();
+                    if (!failed_attempt || attempt != *failed_attempt) { outcome(id, attempt, core::TransactionOutcome::not_committed()); }
+                    release(database->units.at(id), endpoint);
+                }
+            }
+            if constexpr (requires { database->factory.retire_writing(); }) {
+                static_assert(noexcept(database->factory.retire_writing()), "retire_writing is a no-throw capability withdrawal");
+                database->factory.retire_writing();
+            }
+        }
+        void journal_failure(const JournalError& error, std::optional<core::Uuid> failed_attempt = {}) {
+            if (known_staging_io(error)) { return; }
+            if (error.result().failure == JournalFailure::io || error.result().durability != Durability::refused) {
+                fail_session(failed_attempt);
+            }
+        }
+        void rollback_only(const std::shared_ptr<Unit>& unit, const std::shared_ptr<Endpoint>& endpoint, core::Uuid attempt) {
+            schedule_repair(unit->id, attempt, unit);
+            endpoint->retained = std::move(endpoint->base_failure_backup);
+            endpoint->failure_backup.reset(); endpoint->base_failure_backup.reset();
+            endpoint->rollback_error = std::current_exception();
+            release(unit, endpoint);
+            std::lock_guard lock(database->metadata); unit->writer_open = true;
+        }
+        void acknowledge(const std::shared_ptr<Unit>& unit, const std::shared_ptr<Endpoint>& endpoint) {
+            if (!endpoint->rollback_error) { return; }
+            auto error = std::exchange(endpoint->rollback_error, {});
+            endpoint->retained.reset();
+            { std::lock_guard lock(database->metadata); unit->writer_open = false; }
+            std::rethrow_exception(error);
+        }
+        void close_session() noexcept {
+            if (closed) { return; }
+            closed = true;
+            try { process->check(); }
+            catch (...) {
+                // An inherited fork session may not release the parent's write
+                // capabilities or invoke its journal cleanup. The child exits
+                // with these unreachable inherited resources instead.
+                for (auto& [id, endpoint] : endpoints) { (void)id; (void)endpoint->transaction.release(); }
+                return;
+            }
+            for (auto& [id, endpoint] : endpoints) {
+                if (endpoint->transaction || endpoint->rollback_error) {
+                    release(database->units.at(id), endpoint, true); endpoint->rollback_error = {}; endpoint->retained.reset();
+                }
+            }
+        }
+        void outcome(core::Uuid unit, core::Uuid attempt, core::TransactionOutcome result) {
+            std::lock_guard lock(database->metadata); database->outcomes.insert_or_assign({unit, attempt}, result);
+        }
+        std::unique_ptr<typename Storage::Writer> begin_writer(const std::shared_ptr<Unit>& unit) {
+            try {
+                if constexpr (requires { database->factory.begin(unit->storage, definition(unit)); }) {
+                    return database->factory.begin(unit->storage, definition(unit));
+                } else { return unit->storage.begin(); }
+            } catch (const generations::HeapLockRefused&) { throw core::WriterBusy(); }
+            catch (const generations::InvalidUse& error) {
+                if (error.fault() == generations::UsageFault::commit_already_open || error.fault() == generations::UsageFault::commit_still_open) { throw core::WriterBusy(); }
+                throw;
+            }
+        }
+        void prepare_publication(const std::shared_ptr<Unit>& unit, const std::shared_ptr<Publication>& publication) {
+            std::lock_guard lock(database->metadata);
+            reserve_history(unit);
+            if (publication->attempt) { database->outcomes.try_emplace(std::pair{unit->id, *publication->attempt}, core::TransactionOutcome::unknown()); }
+        }
+        void install(const std::shared_ptr<Unit>& unit, const std::shared_ptr<Publication>& publication, bool numbered) noexcept {
+            std::lock_guard lock(database->metadata);
+            unit->latest = publication;
+            if (numbered) {
+                if (!unit->history.empty() && unit->history.back()->change == publication->change) { unit->history.back() = publication; }
+                else { unit->history.push_back(publication); }
+            }
+            if (publication->attempt) { database->outcomes.at({unit->id, *publication->attempt}) = core::TransactionOutcome::committed(numbered ? std::optional(publication->change) : std::nullopt); }
+        }
+        static void require_durable(JournalResult result, core::Uuid unit, core::Uuid attempt) {
+            if (result.durability == Durability::unknown) { throw JournalCommitOutcomeUnknown(unit, attempt, std::move(result)); }
+            if (result.durability == Durability::refused) { throw JournalError(JournalPhase::commit, std::move(result)); }
+            if (result.failure != JournalFailure::none || result.cause || result.cleanup) { throw JournalError(JournalPhase::commit, std::move(result)); }
+        }
+        static void observe(Attempt& recording, const core::CommitBody& body, core::Uuid unit, core::Uuid attempt, JournalResult& result) {
+            try { result = recording.make_durable(body); }
+            catch (const JournalError& error) { result = error.result(); throw; }
+            require_durable(result, unit, attempt);
+        }
+        void publication_failed(const std::shared_ptr<Unit>& unit, core::Uuid attempt, std::optional<core::ChangeNumber> change,
+                                const JournalResult& result, bool metadata_held = false) {
+            std::unique_lock lock(database->metadata, std::defer_lock); if (!metadata_held) { lock.lock(); }
+            database->outcomes.insert_or_assign({unit->id, attempt}, result.durability == Durability::confirmed ? core::TransactionOutcome::committed(change)
+                : result.durability == Durability::unknown ? core::TransactionOutcome::unknown() : core::TransactionOutcome::not_committed());
+            if (result.durability != Durability::refused) { unit->recovery_attempt = attempt; unit->recovery_change = change; }
+        }
+        void start(const std::shared_ptr<Unit>& unit, const std::shared_ptr<Endpoint>& endpoint) {
+            check(true);
+            if (endpoint->transaction || endpoint->rollback_error) { throw core::StateError(core::StateFault::transaction_open); }
+            { std::lock_guard lock(database->metadata); database->refresh_unlocked(unit); if (unit->closed) { throw core::StateError(core::StateFault::closed_handle); }
+              if (unit->writer_open) { throw core::WriterBusy(); } }
+            auto writer = begin_writer(unit);
+            std::optional<core::Uuid> attempted;
+            try {
+                recover_if_needed(unit->id);
+                prepare_failure_views();
+                const auto base = database->capture(unit); const auto attempt = next();
+                attempted = attempt; outcome(unit->id, attempt, core::TransactionOutcome::unknown());
+                auto recording = journal.begin(unit->id, attempt); const auto prior = recording.publication_bytes();
+                auto logical = std::make_unique<Txn>(base, attempt, std::move(recording));
+                auto open = std::make_unique<Open>(std::move(writer), std::move(logical), prior);
+                { std::lock_guard lock(database->metadata); unit->writer_open = true; }
+                endpoint->transaction = std::move(open);
+            } catch (const JournalError& error) {
+                if (writer) { writer->abort(); }
+                if (attempted) { outcome(unit->id, *attempted, error.result().durability == Durability::unknown ? core::TransactionOutcome::unknown() : core::TransactionOutcome::not_committed()); }
+                if (attempted && known_staging_io(error)) { rollback_only(unit, endpoint, *attempted); }
+                else { journal_failure(error, attempted); }
+                throw;
+            } catch (...) { if (attempted) { outcome(unit->id, *attempted, core::TransactionOutcome::not_committed()); } if (writer) { writer->abort(); } throw; }
+        }
+        core::ChangeNumber commit(const std::shared_ptr<Unit>& unit, const std::shared_ptr<Endpoint>& endpoint) {
+            check(true);
+            if (!endpoint->transaction) { throw core::StateError(core::StateFault::no_transaction); }
+            auto& open = *endpoint->transaction; auto& logical = *open.logical;
+            const auto before = logical.base_view().layers().front().change;
+            const auto prepared = logical.prepare(before);
+            if (!prepared.change) { logical.rollback(); release(unit, endpoint, true); return before; }
+            auto publication = std::make_shared<Publication>(Publication{logical.base_view().layers().front().storage, *prepared.change, {}, {}, {}, logical.attempt_id()});
+            publication->prior = open.prior;
+            publication->base.assign(logical.base_view().layers().begin() + 1, logical.base_view().layers().end());
+            for (const auto& creation : prepared.creations) { publication->creations.push_back(creation.instance); }
+            for (const auto& write : prepared.writes) { publication->touched.push_back(write.slot); }
+            prepare_publication(unit, publication);
+            prepare_failure_views();
+            JournalResult durable{Durability::refused, JournalFailure::ordinary};
+            try {
+                Txn::apply(*open.writer, prepared);
+                Layout::publication(*open.writer, logical.attempt_id(), publication->prior);
+                record_metadata(*database, *open.writer, unit, *publication);
+                auto published = open.writer->commit([&] {
+                    try { durable = logical.make_durable(prepared); }
+                    catch (const JournalError& error) { durable = error.result(); throw; }
+                    require_durable(durable, unit->id, logical.attempt_id());
+                });
+                publication->storage = std::move(published);
+                install(unit, publication, true);
+                release(unit, endpoint); return *prepared.change;
+            } catch (...) {
+                const auto error = std::current_exception();
+                bool rollback_visible = false;
+                try { std::rethrow_exception(error); }
+                catch (const JournalError& failed) {
+                    rollback_visible = failed.phase() == JournalPhase::staging && failed.result().failure == JournalFailure::io && failed.result().durability == Durability::refused;
+                } catch (...) {}
+                outcome(unit->id, logical.attempt_id(), durable.durability == Durability::unknown ? core::TransactionOutcome::unknown()
+                    : durable.durability == Durability::confirmed ? core::TransactionOutcome::committed(*prepared.change) : core::TransactionOutcome::not_committed());
+                if (durable.durability != Durability::refused) { std::lock_guard lock(database->metadata); unit->recovery_change = prepared.change; unit->recovery_attempt = logical.attempt_id(); }
+                if (rollback_visible) { rollback_only(unit, endpoint, logical.attempt_id()); }
+                else if (durable.failure == JournalFailure::io || durable.durability == Durability::unknown || durable.durability == Durability::confirmed) { fail_session(logical.attempt_id()); }
+                else { release(unit, endpoint); }
+                std::rethrow_exception(error);
+            }
+        }
+        struct Guard final : core::ViewGuard {
+            std::shared_ptr<Session> session;
+            explicit Guard(std::shared_ptr<Session> value) : session(std::move(value)) {}
+            void check() const override { session->check(); }
+        };
+        std::shared_ptr<const core::ViewGuard> guard() { return std::make_shared<const Guard>(this->shared_from_this()); }
+        void check_new_handle() const {
+            check(); if (stale) { throw core::StateError(core::StateFault::stale_after_io_failure); }
+            if constexpr (requires { database->factory.check_new_handle(); }) { database->factory.check_new_handle(); }
+        }
+        void ready(const std::shared_ptr<Unit>& unit) {
+            if constexpr (requires { database->factory.ready(definition(unit), unit->latest->storage); }) {
+                try { database->factory.ready(definition(unit), unit->latest->storage); }
+                catch (...) {
+                    const auto cause = std::current_exception(); fail_session();
+                    throw JournalError(JournalPhase::commit, {Durability::confirmed, JournalFailure::ordinary, cause, {}});
+                }
+            }
+        }
+
+        class Handle final : public core::HandleProvider<> {
+            std::shared_ptr<Session> session_;
+            std::shared_ptr<Unit> unit_;
+            std::shared_ptr<Endpoint> endpoint_;
+            std::optional<View> fixed_;
+            View current() const { session_->check(); return fixed_ ? *fixed_ : session_->read(unit_, endpoint_); }
+            void writable() const {
+                session_->check(true); if (fixed_) { throw core::StateError(core::StateFault::fixed_handle); }
+                std::lock_guard lock(session_->database->metadata);
+                if (unit_->closed) { throw core::StateError(core::StateFault::closed_handle); }
+            }
+            Txn& transaction() {
+                writable(); if (!endpoint_->transaction) { throw core::StateError(core::StateFault::no_transaction); }
+                return *endpoint_->transaction->logical;
+            }
+            template<class Function> decltype(auto) mutate(Function&& function) {
+                auto& txn = transaction(); session_->prepare_failure_views();
+                try { return std::forward<Function>(function)(txn); }
+                catch (const JournalError& error) {
+                    if (error.result().failure == JournalFailure::io || error.result().durability == Durability::unknown) {
+                        const auto attempt = txn.attempt_id();
+                        session_->outcome(unit_->id, attempt, error.result().durability == Durability::unknown ? core::TransactionOutcome::unknown() : core::TransactionOutcome::not_committed());
+                        session_->journal_failure(error, attempt);
+                    }
+                    throw;
+                }
+            }
+            template<class Function> decltype(auto) lifecycle(Function&& function) {
+                writable(); session_->prepare_failure_views();
+                try { return std::forward<Function>(function)(); }
+                catch (const JournalError& error) {
+                    session_->journal_failure(error);
+                    throw;
+                } catch (const core::CommitOutcomeUnknown&) { session_->fail_session(); throw; }
+            }
+            bool touches(const Publication& publication, core::Uuid instance, const std::vector<core::PropertyRef>* slots = nullptr) const {
+                if (!slots && std::ranges::find(publication.creations, instance) != publication.creations.end()) { return true; }
+                for (const auto& written : publication.touched) {
+                    if (!slots && written.instance == instance) { return true; }
+                    if (slots && std::ranges::any_of(*slots, [&](const auto& selected) { return model_detail::same_slot(written, selected); })) { return true; }
+                }
+                return false;
+            }
+            std::vector<core::LayerChange> history(core::Uuid instance, const std::vector<core::PropertyRef>* slots = nullptr) const {
+                const auto view = current(); (void)view.concept_of(instance);
+                std::vector<core::LayerChange> result;
+                std::lock_guard lock(session_->database->metadata);
+                // Nearest layer first; each layer's local coordinates retain
+                // their own ordering rather than becoming a global counter.
+                for (const auto& layer : view.layers()) {
+                    const auto unit = session_->database->units.at(layer.handle);
+                    for (auto point = unit->history.rbegin(); point != unit->history.rend(); ++point) {
+                        if ((*point)->change <= layer.change && (*point)->change != core::ChangeNumber::before_first()
+                            && touches(**point, instance, slots)) { result.push_back({layer.handle, (*point)->change}); }
+                    }
+                }
+                return result;
+            }
+        public:
+            Handle(std::shared_ptr<Session> session, std::shared_ptr<Unit> unit, std::optional<View> fixed = {})
+                : session_(std::move(session)), unit_(std::move(unit)), endpoint_(session_->endpoint(unit_)), fixed_(std::move(fixed)) {}
+            core::Uuid uuid() const override { session_->check(); return unit_->id; }
+            core::Uuid database_uuid() const override { session_->check(); return session_->database->logical; }
+            core::DatabaseIdentity database() const override { session_->check(); return session_->database->identity; }
+            std::string label() const override { session_->check(); return unit_->label; }
+            core::Version version() const override { return current().version(); }
+            core::Pinning pinning() const override { session_->check(); return fixed_ ? core::Pinning::fixed : core::Pinning::live; }
+            core::Handle at(core::ChangeNumber change) const override {
+                session_->check(); if (fixed_ && change > fixed_->layers().front().change) { throw core::KeyError(core::KeyFault::unknown_change); }
+                return session_->handle(unit_, session_->database->historical(unit_, change));
+            }
+            core::Handle at(const core::Version& view) const override {
+                session_->check();
+                if (fixed_) {
+                    if (view.layers().size() != fixed_->layers().size()) { throw core::KeyError(core::KeyFault::unknown_change); }
+                    for (std::size_t i = 0; i != view.layers().size(); ++i) {
+                        if (view.layers()[i].handle != fixed_->layers()[i].handle || view.layers()[i].change > fixed_->layers()[i].change) {
+                            throw core::KeyError(core::KeyFault::unknown_change);
+                        }
+                    }
+                }
+                return session_->handle(unit_, session_->database->historical(unit_, view));
+            }
+            core::Handle fixed() const override {
+                session_->check();
+                const auto view = fixed_ ? *fixed_ : endpoint_->transaction ? endpoint_->transaction->logical->base_view() : current();
+                return session_->handle(unit_, view.committed());
+            }
+            core::Handle create_handle(core::HandleMode mode) override { return lifecycle([&] { return session_->child(unit_, mode); }); }
+            std::vector<core::Handle> children() const override {
+                session_->check(); std::vector<std::shared_ptr<Unit>> children;
+                { std::lock_guard lock(session_->database->metadata);
+                  session_->database->refresh_unlocked(unit_);
+                  for (const auto id : unit_->child_ids) { children.push_back(session_->database->ensure_unlocked(id)); } }
+                std::vector<core::Handle> result; for (const auto& child : children) { result.push_back(session_->handle(child)); } return result;
+            }
+            void close() override { lifecycle([&] { session_->close_unit(unit_, endpoint_); }); }
+            core::InTransaction in_transaction() const override { session_->check(); return !fixed_ && endpoint_->transaction ? core::InTransaction::open : core::InTransaction::none; }
+            void start_transaction() override { writable(); session_->start(unit_, endpoint_); }
+            core::ChangeNumber commit() override {
+                session_->check(); if (!fixed_ && session_->staging_error) { std::rethrow_exception(session_->staging_error); }
+                writable(); return session_->commit(unit_, endpoint_);
+            }
+            void rollback() override {
+                session_->check(); if (!fixed_ && session_->staging_error) { std::rethrow_exception(session_->staging_error); }
+                writable(); if (!endpoint_->transaction) { throw core::StateError(core::StateFault::no_transaction); }
+                endpoint_->transaction->logical->rollback(); session_->release(unit_, endpoint_, true);
+            }
+            core::Uuid concept_of(const core::Uuid& instance) const override { return current().concept_of(instance); }
+            std::optional<core::Uuid> try_find_concept(std::string_view name) const override {
+                const auto view = current();
+                for (const auto id : view.visible_concepts()) {
+                    const auto value = view.try_get(id, "name"); if (value && value->is_string() && value->as_string() == name) { return id; }
+                }
+                return std::nullopt;
+            }
+            std::string concept_name(const core::Uuid& id) const override {
+                const auto view = current(); schema::detail::require_concept(view, id);
+                const auto name = view.try_get(id, "name");
+                if (!name || !name->is_string() || name->as_string().empty()) { throw core::ValueError(core::ValueFault::wrong_value_kind); }
+                return name->as_string();
+            }
+            core::Uuid create_instance(const core::Uuid& concept_id, std::string_view name, const std::vector<core::InitialProperty>& initial) override {
+                (void)transaction(); const auto id = session_->next(); mutate([&](Txn& txn) { txn.create(id, concept_id, name, initial); }); return id;
+            }
+            bool concept_is_a(const core::Uuid& id, const core::Uuid& ancestor) const override { return schema::concept_is_a(current(), id, ancestor); }
+            std::optional<core::Value> try_get(const core::Uuid& instance, std::string_view property, const core::Key& key) const override { return current().try_get(instance, property, key); }
+            core::PropertyReading reading(const core::Uuid& instance, std::string_view property) const override {
+                const auto view = current(); const auto definition = schema::property_definition(view, view.concept_of(instance), property);
+                return {view.try_get(instance, property), definition ? std::optional(definition->definition) : std::nullopt,
+                    definition ? definition->required : core::Required::optional, definition ? definition->default_value : std::nullopt};
+            }
+            void set(const core::Uuid& instance, std::string_view property, const core::Key& key, const core::Value& value) override { mutate([&](Txn& txn) { txn.set({instance, std::string(property), key}, value); }); }
+            void remove(const core::Uuid& instance, std::string_view property, const core::Key& key) override { mutate([&](Txn& txn) { txn.remove({instance, std::string(property), key}); }); }
+            std::vector<core::Key> keys(const core::Uuid& instance, std::string_view property) const override { return current().keys(instance, property); }
+            std::vector<core::PropertyDefinition> own_property_definitions(const core::Uuid& id) const override { return schema::own_property_definitions(current(), id); }
+            std::vector<core::PropertyDefinition> all_property_definitions(const core::Uuid& id) const override { return schema::all_property_definitions(current(), id); }
+            std::optional<core::PropertyDefinition> property_definition(const core::Uuid& id, std::string_view property) const override { return schema::property_definition(current(), id, property); }
+            std::optional<core::Value> try_get_store(std::string_view property, const core::Key& key) const override {
+                session_->check();
+                return !fixed_ && endpoint_->transaction ? endpoint_->transaction->logical->try_get_store(property, key) : current().try_get_store(property, key);
+            }
+            void set_store(std::string_view property, const core::Key& key, const core::Value& value) override { mutate([&](Txn& txn) { txn.set_store(property, key, value); }); }
+            core::InstanceCursor instances_of(const core::Uuid& id) const override { const auto view = current(); return make_query_cursor(view, view.committed(), id, std::nullopt, session_->guard()); }
+            core::InstanceCursor find(const core::Uuid& id, const core::Condition& condition) const override { const auto view = current(); return make_query_cursor(view, view.committed(), id, condition, session_->guard()); }
+            std::optional<core::LayerChange> previous_transaction(core::ChangeNumber before) const override {
+                const auto view = current(); const auto frontier = view.layers().front();
+                if (before > frontier.change) { throw core::KeyError(core::KeyFault::unknown_change); }
+                const auto get = lookup(); (void)get({unit_->id, before});
+                const auto raw = core::ChangeNumberCodec::to_external(before);
+                if (raw <= 1) { return std::nullopt; }
+                const core::LayerChange previous{unit_->id, core::ChangeNumberCodec::from_external(raw - 1)};
+                (void)get(previous); return previous;
+            }
+            std::optional<core::LayerChange> next_transaction(core::ChangeNumber after) const override {
+                const auto view = current(); const auto frontier = view.layers().front();
+                if (after > frontier.change) { throw core::KeyError(core::KeyFault::unknown_change); }
+                const auto get = lookup(); (void)get({unit_->id, after});
+                if (after == frontier.change) { return std::nullopt; }
+                const core::LayerChange next{unit_->id, after.next()}; (void)get(next); return next;
+            }
+            core::HistoryCursor instance_history(const core::Uuid& instance) const override {
+                auto guard = session_->guard(); return make_core_history_cursor(make_instance_history(current(), lookup(), instance, guard), guard);
+            }
+            core::HistoryCursor property_history(const core::PropertyRef& property) const override {
+                auto guard = session_->guard(); return make_core_history_cursor(make_property_history(current(), lookup(), property, guard), guard);
+            }
+            core::LayerChange last_change(const core::Uuid& instance) const override {
+                return history_last_change(current(), lookup(), instance, session_->guard());
+            }
+            std::optional<core::LayerChange> change_before(const core::Uuid& instance, const core::LayerChange& before) const override {
+                return history_change_before(current(), lookup(), instance, before, session_->guard());
+            }
+            std::vector<core::LayerChange> changes_touching(const std::vector<core::PropertyRef>& selection) const override {
+                return history_changes_touching(current(), lookup(), selection, session_->guard());
+            }
+            core::ChangeNumber merge_to_parent(const std::vector<core::PropertyRef>& selection) override { return lifecycle([&] { return session_->merge_unit(unit_, endpoint_, selection, false); }); }
+            core::ChangeNumber merge_all_to_parent() override { return lifecycle([&] { return session_->merge_unit(unit_, endpoint_, {}, true); }); }
+            auto lookup() const {
+                return [database = session_->database](const core::LayerChange& coordinate) {
+                    std::lock_guard lock(database->metadata);
+                    const auto found = database->units.find(coordinate.handle);
+                    if (found == database->units.end()) { throw core::KeyError(core::KeyFault::unknown_change); }
+                    return database->checkpoint_unlocked(found->second, coordinate.change);
+                };
+            }
+        };
+        core::Handle handle(std::shared_ptr<Unit> unit, std::optional<View> fixed = {}) {
+            check_new_handle();
+            return core::Handle(std::make_shared<Handle>(this->shared_from_this(), std::move(unit), std::move(fixed)));
+        }
+        void bootstrap_unit(const std::shared_ptr<Unit>& unit) {
+            LifecycleAttempt attempt(*this, unit->id, unit, core::ChangeNumber::first(), true);
+            attempt.run([&] {
+            const auto attempt_id = attempt.attempt; auto& durable = attempt.result;
+            auto writer = unit->storage.begin(); auto recording = journal.begin(unit->id, attempt_id);
+            const core::Version base({{unit->id, core::ChangeNumber::before_first()}});
+            std::vector<core::Record> records{core::Records::begin(unit->id, base)};
+            std::vector<core::ReplayDecision> decisions; std::vector<core::Uuid> identities;
+            typename Txn::Prepared resolved;
+            auto operation = core::OperationNumber::first();
+            for (const auto& instance : core::builtins::instances()) {
+                resolved.creations.push_back({instance.identity, instance.concept_identity}); identities.push_back(instance.identity);
+                records.push_back(core::Records::create(instance.identity, instance.concept_identity));
+                decisions.push_back({operation, core::ReplayEffect::effective}); operation = operation.next();
+                database->drawn.insert(instance.identity);
+                for (const auto& property : instance.properties) {
+                    core::PropertyRef slot{instance.identity, property.property, property.key};
+                    resolved.writes.push_back({slot, property.value}); records.push_back(core::Records::set(slot, property.value));
+                    decisions.push_back({operation, core::ReplayEffect::effective}); operation = operation.next();
+                }
+            }
+            resolved.change = core::ChangeNumber::first();
+            resolved.body = core::Commits::make(resolved.change, core::ChangeNumber::before_first(), decisions, identities);
+            // Bootstrap's ordinary records establish state at change one, but
+            // its touch metadata is omitted from history projections (ENG-122).
+            auto publication = std::make_shared<Publication>(Publication{unit->latest->storage, *resolved.change, {}, {}, {}, attempt_id, recording.publication_bytes()});
+            reserve_history(unit);
+            try {
+                recording.add_batch(records); Txn::apply(*writer, resolved); Layout::publication(*writer, attempt_id, publication->prior);
+                record_metadata(*database, *writer, unit, *publication);
+                publication->storage = writer->commit([&] { observe(recording, *resolved.body, unit->id, attempt_id, durable); });
+                unit->latest = publication; unit->history.push_back(publication);
+                database->outcomes.at({unit->id, attempt_id}) = core::TransactionOutcome::committed(*resolved.change);
+            } catch (...) { publication_failed(unit, attempt_id, resolved.change, durable, true); try { writer->abort(); } catch (...) {} throw; }
+            });
+        }
+        core::Handle root(std::string_view name) {
+            check(); if (stale) { throw core::StateError(core::StateFault::stale_after_io_failure); }
+            std::unique_lock lock(database->metadata);
+            if (database->rebuilding) { throw core::StateError(core::StateFault::rebuilding); }
+            if (!database->root) {
+                if constexpr (requires { database->factory.lookup_root(name); }) {
+                    if (auto storage = database->factory.lookup_root(name)) {
+                        auto root = database->load_unlocked(std::move(*storage));
+                        database->root_name = root->label; database->root = std::move(root);
+                    }
+                }
+            }
+            if (database->root) {
+                if (database->root_name != name) { throw core::KeyError(core::KeyFault::unknown_instance); }
+                auto result = database->root;
+                database->refresh_unlocked(result);
+                if (result->latest->change == core::ChangeNumber::before_first()) {
+                    if constexpr (requires { database->factory.read_only(); }) { if (database->factory.read_only()) { throw core::StateError(core::StateFault::read_only); } }
+                    bootstrap_unit(result);
+                }
+                lock.unlock(); ready(result); return handle(result);
+            }
+            if constexpr (requires { database->factory.read_only(); }) { if (database->factory.read_only()) { throw core::StateError(core::StateFault::read_only); } }
+            if constexpr (requires { database->factory.check_write(); }) { database->factory.check_write(); }
+            const auto id = [&] { if constexpr (requires { database->factory.root_uuid(); }) { return database->factory.root_uuid(); } else { return database->logical; } }();
+            { std::lock_guard source_lock(database->sources); database->drawn.insert(id); }
+            LifecycleAttempt attempt(*this, id, {}, std::nullopt, true);
+            auto unit = attempt.run([&] {
+            const auto attempt_id = attempt.attempt; auto& durable = attempt.result;
+            auto unit = std::make_shared<Unit>(id, make_storage(*database, {id, {}, core::HandleMode::overlay, std::string(name), {}}), std::string(name));
+            attempt.affected = unit;
+            auto writer = unit->storage.begin();
+            auto recording = journal.begin(id, attempt_id); recording.add(core::Records::root(id, name));
+            const auto body = core::Commits::make(std::nullopt, core::ChangeNumber::before_first(), {}, {});
+            auto publication = std::make_shared<Publication>(Publication{unit->storage.latest(), core::ChangeNumber::before_first(), {}, {}, {}, attempt_id, recording.publication_bytes()});
+            Layout::publication(*writer, attempt_id, publication->prior);
+            record_metadata(*database, *writer, unit, *publication);
+            unit->history.reserve(1); database->units.emplace(id, unit); database->root_name = std::string(name);
+            try {
+                publication->storage = writer->commit([&] { observe(recording, body, id, attempt_id, durable); });
+                unit->latest = publication; unit->history.push_back(publication);
+                database->outcomes.at({id, attempt_id}) = core::TransactionOutcome::committed();
+                database->root = unit;
+            } catch (...) {
+                publication_failed(unit, attempt_id, std::nullopt, durable, true);
+                if (durable.durability == Durability::refused) { database->units.erase(id); }
+                else { unit->latest = publication; database->root = unit; }
+                try { writer->abort(); } catch (...) {} throw;
+            }
+            return unit;
+            });
+            bootstrap_unit(unit);
+            lock.unlock(); ready(unit); return handle(unit);
+        }
+        core::Handle child(const std::shared_ptr<Unit>& parent, core::HandleMode mode) {
+            check(true);
+            { std::lock_guard lock(database->metadata);
+              if (parent->writer_open) { throw core::StateError(core::StateFault::transaction_open); }
+              database->refresh_unlocked(parent);
+              if (parent->closed) { throw core::StateError(core::StateFault::closed_handle); } }
+            auto parent_writer = parent->storage.begin();
+            const auto id = next();
+            std::unique_lock lock(database->metadata);
+            if (parent->closed) { throw core::StateError(core::StateFault::closed_handle); }
+            LifecycleAttempt attempt(*this, parent->id, parent, std::nullopt, true);
+            auto unit = attempt.run([&] {
+            const auto attempt_id = attempt.attempt; auto& durable = attempt.result;
+            auto base = database->capture_unlocked(parent);
+            const auto label = parent->label + "." + std::to_string(parent->child_ids.size() + 1);
+            auto unit = std::make_shared<Unit>(id, make_storage(*database, {id, parent->id, mode, label, coordinates(base)}), label);
+            unit->parent = parent; unit->mode = mode; unit->creation_base = base;
+            auto writer = unit->storage.begin(); auto recording = journal.begin(parent->id, attempt_id);
+            recording.add(core::Records::child(id, parent->id, mode, View(base, database->identity).version()));
+            const auto body = core::Commits::make(std::nullopt, base.front().change, {}, {});
+            auto publication = std::make_shared<Publication>(Publication{unit->storage.latest(), core::ChangeNumber::before_first(), base, {}, {}, std::nullopt, {}});
+            record_metadata(*database, *writer, unit, *publication);
+            auto parent_publication = std::make_shared<Publication>(Publication{base.front().storage, base.front().change, {}, {}, {}, attempt_id, recording.publication_bytes()});
+            parent_publication->base.assign(base.begin() + 1, base.end());
+            auto children = parent->child_ids; children.push_back(id);
+            Layout::publication(*parent_writer, attempt_id, parent_publication->prior);
+            record_metadata(*database, *parent_writer, parent, *parent_publication, false, children);
+            parent->children.reserve(parent->children.size() + 1); parent->child_ids.reserve(parent->child_ids.size() + 1); unit->history.reserve(1);
+            database->units.emplace(id, unit);
+            try {
+                publication->storage = writer->commit();
+                parent_publication->storage = parent_writer->commit([&] { observe(recording, body, parent->id, attempt_id, durable); });
+                unit->latest = publication; unit->history.push_back(publication); parent->children.push_back(unit); parent->child_ids.push_back(id);
+                parent->latest = parent_publication;
+                database->outcomes.at({parent->id, attempt_id}) = core::TransactionOutcome::committed();
+            } catch (...) { publication_failed(parent, attempt_id, std::nullopt, durable, true); database->units.erase(id); try { writer->abort(); } catch (...) {} try { parent_writer->abort(); } catch (...) {} throw; }
+            return unit;
+            });
+            lock.unlock(); ready(unit); return handle(unit);
+        }
+        void close_unit(const std::shared_ptr<Unit>& unit, const std::shared_ptr<Endpoint>& endpoint) {
+            check(true);
+            { std::lock_guard lock(database->metadata); if (unit->writer_open || endpoint->transaction) { throw core::StateError(core::StateFault::transaction_open); } database->refresh_unlocked(unit); }
+            auto writer = unit->storage.begin(); const auto base = database->capture(unit);
+            LifecycleAttempt attempt(*this, unit->id, unit, std::nullopt, false);
+            attempt.run([&] {
+            const auto attempt_id = attempt.attempt; auto& durable = attempt.result;
+            auto recording = journal.begin(unit->id, attempt_id); recording.add(core::Records::close(unit->id));
+            const auto body = core::Commits::make(std::nullopt, base.layers().front().change, {}, {});
+            auto publication = std::make_shared<Publication>(Publication{base.layers().front().storage, base.layers().front().change, {}, {}, {}, attempt_id, recording.publication_bytes()});
+            publication->base = unit->latest->base; prepare_publication(unit, publication);
+            Layout::publication(*writer, attempt_id, publication->prior);
+            record_metadata(*database, *writer, unit, *publication, true);
+            try {
+                publication->storage = writer->commit([&] { observe(recording, body, unit->id, attempt_id, durable); });
+                install(unit, publication, false); std::lock_guard lock(database->metadata); unit->closed = true;
+            } catch (...) { publication_failed(unit, attempt_id, std::nullopt, durable); try { writer->abort(); } catch (...) {} throw; }
+            });
+        }
+        struct MergeReader {
+            View view;
+            std::shared_ptr<Unit> unit;
+            core::Uuid unit_uuid() const { return unit->id; }
+            std::optional<core::Uuid> parent_uuid() const { const auto parent = unit->parent.lock(); return parent ? std::optional(parent->id) : std::nullopt; }
+            core::DatabaseIdentity database_identity() const { return view.database_identity(); }
+            bool fixed() const { return false; }
+            bool closed() const { return unit->closed; }
+            bool transaction_open() const { return unit->writer_open; }
+            core::Uuid concept_of(core::Uuid id) const { return view.concept_of(id); }
+            auto try_get(core::Uuid id, std::string_view name, const core::Key& key) const { return view.try_get(id, name, key); }
+            auto keys(core::Uuid id, std::string_view name) const { return view.keys(id, name); }
+            auto own_creations() const { return view.own_creations(); }
+            auto own_slots(core::Uuid id) const { return view.own_slots(id); }
+            template<class Visit> void for_each_own_slot(Visit&& visit) const { view.for_each_own_slot(std::forward<Visit>(visit)); }
+            auto visible_concepts() const { return view.visible_concepts(); }
+        };
+        core::ChangeNumber merge_unit(const std::shared_ptr<Unit>& child, const std::shared_ptr<Endpoint>& endpoint,
+                                      std::span<const core::PropertyRef> selection, bool all) {
+            check(true); const auto parent = child->parent.lock();
+            if (!parent) { throw core::StateError(core::StateFault::read_only); }
+            { std::lock_guard lock(database->metadata); if (child->writer_open || parent->writer_open || endpoint->transaction) { throw core::StateError(core::StateFault::transaction_open); } database->refresh_unlocked(child); database->refresh_unlocked(parent); }
+            // Both authorities are held in UUID order. The source authority is
+            // private and always abandoned; it never publishes or journals.
+            PrivateWriter source_authority, destination_authority;
+            if (child->id < parent->id) { source_authority.writer = begin_writer(child); destination_authority.writer = begin_writer(parent); }
+            else { destination_authority.writer = begin_writer(parent); source_authority.writer = begin_writer(child); }
+            auto& writer = destination_authority.writer;
+            const auto source = database->capture(child); const auto destination = database->capture(parent);
+            { std::lock_guard lock(database->metadata); if (child->closed || parent->closed) { throw core::StateError(core::StateFault::closed_handle); } }
+            const MergeReader from{source, child}, to{destination, parent};
+            const auto plan = all ? merge::plan_all(from, to) : merge::plan_selected(from, to, selection);
+            const auto before = destination.layers().front().change;
+            if (plan.empty()) { writer->abort(); return before; }
+            const auto change = before.next(); const auto attempt_id = next(); auto recording = journal.begin(parent->id, attempt_id);
+            std::vector<core::Record> records{core::Records::merge(child->id, parent->id, source.version(), destination.version())};
+            std::vector<core::ReplayDecision> decisions; std::vector<core::Uuid> creations;
+            auto operation = core::OperationNumber::first();
+            for (const auto& creation : plan.creates) {
+                records.push_back(core::Records::create(creation.instance, creation.concept_id)); creations.push_back(creation.instance);
+                decisions.push_back({operation, core::ReplayEffect::effective}); operation = operation.next();
+            }
+            for (const auto& write : plan.writes) {
+                records.push_back(write.value ? core::Records::set(write.slot, *write.value) : core::Records::remove(write.slot));
+                decisions.push_back({operation, core::ReplayEffect::effective}); operation = operation.next();
+            }
+            const auto body = core::Commits::make(change, before, decisions, creations);
+            auto publication = std::make_shared<Publication>(Publication{destination.layers().front().storage, change, {}, creations, {}, attempt_id, recording.publication_bytes()});
+            publication->base.assign(destination.layers().begin() + 1, destination.layers().end());
+            for (const auto& write : plan.writes) { publication->touched.push_back(write.slot); }
+            prepare_publication(parent, publication);
+            JournalResult durable{Durability::refused, JournalFailure::ordinary};
+            try {
+                try { recording.add_batch(records); }
+                catch (const JournalError& error) { durable = error.result(); throw; }
+                for (const auto& creation : plan.creates) { Layout::create(*writer, creation.instance, creation.concept_id); }
+                for (const auto& write : plan.writes) { Layout::write(*writer, write.slot, write.value); }
+                Layout::publication(*writer, attempt_id, publication->prior);
+                record_metadata(*database, *writer, parent, *publication);
+                publication->storage = writer->commit([&] { observe(recording, body, parent->id, attempt_id, durable); });
+                install(parent, publication, true); return change;
+            } catch (...) { publication_failed(parent, attempt_id, change, durable); try { writer->abort(); } catch (...) {} throw; }
+        }
+        class Provider final : public core::StorageProvider<> {
+            std::shared_ptr<Session> session_;
+        public:
+            explicit Provider(std::shared_ptr<Session> session) : session_(std::move(session)) {}
+            ~Provider() override { session_->close_session(); }
+            core::Handle get_handle(std::string_view name) override {
+                session_->check_new_handle();
+                session_->prepare_failure_views();
+                try { return session_->root(name); }
+                catch (const JournalError& error) {
+                    session_->journal_failure(error);
+                    throw;
+                } catch (const core::CommitOutcomeUnknown&) { session_->fail_session(); throw; }
+            }
+            core::TransactionOutcome transaction_outcome(const core::Uuid& handle, const core::Uuid& attempt) const override {
+                session_->check();
+                if constexpr (requires { session_->journal.resolve(handle, attempt); }) { return session_->journal.resolve(handle, attempt); }
+                std::lock_guard lock(session_->database->metadata);
+                const auto found = session_->database->outcomes.find({handle, attempt});
+                return found == session_->database->outcomes.end() ? core::TransactionOutcome::unknown() : found->second;
+            }
+        };
+    };
+public:
+    enum class ReplayMode { fresh, catch_up };
+    enum class ChildReplayPolicy { full, adoption_only };
+    struct OrdinalMarkEncoding {
+        base::Bytes operator()(JournalMark mark) const {
+            base::Bytes bytes; model_detail::append_word(bytes, base::NumberAccess::raw(mark)); return bytes;
+        }
+    };
+    template<class MarkEncoding = OrdinalMarkEncoding> class BasicReplayReceiver {
+        std::shared_ptr<State> state_;
+        MarkEncoding marks_;
+        ChildReplayPolicy children_;
+        static void inconsistent() { throw base::Damaged(base::Damage::inconsistent, "replayed model state"); }
+    public:
+        struct ImportHeader {
+            ReplayKind kind;
+            core::Uuid handle;
+            core::Uuid transaction;
+            base::Bytes before;
+            std::optional<core::Version> base;
+            std::optional<core::Version> source;
+            std::optional<core::ChangeNumber> change;
+            core::ChangeNumber after_change;
+            std::vector<core::Uuid> creations;
+            core::CommitBody commit;
+        };
+        struct Candidate {
+            ImportHeader header;
+            std::shared_ptr<Unit> unit{};
+            std::shared_ptr<Unit> parent{};
+            std::unique_ptr<typename Storage::Writer> writer{};
+            std::optional<View> base{};
+            std::vector<InstanceDelta> creations{};
+            std::vector<SlotDelta> writes{};
+            std::vector<StoreDelta> stores{};
+            bool lifecycle = false;
+            bool published = false;
+            std::unique_ptr<typename Storage::Writer> parent_writer{};
+            bool registered_fresh = false;
+            std::optional<UnitDefinition> child_definition{};
+        };
+        explicit BasicReplayReceiver(BasicDatabase database, MarkEncoding marks = {}, ReplayMode mode = ReplayMode::fresh,
+                                     ChildReplayPolicy children = ChildReplayPolicy::full)
+            : state_(std::move(database.state_)), marks_(std::move(marks)), children_(children) {
+            std::lock_guard lock(state_->metadata);
+            if (state_->rebuilding || (mode == ReplayMode::fresh ? state_->root || !state_->units.empty() : !state_->root)) { inconsistent(); }
+            for (const auto& [id, unit] : state_->units) { (void)id; if (unit->writer_open) { inconsistent(); } }
+            state_->rebuilding = true;
+        }
+        BasicReplayReceiver(BasicDatabase database, ReplayMode mode) : BasicReplayReceiver(std::move(database), MarkEncoding{}, mode) {}
+        template<class Traits> void validate_source(std::span<const BasicChangeRecords<Traits>> changes) {
+            if constexpr (requires { marks_.validate_source(changes); }) { marks_.validate_source(changes); }
+            else { static_assert(std::same_as<typename Traits::mark_type, JournalMark>, "opaque source marks require an assembly validation policy"); }
+        }
+        template<class Mark> std::vector<core::LayerChange> required_dependencies(const BasicReplayHeader<Mark>& header) const {
+            std::vector<core::LayerChange> result;
+            const auto add = [&](core::LayerChange coordinate) {
+                if (std::ranges::find(result, coordinate) == result.end()) { result.push_back(coordinate); }
+            };
+            if (header.base) { for (const auto coordinate : header.base->layers()) { add(coordinate); } }
+            // Parent-only reconstruction consumes resolved merge facts. Its
+            // source coordinates are provenance, not physical data inputs.
+            if (header.source && children_ == ChildReplayPolicy::full) { for (const auto coordinate : header.source->layers()) { add(coordinate); } }
+            if (header.kind == ReplayKind::close) { add({header.handle, header.after_change}); }
+            return result;
+        }
+        // Streaming input preflight can authorize a dependency produced by an
+        // earlier eligible source unit that has not yet been applied. Witness
+        // checks source evidence only; actual prepare still validates exact
+        // current unit progression against the incrementally applied model.
+        template<class Mark, class Witness> void validate_dependencies(const BasicReplayHeader<Mark>& header, Witness&& witness) const {
+            std::vector<core::LayerChange> missing;
+            {
+                std::lock_guard lock(state_->metadata);
+                for (const auto coordinate : required_dependencies(header)) {
+                    const auto found = state_->units.find(coordinate.handle);
+                    if (found == state_->units.end() || std::ranges::none_of(found->second->history,
+                        [&](const auto& publication) { return publication->change == coordinate.change; })) { missing.push_back(coordinate); }
+                }
+            }
+            for (const auto coordinate : missing) {
+                if (!std::invoke(witness, coordinate)) { throw base::Damaged(base::Damage::missing, "replay dependency frontier"); }
+            }
+        }
+        template<class Mark> void validate_dependencies(const BasicReplayHeader<Mark>& header) const {
+            validate_dependencies(header, [](const core::LayerChange&) { return false; });
+        }
+        template<class Mark> Candidate prepare(const BasicReplayHeader<Mark>& header) {
+            if constexpr (requires { state_->factory.check_write(); }) { state_->factory.check_write(); }
+            Candidate candidate{ImportHeader{header.kind, header.handle, header.transaction, marks_(header.before), header.base,
+                header.source, header.change, header.after_change, header.creations, header.commit}};
+            if (header.kind == ReplayKind::root) {
+                if (header.base || header.change) { inconsistent(); }
+                if (!header.root_name) { inconsistent(); }
+                const UnitDefinition definition{header.handle, {}, core::HandleMode::overlay, *header.root_name, {}};
+                if (state_->root) {
+                    if (state_->root->id != header.handle || state_->root->recovery_attempt != header.transaction
+                        || !state_->root->storage.latest().empty()) { inconsistent(); }
+                    candidate.unit = state_->root;
+                } else {
+                    if (!state_->units.empty()) { inconsistent(); }
+                    candidate.unit = std::make_shared<Unit>(header.handle, make_storage(*state_, definition), definition.label);
+                }
+            } else if (header.kind == ReplayKind::child) {
+                if (state_->units.contains(header.handle) || !header.base || header.change) { inconsistent(); }
+                const auto parent_id = header.base->layers().front().handle;
+                candidate.parent = state_->ensure_unlocked(parent_id); if (candidate.parent->closed) { inconsistent(); }
+                if (std::ranges::find(candidate.parent->child_ids, header.handle) != candidate.parent->child_ids.end()) { inconsistent(); }
+                if (candidate.parent->latest->change != header.after_change || !header.child_mode) { inconsistent(); }
+                candidate.base = state_->historical(candidate.parent, *header.base);
+                const auto label = candidate.parent->label + "." + std::to_string(candidate.parent->child_ids.size() + 1);
+                const UnitDefinition definition{header.handle, candidate.parent->id, *header.child_mode, label, coordinates(candidate.base->layers())};
+                candidate.child_definition = definition;
+                if (children_ == ChildReplayPolicy::full) {
+                    candidate.unit = std::make_shared<Unit>(header.handle, make_storage(*state_, definition), label);
+                    candidate.unit->parent = candidate.parent;
+                    candidate.unit->mode = *header.child_mode;
+                    candidate.unit->creation_base = candidate.base->layers();
+                }
+                candidate.parent_writer = candidate.parent->storage.begin();
+            } else {
+                candidate.unit = state_->ensure_unlocked(header.handle);
+                if (candidate.unit->closed) { inconsistent(); }
+                if (candidate.unit->latest->change != header.after_change) { inconsistent(); }
+                if (header.kind == ReplayKind::close) {
+                    if (header.change) { inconsistent(); }
+                    std::vector<Layer> layers{{candidate.unit->id, candidate.unit->latest->change, candidate.unit->latest->storage}};
+                    layers.insert(layers.end(), candidate.unit->latest->base.begin(), candidate.unit->latest->base.end());
+                    candidate.base = View(std::move(layers), state_->identity);
+                } else {
+                    if (!header.change || !header.base) { inconsistent(); }
+                    candidate.base = state_->historical(candidate.unit, *header.base);
+                }
+                if (header.kind == ReplayKind::merge) {
+                    if (!header.source) { inconsistent(); }
+                    const auto source_id = header.source->layers().front().handle;
+                    if (children_ == ChildReplayPolicy::adoption_only) {
+                        if (std::ranges::find(candidate.unit->child_ids, source_id) == candidate.unit->child_ids.end()) { inconsistent(); }
+                        auto ancestor = candidate.unit;
+                        for (std::size_t i = 1; i != header.source->layers().size(); ++i) {
+                            if (!ancestor || ancestor->id != header.source->layers()[i].handle) { inconsistent(); }
+                            ancestor = ancestor->parent.lock();
+                        }
+                        if (ancestor) { inconsistent(); }
+                    } else {
+                        const auto source = state_->ensure_unlocked(source_id);
+                        if (source->closed || source->parent.lock() != candidate.unit) { inconsistent(); }
+                        (void)state_->historical(source, *header.source);
+                    }
+                }
+            }
+            if (candidate.unit) { candidate.writer = candidate.unit->storage.begin(); }
+            return candidate;
+        }
+        void apply(Candidate& candidate, const core::Record& record, std::optional<core::OperationNumber> operation) {
+            const auto& wire = record.wire();
+            if (wire.kind == core::RecordKind::Root) {
+                if (candidate.header.kind != ReplayKind::root || operation || candidate.lifecycle) { inconsistent(); }
+                candidate.unit->label = std::string(wire.root->name); candidate.lifecycle = true;
+            } else if (wire.kind == core::RecordKind::Child) {
+                if (candidate.header.kind != ReplayKind::child || operation || candidate.lifecycle || wire.child->parents.size() != 1
+                    || core::RecordFields::uuid(wire.child->parents.front()) != candidate.parent->id) { inconsistent(); }
+                const auto mode = wire.child->mode == 0 ? core::HandleMode::overlay : core::HandleMode::cow;
+                if (!candidate.child_definition || candidate.child_definition->mode != mode) { inconsistent(); }
+                if (candidate.unit) { candidate.unit->mode = mode; } candidate.lifecycle = true;
+            } else if (wire.kind == core::RecordKind::Close) {
+                if (candidate.header.kind != ReplayKind::close || operation || candidate.lifecycle) { inconsistent(); }
+                candidate.lifecycle = true;
+            } else if (wire.kind == core::RecordKind::Create) {
+                if (!operation) { inconsistent(); }
+                candidate.creations.push_back({core::RecordFields::uuid(wire.create->instance), core::RecordFields::uuid(wire.create->concept_id)});
+            } else if (wire.kind == core::RecordKind::Set) {
+                if (!operation) { inconsistent(); }
+                candidate.writes.push_back({{core::RecordFields::uuid(wire.set->instance), std::string(wire.set->property), core::RecordFields::key(wire.set->key)}, core::RecordFields::value(wire.set->value)});
+            } else if (wire.kind == core::RecordKind::Remove) {
+                if (!operation) { inconsistent(); }
+                candidate.writes.push_back({{core::RecordFields::uuid(wire.remove->instance), std::string(wire.remove->property), core::RecordFields::key(wire.remove->key)}, std::nullopt});
+            } else if (wire.kind == core::RecordKind::SetStore) {
+                if (!operation) { inconsistent(); }
+                candidate.stores.push_back({std::string(wire.set_store->property), core::RecordFields::key(wire.set_store->key), core::RecordFields::value(wire.set_store->value)});
+            } else { inconsistent(); }
+        }
+        void publish(Candidate& candidate) {
+            const auto lifecycle = candidate.header.kind == ReplayKind::root || candidate.header.kind == ReplayKind::child || candidate.header.kind == ReplayKind::close;
+            if (lifecycle != candidate.lifecycle) { inconsistent(); }
+            if (candidate.header.kind == ReplayKind::child && children_ == ChildReplayPolicy::adoption_only) {
+                if (!candidate.creations.empty() || !candidate.writes.empty() || !candidate.stores.empty()) { inconsistent(); }
+                const auto& layers = candidate.base->layers();
+                auto publication = std::make_shared<Publication>(Publication{layers.front().storage, layers.front().change, {}, {}, {}, candidate.header.transaction, candidate.header.before});
+                publication->base.assign(layers.begin() + 1, layers.end());
+                auto children = candidate.parent->child_ids; children.push_back(candidate.header.handle);
+                candidate.parent->child_ids.reserve(children.size());
+                state_->outcomes.try_emplace(std::pair{candidate.parent->id, candidate.header.transaction}, core::TransactionOutcome::unknown());
+                Layout::publication(*candidate.parent_writer, candidate.header.transaction, candidate.header.before);
+                record_metadata(*state_, *candidate.parent_writer, candidate.parent, *publication, false, children);
+                publication->storage = candidate.parent_writer->commit();
+                candidate.parent->latest = publication; candidate.parent->child_ids.push_back(candidate.header.handle);
+                state_->outcomes.at({candidate.parent->id, candidate.header.transaction}) = core::TransactionOutcome::committed();
+                { std::lock_guard lock(state_->sources); state_->drawn.insert(candidate.header.handle); state_->drawn.insert(candidate.header.transaction); }
+                candidate.published = true; return;
+            }
+            std::vector<core::Uuid> creation_ids;
+            MergePlan plan;
+            for (const auto& creation : candidate.creations) { creation_ids.push_back(creation.instance); plan.creates.push_back({creation.instance, creation.concept_id}); }
+            for (const auto& write : candidate.writes) { plan.writes.push_back({write.slot, write.value}); }
+            if (creation_ids != candidate.header.creations) { inconsistent(); }
+            if (!lifecycle) {
+                try { merge::validate(plan, *candidate.base); }
+                catch (const core::ValueError&) { inconsistent(); }
+                catch (const core::KeyError&) { inconsistent(); }
+            }
+            const auto change = candidate.header.change.value_or(candidate.header.kind == ReplayKind::child ? core::ChangeNumber::before_first() : candidate.header.after_change);
+            std::vector<Layer> base;
+            if (candidate.header.kind == ReplayKind::child) { base = candidate.base->layers(); }
+            else if (candidate.base) { base.assign(candidate.base->layers().begin() + 1, candidate.base->layers().end()); }
+            auto publication = std::make_shared<Publication>(Publication{candidate.unit->storage.latest(), change, std::move(base), creation_ids, {}, candidate.header.transaction, candidate.header.before});
+            if (candidate.header.kind == ReplayKind::child) { publication->attempt.reset(); publication->prior.clear(); }
+            for (const auto& write : candidate.writes) { publication->touched.push_back(write.slot); }
+            if (candidate.unit->parent.expired() && change == core::ChangeNumber::first()) {
+                publication->creations.clear(); publication->touched.clear(); // ENG-122 bootstrap omission.
+            }
+            reserve_history(candidate.unit);
+            if (candidate.parent) { candidate.parent->children.reserve(candidate.parent->children.size() + 1); candidate.parent->child_ids.reserve(candidate.parent->child_ids.size() + 1); }
+            const auto fresh = candidate.header.kind == ReplayKind::root || candidate.header.kind == ReplayKind::child;
+            if (fresh) { candidate.registered_fresh = state_->units.emplace(candidate.unit->id, candidate.unit).second; }
+            const auto journal_owner = candidate.header.kind == ReplayKind::child ? candidate.parent : candidate.unit;
+            state_->outcomes.try_emplace(std::pair{journal_owner->id, candidate.header.transaction}, core::TransactionOutcome::unknown());
+            // Register historical model identities without drawing new ones.
+            state_->drawn.insert(candidate.unit->id); state_->drawn.insert(candidate.header.transaction);
+            for (const auto id : creation_ids) { state_->drawn.insert(id); }
+            using Apply = Transaction<Storage, typename NoJournal::Attempt>;
+            typename Apply::Prepared resolved{candidate.header.change, candidate.header.commit, candidate.creations, candidate.writes, candidate.stores};
+            Apply::apply(*candidate.writer, resolved);
+            if (publication->attempt) { Layout::publication(*candidate.writer, *publication->attempt, publication->prior); }
+            record_metadata(*state_, *candidate.writer, candidate.unit, *publication, candidate.header.kind == ReplayKind::close);
+            std::shared_ptr<Publication> parent_publication;
+            if (candidate.parent) {
+                const auto layers = candidate.base->layers();
+                parent_publication = std::make_shared<Publication>(Publication{layers.front().storage, layers.front().change, {}, {}, {}, candidate.header.transaction, candidate.header.before});
+                parent_publication->base.assign(layers.begin() + 1, layers.end());
+                auto children = candidate.parent->child_ids; children.push_back(candidate.unit->id);
+                Layout::publication(*candidate.parent_writer, candidate.header.transaction, candidate.header.before);
+                record_metadata(*state_, *candidate.parent_writer, candidate.parent, *parent_publication, false, children);
+            }
+            publication->storage = candidate.writer->commit();
+            if (parent_publication) { parent_publication->storage = candidate.parent_writer->commit(); candidate.parent->latest = parent_publication; }
+            candidate.unit->latest = publication;
+            if (candidate.unit->recovery_attempt == candidate.header.transaction) { candidate.unit->recovery_attempt.reset(); }
+            if (candidate.unit->recovery_change && publication->change >= *candidate.unit->recovery_change) { candidate.unit->recovery_change.reset(); }
+            if (candidate.header.kind != ReplayKind::close) { candidate.unit->history.push_back(publication); }
+            if (candidate.header.kind == ReplayKind::root) { state_->root = candidate.unit; state_->root_name = candidate.unit->label; }
+            if (candidate.header.kind == ReplayKind::child) { candidate.parent->children.push_back(candidate.unit); candidate.parent->child_ids.push_back(candidate.unit->id); }
+            if (candidate.header.kind == ReplayKind::close) { candidate.unit->closed = true; }
+            state_->outcomes.at({journal_owner->id, candidate.header.transaction}) = core::TransactionOutcome::committed(candidate.header.change);
+            candidate.published = true;
+        }
+        void abort(Candidate& candidate) noexcept {
+            if (!candidate.published && candidate.writer) { try { candidate.writer->abort(); } catch (...) {} }
+            if (!candidate.published && candidate.parent_writer) { try { candidate.parent_writer->abort(); } catch (...) {} }
+            if (!candidate.published && candidate.registered_fresh) { state_->units.erase(candidate.unit->id); }
+        }
+        void initialize_required_unit(const UnitDefinition& unit_definition) {
+            if constexpr (requires { state_->factory.check_write(); }) { state_->factory.check_write(); }
+            if (!unit_definition.parent || unit_definition.creation_version.empty() || state_->units.contains(unit_definition.id)) { inconsistent(); }
+            const auto parent = state_->ensure_unlocked(*unit_definition.parent);
+            const auto place = std::ranges::find(parent->child_ids, unit_definition.id);
+            if (place == parent->child_ids.end()) { inconsistent(); }
+            const auto ordinal = static_cast<std::uint64_t>(std::distance(parent->child_ids.begin(), place)) + 1;
+            if (unit_definition.label != parent->label + "." + std::to_string(ordinal)) { inconsistent(); }
+            const auto birth = state_->historical(parent, core::Version(unit_definition.creation_version));
+            auto unit = std::make_shared<Unit>(unit_definition.id, make_storage(*state_, unit_definition), unit_definition.label);
+            unit->parent = parent; unit->mode = unit_definition.mode; unit->creation_base = birth.layers();
+            auto writer = unit->storage.begin();
+            auto publication = std::make_shared<Publication>(Publication{unit->storage.latest(), core::ChangeNumber::before_first(), birth.layers(), {}, {}, {}, {}});
+            unit->history.reserve(1); parent->children.reserve(parent->children.size() + 1);
+            state_->units.emplace(unit->id, unit);
+            try {
+                record_metadata(*state_, *writer, unit, *publication); publication->storage = writer->commit();
+                unit->latest = publication; unit->history.push_back(publication); parent->children.push_back(unit);
+            } catch (...) { state_->units.erase(unit->id); try { writer->abort(); } catch (...) {} throw; }
+        }
+        BasicDatabase finish() {
+            if (!state_->root) { inconsistent(); }
+            if (state_->root->latest->change != core::ChangeNumber::before_first()) {
+                const auto baseline = state_->historical(state_->root, core::ChangeNumber::first());
+                try {
+                    if (baseline.concept_of(core::builtins::concept_id) != core::builtins::concept_id
+                        || baseline.concept_of(core::builtins::property_id) != core::builtins::concept_id) { inconsistent(); }
+                    const std::vector<core::Uuid> concepts{core::builtins::concept_id, core::builtins::property_id};
+                    schema::validate_schema(baseline, concepts);
+                } catch (const core::KeyError&) { inconsistent(); }
+                catch (const core::ValueError&) { inconsistent(); }
+                if constexpr (requires(const UnitDefinition& definition, const typename Storage::View& view) { state_->factory.ready(definition, view); }) {
+                    try { for (const auto& [id, unit] : state_->units) { (void)id; state_->factory.ready(definition(unit), unit->latest->storage); } }
+                    catch (...) {
+                        const auto cause = std::current_exception();
+                        if constexpr (requires { state_->factory.mark_stale(); }) { try { state_->factory.mark_stale(); } catch (...) {} }
+                        if constexpr (requires { state_->factory.retire_writing(); }) { state_->factory.retire_writing(); }
+                        throw JournalError(JournalPhase::commit, {Durability::confirmed, JournalFailure::ordinary, cause, {}});
+                    }
+                }
+            }
+            for (const auto& [id, unit] : state_->units) { (void)id; unit->recovery_attempt.reset(); unit->recovery_change.reset(); }
+            state_->rebuilding = false; return BasicDatabase(state_);
+        }
+    };
+    using ReplayReceiver = BasicReplayReceiver<>;
+    BasicDatabase(core::Uuid logical_uuid, Factory factory) : state_(std::make_shared<State>(logical_uuid, std::move(factory))) {}
+    core::Uuid uuid() const noexcept { return state_->logical; }
+    void adopt(Storage root) const {
+        std::lock_guard lock(state_->metadata);
+        if (state_->root || !state_->units.empty() || state_->rebuilding) { throw core::StateError(core::StateFault::read_only); }
+        auto unit = state_->load_unlocked(std::move(root)); state_->root_name = unit->label; state_->root = std::move(unit);
+        for (const auto& instance : core::builtins::instances()) { state_->drawn.insert(instance.identity); }
+    }
+    void ensure_required_unit(core::Uuid id) const {
+        std::lock_guard lock(state_->metadata); (void)state_->ensure_unlocked(id);
+    }
+    void adopt_required(core::Uuid id) const { ensure_required_unit(id); }
+    template<base::UuidSource Uuids, class Journal = NoJournal>
+    std::unique_ptr<core::Storage> open(Uuids uuids, Journal journal = {}, std::shared_ptr<const core::ViewGuard> process_guard = {}) const {
+        { std::lock_guard lock(state_->metadata); if (state_->rebuilding) { throw core::StateError(core::StateFault::rebuilding); } }
+        if (!process_guard) { process_guard = std::make_shared<const NullGuard>(); }
+        process_guard->check();
+        using S = Session<Uuids, Journal>;
+        auto session = std::make_shared<S>(state_, std::move(uuids), std::move(journal), std::move(process_guard));
+        auto provider = std::make_shared<typename S::Provider>(std::move(session));
+        return std::make_unique<core::Storage>(std::move(provider));
+    }
+};
+} // namespace gyldan::engine

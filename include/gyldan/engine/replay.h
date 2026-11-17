@@ -1,0 +1,372 @@
+// Logical replay only. The receiver supplies the same private candidate and
+// publication path as live application; no journal writer or UUID source runs.
+#pragma once
+
+#include <map>
+#include <cstddef>
+#include <concepts>
+#include <functional>
+#include <optional>
+#include <set>
+#include <span>
+#include <string>
+#include <tuple>
+#include <type_traits>
+#include <utility>
+#include <vector>
+#include <gyldan/core/recorded_unit.h>
+#include <gyldan/engine/journal.h>
+
+namespace gyldan::engine {
+enum class ReplayKind { root, child, close, transaction, merge };
+
+template<class Mark>
+struct BasicReplayHeader {
+    using mark_type = Mark;
+    ReplayKind kind;
+    core::Uuid journal_handle;
+    core::Uuid handle;
+    core::Uuid transaction;
+    Mark before;
+    // Transaction/merge: complete recorded destination view. Child: complete
+    // parent view at creation. Root/close: no invented ancestry or Begin.
+    std::optional<core::Version> base;
+    std::optional<core::Version> source; // merge's exact recorded source view
+    std::optional<core::ChangeNumber> change;
+    core::ChangeNumber after_change;
+    std::vector<core::Uuid> creations;
+    core::CommitBody commit; // original owning commit, including decisions
+    std::optional<std::string> root_name = std::nullopt;
+    std::optional<core::HandleMode> child_mode = std::nullopt;
+};
+using ReplayHeader = BasicReplayHeader<JournalMark>;
+
+template<class Traits = CoreJournalTraits> class ValidatedChange;
+template<class Traits>
+ValidatedChange<Traits> validate_change(const BasicChangeRecords<Traits>& change);
+template<class Receiver, class Traits>
+void apply_change(Receiver& receiver, const BasicChangeRecords<Traits>& change, const ValidatedChange<Traits>& validated);
+template<class Receiver, class Traits>
+void apply_change(Receiver& receiver, const ValidatedChange<Traits>& validated);
+
+namespace replay_detail {
+[[noreturn]] inline void inconsistent() {
+    throw base::Damaged(base::Damage::inconsistent, "logical replay envelope");
+}
+inline core::OperationNumber operation(const taut::BigIntValue& wire) {
+    // Core currently exposes one unsigned generated-field counter decoder.
+    // Convert immediately at the explicit wire boundary to its actual domain.
+    return core::NumericCodec::from_external<core::OperationNumber>(
+        core::ChangeNumberCodec::to_external(core::RecordFields::change(wire)));
+}
+using Slot = std::tuple<std::optional<core::Uuid>, std::string, core::Key>;
+inline std::optional<Slot> slot(const core::Record& record) {
+    const auto& wire = record.wire();
+    switch (wire.kind) {
+    case core::RecordKind::Set:
+        return Slot{core::RecordFields::uuid(wire.set->instance), std::string(wire.set->property), core::RecordFields::key(wire.set->key)};
+    case core::RecordKind::Remove:
+        return Slot{core::RecordFields::uuid(wire.remove->instance), std::string(wire.remove->property), core::RecordFields::key(wire.remove->key)};
+    case core::RecordKind::SetStore:
+        return Slot{std::nullopt, std::string(wire.set_store->property), core::RecordFields::key(wire.set_store->key)};
+    default: return std::nullopt;
+    }
+}
+struct Effect {
+    std::size_t record;
+    core::OperationNumber operation;
+};
+template<class Mark> struct Validated {
+    BasicReplayHeader<Mark> header;
+    std::vector<Effect> effects;
+};
+
+template<class Traits>
+auto validate(const BasicChangeRecords<Traits>& change) {
+    using Mark = std::remove_cvref_t<decltype(change.before)>;
+    // Reuse the complete Core unit boundary. Record/Commit documents already
+    // own canonical, validated bytes; this only copies their shared ownership.
+    const core::RecordedUnit unit(change.transaction, change.records, change.commit);
+    const auto& first = unit.records().front().wire();
+    const auto& commit = unit.commit().wire();
+    BasicReplayHeader<Mark> header{ReplayKind::root, change.handle, change.handle, change.transaction, change.before,
+        std::nullopt, std::nullopt, std::nullopt, core::RecordFields::change(commit.after_change), {}, change.commit};
+    if (commit.change) { header.change = core::RecordFields::change(*commit.change); }
+    for (const auto creation : commit.creations) { header.creations.push_back(core::RecordFields::uuid(creation)); }
+    core::Uuid recorded_handle;
+    switch (first.kind) {
+    case core::RecordKind::Root:
+        recorded_handle = core::RecordFields::uuid(first.root->handle);
+        header.root_name = std::string(first.root->name);
+        if (header.after_change != core::ChangeNumber::before_first()) { inconsistent(); }
+        break;
+    case core::RecordKind::Child:
+        header.kind = ReplayKind::child;
+        recorded_handle = core::RecordFields::uuid(first.child->handle);
+        header.child_mode = first.child->mode == 0 ? core::HandleMode::overlay : core::HandleMode::cow;
+        header.base = core::RecordFields::version(first.child->version);
+        if (change.handle != core::RecordFields::uuid(first.child->parents.front())) { inconsistent(); }
+        if (header.after_change != header.base->layers().front().change) { inconsistent(); }
+        break;
+    case core::RecordKind::Close:
+        header.kind = ReplayKind::close;
+        recorded_handle = core::RecordFields::uuid(first.close->handle);
+        break;
+    case core::RecordKind::Begin:
+        header.kind = ReplayKind::transaction;
+        recorded_handle = core::RecordFields::uuid(first.begin->handle);
+        header.base = core::RecordFields::version(first.begin->version);
+        break;
+    case core::RecordKind::Merge:
+        header.kind = ReplayKind::merge;
+        recorded_handle = core::RecordFields::uuid(first.merge->destination);
+        header.base = core::RecordFields::version(first.merge->destination_version);
+        header.source = core::RecordFields::version(first.merge->source_version);
+        break;
+    default: inconsistent();
+    }
+    if (header.kind != ReplayKind::child && recorded_handle != change.handle) { inconsistent(); }
+    header.handle = recorded_handle;
+    if (header.kind == ReplayKind::root || header.kind == ReplayKind::child || header.kind == ReplayKind::close) {
+        return Validated<Mark>{std::move(header), {}};
+    }
+    if (!header.base || header.base->layers().front().handle != change.handle ||
+        header.base->layers().front().change != header.after_change) { inconsistent(); }
+
+    std::map<Slot, std::size_t> last_write;
+    std::map<core::Uuid, Effect> creates;
+    std::vector<Effect> writes;
+    auto expected = core::OperationNumber::first();
+    for (std::size_t i = 1; i != change.records.size(); ++i) {
+        const auto actual = operation(commit.decisions[i - 1].operation);
+        if (actual != expected) { inconsistent(); }
+        if (i != change.records.size() - 1) { expected = expected.next(); }
+        const auto& record = change.records[i];
+        if (auto location = slot(record)) { last_write.insert_or_assign(std::move(*location), i); }
+        if (!commit.decisions[i - 1].effective) { continue; }
+        if (record.wire().kind == core::RecordKind::Create) {
+            creates.emplace(core::RecordFields::uuid(record.wire().create->instance), Effect{i, actual});
+        } else {
+            writes.push_back({i, actual});
+        }
+    }
+    for (const auto& write : writes) {
+        const auto location = slot(change.records[write.record]);
+        if (!location || last_write.at(*location) != write.record) { inconsistent(); }
+    }
+    std::vector<Effect> effects;
+    effects.reserve(creates.size() + writes.size());
+    // The commit's ordering is authoritative; dependency traversal or physical
+    // record position must not reorder merged creations.
+    for (const auto creation : header.creations) { effects.push_back(creates.at(creation)); }
+    effects.insert(effects.end(), writes.begin(), writes.end());
+    return Validated<Mark>{std::move(header), std::move(effects)};
+}
+
+template<class Receiver, class Traits, class Mark>
+void apply(Receiver& receiver, const BasicChangeRecords<Traits>& change, const Validated<Mark>& validated) {
+    // prepare must clean up its own partial work if it throws before returning.
+    auto candidate = receiver.prepare(validated.header);
+    static_assert(noexcept(receiver.abort(candidate)), "replay candidate abort must not throw");
+    try {
+        if (validated.header.kind == ReplayKind::root || validated.header.kind == ReplayKind::child ||
+            validated.header.kind == ReplayKind::close) {
+            receiver.apply(candidate, change.records.front(), std::nullopt);
+        } else {
+            for (const auto& effect : validated.effects) {
+                receiver.apply(candidate, change.records[effect.record], std::optional(effect.operation));
+            }
+        }
+        receiver.publish(candidate);
+    } catch (...) {
+        receiver.abort(candidate);
+        throw;
+    }
+}
+
+template<class Receiver, class Traits>
+auto run(Receiver& receiver, std::span<const BasicChangeRecords<Traits>> changes) {
+    std::set<std::pair<core::Uuid, core::Uuid>> attempts;
+    for (const auto& change : changes) {
+        if (!attempts.emplace(change.handle, change.transaction).second) { inconsistent(); }
+        // One bounded owning plan at a time. All envelopes are checked before
+        // receiver effects, without retaining/copying a whole journal's plans.
+        static_cast<void>(gyldan::engine::validate_change(change));
+    }
+    for (const auto& change : changes) {
+        auto validated = gyldan::engine::validate_change(change);
+        gyldan::engine::apply_change(receiver, validated);
+    }
+    return receiver.finish();
+}
+template<class Traits>
+void ordinal_source(std::span<const BasicChangeRecords<Traits>> changes) {
+    std::map<core::Uuid, JournalMark> heads;
+    for (const auto& change : changes) {
+        const auto found = heads.find(change.handle);
+        const auto before = found == heads.end() ? JournalMark::beginning() : found->second;
+        if (change.before != before) { inconsistent(); }
+        heads.insert_or_assign(change.handle, before.next());
+    }
+}
+} // namespace replay_detail
+
+// One immutable, owning logical unit. Core documents share their pinned byte
+// ownership rather than copying their encoded payloads. This plan remains
+// valid when a streaming reader advances/reuses its source buffers or the
+// original BasicChangeRecords value is destroyed/reassigned.
+template<class Traits>
+class ValidatedChange {
+public:
+    using change_type = BasicChangeRecords<Traits>;
+    using mark_type = typename Traits::mark_type;
+    using header_type = BasicReplayHeader<mark_type>;
+    const header_type& header() const { return checked().plan.header; }
+    const change_type& recorded_change() const { return checked().source; }
+    // Visits the actual immutable effective records in application order:
+    // lifecycle record with no operation, or ordered creations then writes.
+    // It exposes no untyped internal record index and performs no mutation.
+    template<class Visit> void for_each_effect(Visit&& visit) const {
+        const auto& data = checked();
+        const auto& source = data.source;
+        if (header().kind == ReplayKind::root || header().kind == ReplayKind::child || header().kind == ReplayKind::close) {
+            std::invoke(visit, source.records.front(), std::optional<core::OperationNumber>{});
+        } else {
+            for (const auto& effect : data.plan.effects) {
+                std::invoke(visit, source.records[effect.record], std::optional(effect.operation));
+            }
+        }
+    }
+private:
+    struct Data {
+        change_type source;
+        replay_detail::Validated<mark_type> plan;
+        explicit Data(const change_type& change) : source(change), plan(replay_detail::validate(source)) {}
+    };
+    explicit ValidatedChange(const change_type& change) : data_(std::make_shared<const Data>(change)) {}
+    const Data& checked() const {
+        if (!data_) { throw core::StateError(core::StateFault::no_provider); }
+        return *data_;
+    }
+    bool matches(const change_type& change) const {
+        const auto& original = checked().source;
+        if (original.handle != change.handle || original.transaction != change.transaction || original.before != change.before ||
+            original.records.size() != change.records.size() || original.commit.encoded() != change.commit.encoded()) {
+            return false;
+        }
+        for (std::size_t i = 0; i != original.records.size(); ++i) {
+            if (original.records[i].encoded() != change.records[i].encoded()) { return false; }
+        }
+        return true;
+    }
+    template<class T> friend ValidatedChange<T> validate_change(const BasicChangeRecords<T>&);
+    template<class Receiver, class T>
+    friend void apply_change(Receiver&, const BasicChangeRecords<T>&, const ValidatedChange<T>&);
+    template<class Receiver, class T>
+    friend void apply_change(Receiver&, const ValidatedChange<T>&);
+    std::shared_ptr<const Data> data_;
+};
+
+// Structural logical validation only: authoritative envelope identity,
+// decisions, creation order and final effect plan. It checks no model state,
+// performs no I/O and obtains no writer/UUID. It does not establish source
+// framing, durable-end boundaries, causal availability or mark-chain policy.
+template<class Traits>
+ValidatedChange<Traits> validate_change(const BasicChangeRecords<Traits>& change) {
+    return ValidatedChange<Traits>(change);
+}
+
+// Apply exactly one validated unit through prepare/apply/publish. Neither
+// overload calls finish or exposes the fresh owner. Pairing a plan with a
+// different handle/attempt/opaque prior position/canonical document is refused
+// before prepare; replaying an already published unit is the receiver/source
+// policy's sequential-state refusal. The owned overload needs no source buffer.
+template<class Receiver, class Traits>
+void apply_change(Receiver& receiver, const BasicChangeRecords<Traits>& change, const ValidatedChange<Traits>& validated) {
+    if (!validated.matches(change)) { replay_detail::inconsistent(); }
+    const auto& data = validated.checked();
+    replay_detail::apply(receiver, data.source, data.plan);
+}
+template<class Receiver, class Traits>
+void apply_change(Receiver& receiver, const ValidatedChange<Traits>& validated) {
+    const auto& data = validated.checked();
+    replay_detail::apply(receiver, data.source, data.plan);
+}
+
+// Streaming assemblies may first scan a fixed durable endpoint, validating
+// each unit and its source/dependency policy, then establish their input barrier
+// and apply bounded owning plans in a second pass. Receiver preflight may
+// expose required_dependencies(header) and validate_dependencies(header,
+// witness), where a source witness recognizes authorized earlier-in-source
+// changes not applied yet. That preflight must not begin writers, mutate model
+// state or obtain UUIDs, and must not require future after_change to equal the
+// current unit until prepare. The assembly supplies native I/O/barrier/framing;
+// this logical dispatcher implements none of those protocols.
+
+// Receiver owns a fresh, unexposed database. Its protocol is:
+//   prepare(const BasicReplayHeader<SourceMark>&) -> movable opaque Candidate;
+//   apply(Candidate&, const core::Record&, optional<core::OperationNumber>);
+//   publish(Candidate&); abort(Candidate&) noexcept;
+//   finish() -> owning completed database (the only exposure operation).
+// prepare validates unit/current-state dependencies, starts from the recorded
+// full ancestry, and retains transaction identity/prior mark. It must clean up
+// on an exception before Candidate exists. apply stages effects privately;
+// publish is the same atomic application path used by live commits and must
+// leave the prior unit state intact on failure. abort drops an unpublished
+// candidate. Receiver destruction discards an unfinished fresh database.
+//
+// Lifecycle apply receives exactly its one original record and no operation.
+// journal_handle names the envelope/publication owner. For Child that is the
+// parent, while handle is the new child target: only the parent's publication
+// owns the attempt/prior position; the child's initial checkpoint owns neither.
+// Root uses the normal EMPTY root-lifecycle path. The source's ordinary
+// bootstrap transaction creates Core's actual builtins as root change one;
+// replay never manufactures it or installs a second implicit baseline. There
+// is no extra baseline-version marker.
+// Missing required UUIDs fail at the receiver's ordinary validation boundary.
+// A merge receives its exact source/destination views and final effects, never
+// invokes a planner, and creates identities in the commit's recorded order.
+// SetStore currently has only a write arm; this API does not invent removal
+// semantics or conflate a null value with removal.
+//
+// Input is a readable committed source, separate from the writer. Framing,
+// record encoding version, logical database identity and continuation services
+// belong to the assembly/source envelope, not inferred from a root handle UUID.
+// Whole-replay rollback of internal publications is unnecessary: finish is not
+// called on failure and the partial owner is destroyed. All source envelopes
+// and source positions are validated before the first receiver effect.
+//
+// Only the default in-memory JournalMark has ordinal semantics. Any other mark
+// is opaque: the receiver supplies validate_source(span), or the caller passes
+// an explicit source policy as the third argument. That policy validates native
+// positions/causal ordering/framing as appropriate; this dispatcher never
+// converts, truncates or increments such positions. This seam is not a native
+// durability or recovery proof and introduces no gyldan-journal dependency.
+template<class Receiver, class Traits>
+auto replay_changes(Receiver receiver, std::span<const BasicChangeRecords<Traits>> changes) {
+    using Mark = std::remove_cvref_t<decltype(std::declval<BasicChangeRecords<Traits>>().before)>;
+    if constexpr (std::same_as<Mark, JournalMark>) {
+        replay_detail::ordinal_source(changes);
+    } else {
+        static_assert(requires { receiver.validate_source(changes); },
+            "opaque replay marks require receiver.validate_source or an explicit source policy");
+        receiver.validate_source(changes);
+    }
+    return replay_detail::run(receiver, changes);
+}
+template<class Receiver, class Traits, class SourcePolicy>
+auto replay_changes(Receiver receiver, std::span<const BasicChangeRecords<Traits>> changes, SourcePolicy policy) {
+    using Mark = std::remove_cvref_t<decltype(std::declval<BasicChangeRecords<Traits>>().before)>;
+    if constexpr (std::same_as<Mark, JournalMark>) { replay_detail::ordinal_source(changes); }
+    std::invoke(policy, changes);
+    return replay_detail::run(receiver, changes);
+}
+template<class Receiver, class Traits, class Allocator>
+auto replay_changes(Receiver receiver, const std::vector<BasicChangeRecords<Traits>, Allocator>& changes) {
+    return replay_changes(std::move(receiver), std::span<const BasicChangeRecords<Traits>>(changes));
+}
+template<class Receiver, class Traits, class Allocator, class SourcePolicy>
+auto replay_changes(Receiver receiver, const std::vector<BasicChangeRecords<Traits>, Allocator>& changes, SourcePolicy policy) {
+    return replay_changes(std::move(receiver), std::span<const BasicChangeRecords<Traits>>(changes), std::move(policy));
+}
+} // namespace gyldan::engine

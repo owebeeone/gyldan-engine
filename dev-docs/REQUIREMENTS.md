@@ -1,7 +1,9 @@
 # gyldan-engine: requirements
 
-Status: 16 November 2026. Requirements, with proposed interfaces. A signature
-marked *proposed* is a starting point, not a decision.
+Status: 17 November 2026. Requirements, with proposed interfaces. A signature
+marked *proposed* is a starting point, not a decision. The accepted
+[Engine/Memory decisions](ENGINE_MEMORY_DECISIONS.md) include the superseding
+Core bootstrap rule: recorded root change 1, then changing caller change 2.
 
 ## Purpose
 
@@ -236,11 +238,12 @@ own changes. A **view** and its **version** are defined in ENG-131.
   handle and each concept (ENG-112). A listing of a concept's instances
   yields the concept's own instances and then those of each concept that
   inherits from it, concept by concept, in the order a listing of concepts
-  yields those concepts. Within one concept it yields a handle's instances in
-  creation order, and those the open transaction created after the committed
-  ones, in the order it created them (CORE-121). Where the instances of the
-  handle's parents fall is an open decision of gyldan-core, recorded here as
-  open decision 3.
+  yields those concepts. Within one concept it yields the handle's committed
+  local creations first, then each ancestor's, nearest ancestor first, in
+  each layer's creation order. Each UUID appears once under nearest-layer
+  deduplication; modifying an inherited instance does not create a new place.
+  Pending creations follow all committed instances in their call order
+  (CORE-121). Resolved decision 3 records this layer-local presentation rule.
 - **ENG-45.** A child is one of two kinds, and they differ in what a view of
   the child takes for its parents (ENG-131, CORE-135). A view of an overlay
   takes for its parents the version a view of its parent would take at that
@@ -278,6 +281,10 @@ own changes. A **view** and its **version** are defined in ENG-131.
   its parent are unrelated. Nothing is counted across units, so writers in
   different units share no counter (CORE-130). A change is named by its
   handle's UUID and its number in that handle's layer (CORE-138).
+  Root creation is unnumbered; its ordinary bootstrap is change 1 (ENG-80),
+  and the first changing root caller transaction takes 2. A new child has
+  local number 0, inherits the built-ins, runs no own bootstrap, and takes 1
+  for its first changing transaction. No-op commits consume no number.
 - **ENG-131.** A **view** takes, when it starts, the change number of every
   layer it reads: one for its handle and one for each parent up to the root.
   That set of numbers is the view's **version**, as gyldan-core defines it
@@ -327,9 +334,10 @@ own changes. A **view** and its **version** are defined in ENG-131.
   see (ENG-86); otherwise the write is refused with a value error. A null
   reference names no instance and is accepted. Where the definition names a
   `target_concept`, a reference to an instance of that concept, or of any
-  concept that extends it, is never refused on account of its concept
-  (CORE-89). Whether the engine refuses a reference to an instance of any
-  other concept is open decision 4.
+  concept that extends it transitively, is accepted on account of its concept
+  (CORE-89). Engine refuses a reference to an unrelated concept with a value
+  error, using the transaction's visible schema and pending schema edits.
+  Resolved decision 4 records this enforcement rule.
 - **ENG-56.** The engine applies neither `default` nor `required` (CORE-8).
   A read returns only what is stored, never a definition's default, and no
   write or commit is refused because a required property has no value.
@@ -445,11 +453,18 @@ own changes. A **view** and its **version** are defined in ENG-131.
   at the version it starts with. Their creation is given to the root's
   journal as a transaction on the root, by ordinary records, straight after
   the record that makes the root (CORE-77), so that a journal does not
-  depend on what the code reading it would make. Which change number that
-  transaction takes is an open decision of gyldan-core. An engine that
+  depend on what the code reading it would make. This ordinary bootstrap is
+  root change 1; root creation itself is an unnumbered lifecycle operation.
+  The first root request returns only after bootstrap completes, with ready
+  local change 1. A no-op commit leaves that number at 1, and the first
+  changing caller commit takes 2. Children inherit the built-ins through
+  their captured ancestry without a separate bootstrap; their initial local
+  number is 0 and their first changing commit is 1. An engine that
   applies records, or is started on a store that already holds a database,
   creates no built-in of its own accord: a built-in that gyldan gains later
-  reaches an older database only by an ordinary transaction.
+  reaches an older database only by an ordinary transaction. No additional
+  baseline compatibility/version marker is introduced; ordinary UUID and
+  record/schema validation failures remain failures.
 - **ENG-81.** The first request for the root handle makes it and fixes its
   name (CORE-24). A later request under that name gives the same handle; one
   under any other name is refused with a key error, also after the database
@@ -458,7 +473,10 @@ own changes. A **view** and its **version** are defined in ENG-131.
   and the child's place among the parent's children, counted from one:
   `main.1`, `main.1.2`. A handle lists its children in the order they were
   made (CORE-21), and that order and those labels are the same after the
-  database is opened again.
+  database is opened again. The parent publishes the child-adoption entry,
+  ordered child list and next-child ordinal atomically in its own root as
+  one unnumbered lifecycle operation. Uncommitted factory resources and
+  Catalog inventory do not make a child exist or expose an orphan child.
 - **ENG-83.** Fixing a handle at a change its own layer does not have is
   refused with a key error, and so is fixing it at a version that does not
   name exactly the handle and each handle from it to the root, or that names
@@ -474,9 +492,10 @@ own changes. A **view** and its **version** are defined in ENG-131.
   child, is not merged into its parent and takes no merge from a child.
   Reads through it stay valid.
 - **ENG-85.** Making a child is refused with a state error when the parent is
-  closed or fixed. Whether it is also refused while the parent has a
-  transaction open is an open decision of gyldan-core; if it is, the refusal
-  is a state error.
+  closed or fixed. A parent with an open transaction is refused with
+  `core::StateError(core::StateFault::transaction_open)`, before any UUID draw,
+  journal attempt, factory invocation or storage change. A refused creation
+  leaves the parent's child list and next committed child ordinal unchanged.
 - **ENG-86.** A handle sees an instance only if the handle's own unit created
   it, or a parent created it by the state the handle reads that parent at
   (ENG-45, ENG-76), or the handle's open transaction created it (CORE-26). A
@@ -609,8 +628,9 @@ own changes. A **view** and its **version** are defined in ENG-131.
   when it is created, not when its transaction commits. A place is never
   given twice, so a creation that is rolled back uses its place up. The
   instances a merge creates in the parent keep among themselves the order
-  in which they were created (CORE-109); which places they take there is
-  open decision 3.
+  in which they were created (CORE-109). They append at the parent's next
+  local places, preserving that relative child order; existing parent
+  instances keep their places. No cross-handle creation counter is required.
 - **ENG-113.** Listing the keys of a property gives every key that holds a
   value as the handle sees it, its parents and its open transaction
   included, each once, in the order of keys (CORE-54), across their kinds. A
@@ -676,10 +696,19 @@ own changes. A **view** and its **version** are defined in ENG-131.
   once (CORE-36): the handle's own, and those of each parent as far as the
   view reads that parent (ENG-131). The changes of one layer are given oldest
   first. A change of a parent is a change of the parent's layer and is named
-  so (ENG-130). How a child's changes and its parents' are ordered against
-  each other is an open decision of gyldan-core (CORE-36). The change that
-  made the built-in concepts (ENG-80) is not among them, and a slot of an
-  instance or a property the database has never held adds none.
+  so (ENG-130). Item history follows the effective states visible through the
+  nominated handle, placing ancestor effects through recorded transaction
+  bases, including intervening transactions that did not touch the item.
+  A captured cursor keeps its original view; an overlay can include later
+  visible parent effects, while copy-on-write stays at its birth ancestry.
+  Parent effects hidden by an override are omitted. Each entry retains the
+  source handle/change and an owned read-only mixed item state, including
+  absence for removals; a source change before the child existed does not
+  fabricate a historical child handle. This is visibility-relative history,
+  not an invented wall-clock order of independent commits. Transaction
+  previous/next navigation remains local to the explicitly nominated handle.
+  The change that made the built-in concepts (ENG-80) is not among selected
+  property histories, and a slot never held adds none.
 
 ### Tests another repository runs
 
@@ -875,11 +904,20 @@ in all of them while retaining readable stale views (ENG-32, ENG-38).
   state.
 - ENG-35: making a child and closing a handle each publish one state and pass
   the journal once, and leave every version as it was. Closing again
-  publishes nothing. Making the root publishes the root with the built-ins,
-  and the root's journal then holds the root's record and the creation of
-  the built-ins before anything else (ENG-80).
+  publishes nothing. Root creation is unnumbered; its ordinary bootstrap
+  commits as root change 1 and records the built-ins before any changing
+  caller transaction. The first root receipt is withheld until bootstrap
+  completes (ENG-80).
+  A child request during an open parent transaction refuses by the named
+  transaction-open state reason before any UUID, journal or factory call.
+  Failure cuts around child preparation/adoption preserve the parent's child
+  list and next ordinal together and expose no unadopted physical child.
 - ENG-80: a replay makes the built-ins from the records and from nothing
   else: applying records that lack one built-in gives a database without it.
+  Verify ready root change 1, first changing root caller commit 2, no-op
+  number stability, and child local 0/first change 1. Replay must neither
+  regenerate a builtin from the current manifest nor add a compatibility
+  marker or duplicate bootstrap.
 - ENG-87 and ENG-88: round-trip a root with no direct parents and a child
   with one, including a root whose handle UUID equals its database UUID.
   A child's one direct parent remains distinct from a full captured version
@@ -1026,7 +1064,10 @@ undoing what is built first.
   length; no engine acceptance check requires tail trimming. The future
   constraints are kept in
   [Deferred storage features](../../dev-docs/DEFERRED_STORAGE_FEATURES.md).
-  This defers neither multi-segment transactions nor publication-time sealing.
+  Multi-segment transactions and normal publication remain required. Native
+  sealing/protection and power-loss qualification are later Shared/provider
+  gates, not Memory completion criteria; Engine preserves their integration
+  boundary without claiming a successful native seal on heap storage.
 - **Multiple-parent handle inheritance:** ENG-88. Direct parents have a list
   representation now, but the first build supports only roots and children
   with one direct parent. Multiple-parent read, query and merge precedence
@@ -1086,32 +1127,20 @@ Decisions that go with them, to be made then:
      source of UUIDs answers for the rest. A source that can repeat, such as
      a counting source that starts again, must then be started past what
      every unit of the database holds.
-2. **Whether a merge is checked.** This is an open decision of gyldan-core,
-   seen from here. The writes a merge makes in the parent are either applied
-   as they are, or checked against the parent's schema as a direct write is
-   (ENG-50). Applied as they are, a merge can leave the parent in a state a
-   direct write would be refused: two concepts of one name, or two
-   definitions under one name. Checked, a merge can be refused, and it must
-   be said whether it is then refused whole.
-3. **Creation order across handles** (ENG-44, ENG-112). This is an open
-   decision of gyldan-core (where a listing puts instances of a child and of
-   its parents), seen from here. Two things are open:
-   - where a listing puts the instances of a handle's parents. Either it
-     takes the handles in turn: the handle's own instances, then each
-     parent's up the chain, with an instance that a child and its parent
-     both hold after a merge yielded once, at the child's place. Or it
-     follows one order of creation across the handles;
-   - which place an instance takes that a merge creates in the parent.
-     Either the place it had in the child, so that it can stand before
-     instances the parent created later; that needs places to be handed out
-     across units whose writers commit at the same time (ENG-42), though
-     they share no counter of changes (ENG-130). Or the next places in the
-     parent, in the order the instances had in the child.
-4. **Whether the engine holds a reference to the definition's target
-   concept** (ENG-55, CORE-89). This is an open decision of gyldan-core,
-   seen from here. Either a
-   write of a reference to an instance that is not of the target concept, or
-   of a concept that extends it, is refused by the engine with a value
-   error. Or the engine checks only that the instance can be seen, and the
-   target concept is checked by the layer above, where objects are made from
-   concepts (gyldan-python).
+2. **Resolved: strict merge validation.** Validate the complete prospective
+   parent result against its visible schema, including compatible dependencies
+   carried by the selected merge. An incompatible schema or invalid ordinary
+   write refuses the whole merge without parent/child partial effects. Ordinary
+   selected child values still overwrite parent values under CORE-106;
+   migration-aware reconciliation remains deferred.
+3. **Resolved: layer-local creation presentation** (ENG-44, ENG-112). Show
+   child-local committed creations, then nearest-to-farthest ancestors, then
+   pending creations, with nearest-layer UUID deduplication. Merged new
+   identities append to the parent's local sequence in relative child order.
+   No global creation counter or preserved absolute cross-unit position is
+   required. Query-result ordering beyond its listing contract remains a
+   separate question.
+4. **Resolved: Engine enforces reference targets** (ENG-55, CORE-89). Accept
+   the target concept and all its transitive descendants; refuse unrelated
+   concepts by value error. This check belongs to Engine, including merge
+   validation, rather than only an upper language layer.

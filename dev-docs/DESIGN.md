@@ -1,6 +1,6 @@
 # gyldan-engine design
 
-Status: 16 November 2026. Reconciled against the current
+Status: 17 November 2026. Reconciled against the current
 [requirements](REQUIREMENTS.md). This is a documentation design, not an
 implementation or a report of passing runtime tests. Requirements govern;
 proposed type names and local layouts below do not amend them.
@@ -14,9 +14,9 @@ Engine knows no files, processes, clocks, operating-system locks, Python
 objects or YIDL. Shared owns recovery and file coordination; memory supplies
 heap-backed collaborators.
 
-This task changes only this DESIGN.md. Requirements and dependencies are
-reference-only; source, build, infrastructure and workspace changes are
-outside the task. An eventual implementation needs its own authorized scope.
+The accepted [Engine/Memory decisions](ENGINE_MEMORY_DECISIONS.md) and
+[implementation plan](ENGINE_MEMORY_IMPLEMENTATION_PLAN.md) govern the current
+work. This document does not claim implementation or platform acceptance.
 See the [shared brief](../../dev-docs/DESIGN_BRIEF.md) and
 [dependency contracts](../../dev-docs/DEPENDENCY_CONTRACTS.md).
 
@@ -178,8 +178,10 @@ Individually fitting allocations can roll through any number of same-capacity
 segments in one transaction. Automatic larger segments for oversized objects
 and all sealed unused-tail trimming are deferred under
 [Deferred storage features](../../dev-docs/DEFERRED_STORAGE_FEATURES.md).
-Sealed files retain their original physical length. Neither deferral removes
-publication-time sealing, deterministic replay or retained-read guarantees.
+Sealed files retain their original physical length. Deterministic replay,
+multi-segment publication and retained-read guarantees remain first-build
+requirements. Native sealing/protection qualification belongs to Shared and
+its providers; Memory validates ordinary heap publication and compatible hooks.
 
 ### Ordered keys
 
@@ -504,14 +506,30 @@ Later requests with that name return it; another name is a key error. Do not
 invent a factory-default root label or a lookup-only first request. Root
 creation is an unnumbered lifecycle operation, followed by the ordinary
 recorded bootstrap transaction. Its built-ins use core's fixed identities.
-Replay creates only the built-ins its records contain. The bootstrap
-transaction's local change number remains core's open decision.
+The bootstrap commits as root change 1, and the first root request returns
+only after it completes. The initial ready root reports local change 1; the
+first changing caller transaction takes 2, while a no-op returns the current
+number. Replay creates only the built-ins its records contain and does not run
+a second manifest bootstrap. No extra baseline compatibility/version marker
+is required. This supersedes the earlier direct, unjournalled change-0
+alternative; Core's bootstrap numbering is resolved.
 
 Root creation, child creation and closing each have their own recorded
 transaction identity but no numbered model change (ENG-35). Child creation
 records in the parent's unit. The assembly supplies the child UUID and
 prepares the child before exposing the committed parent lifecycle state.
 Shared owns its dual-lock and durable-child-journal protocol.
+A child inherits built-ins through its captured ancestry and performs no
+separate bootstrap. Its local number starts at 0 and its first changing
+transaction takes 1, independently of the parent's number.
+
+Child creation first rejects an open parent transaction with
+`StateError(transaction_open)`, before drawing a UUID, starting journal work,
+calling a unit factory or changing storage. The parent's unnumbered lifecycle
+candidate installs the adoption entry, ordered child list and next-child
+ordinal atomically in its root. Prepared physical child resources remain
+private until this adoption commits. Factory registries and Catalog inventory
+are not authoritative child lists and cannot expose orphan units.
 
 Handle ancestry is a list in memory, stored metadata and lifecycle records:
 empty for a root and one direct-parent UUID for a first-build child. It is
@@ -531,8 +549,8 @@ no committed label. Closed marks persist; closing an already closed handle is
 a no-op, and closing with an active transaction refuses. Closed handles remain
 readable but permit no new child, transaction or merge in either direction.
 Fixed handles exclude pending changes and refuse all mutations/transactions.
-Child creation during a parent's active transaction remains an explicit core
-decision.
+Child creation during a parent's active transaction is refused as specified
+above; that first-build policy is resolved.
 
 Fixing at a local change must find that change. A supplied full version must
 name the exact ancestor chain and existing changes. Additional base-consistency
@@ -548,20 +566,25 @@ has no last committed change. Selected-property histories deduplicate local
 changes, omit the bootstrap transaction, and respect captured ancestor cutoffs.
 A parent change retains its parent's UUID and local number.
 
-The cross-layer order for last/previous/history is unresolved in CORE-36/37
-and ENG-122. This design does not impose ancestor-first order. Likewise,
-ENG-44/112 and core's listing/merge creation-order decision govern cross-layer
-presentation. Preserve each layer's order and all recorded provenance; defer
-a universal merge/presentation algorithm until that contract is settled.
+Item history follows recorded visibility through the nominated handle. Use
+all intervening transaction bases to place inherited effects between local
+changes, retaining source handle/change and an owned mixed item snapshot.
+Overlay history includes applicable later parent effects; copy-on-write is
+bounded by birth ancestry. Omit parent effects hidden by overrides. A source
+event before a child's birth uses an ancestor-backed item projection, not a
+fictional Handle.at version. Separate previous/next transaction navigation
+stays local to the nominated handle. No global clock is introduced.
 
 ### Queries
 
 A listing includes instances of the requested concept and its derived
 concepts, concept by concept in concept-list order. Within the specified
 layer order it preserves instance creation order, deduplicating identities
-held by child and parent. Pending creations follow committed ones. Cross-layer
-placement and whether a query promises listing order remain open; no global
-creation clock is invented.
+held by child and parent. Within a concept, list child-local committed creations
+first, then nearest-to-farthest ancestors, then pending creations. An inherited
+override does not move the instance. New identities merged into the parent
+append in relative child order. Whether every query promises listing order is
+separate; there is no global creation clock.
 
 At query start capture one immutable view. The Python wrapper may flush its
 dirty objects before making that call; engine owns no Python buffering.
@@ -616,10 +639,13 @@ ENG-91 and CORE-104/105, preserving identities and the required creation
 order. An instance brought only to own a selected merged value receives those
 selected values; a newly needed concept or reference target receives the slots
 its child unit holds. A visited-identity worklist avoids repeating dependency
-creation when references form a cycle. How to carry a newly added definition
-to an already-visible concept,
-and whether merge writes undergo schema checks, remain core's explicit open
-decisions. Do not convert those into a generic conflict policy.
+creation when references form a cycle. Validate the complete prospective parent
+result against its destination schema and refuse the whole merge on an
+incompatibility, including absent required schema dependencies. How to select
+additional definitions for an already-visible concept remains a separate
+closure detail; it cannot license an invalid merge. Migration-aware repair is
+deferred. Ordinary value overwrite is preserved rather than converted into
+conflict detection.
 
 The parent journal starts with the merge record, not a transaction-begin
 record, followed by resolved ordinary creations/writes/removals and the commit
@@ -665,17 +691,17 @@ and oracle algorithms independent.
 | ENG-39 | Pause rebuild replay: current reads/transactions unavailable, final publication exposes final number, older immutable snapshots stay readable. |
 | ENG-40, ENG-41, ENG-43 | Slot layout: append-only histories and prefix locality; repeated names/UUIDs intern once; reads never intern. |
 | ENG-42, ENG-45, ENG-130, ENG-131, ENG-132, ENG-133 | Unit/view isolation: overlay and COW parent changes, independent numbers, full recorded bases, fixed states before/after first child change. |
-| ENG-44, ENG-112, ENG-122 | Preserve required local/concept order and ancestor provenance; fixtures for cross-layer order and rollback-consumed creation places remain gated by the decisions below. |
+| ENG-44, ENG-112, ENG-122 | Child/ancestor/pending creation presentation, append-on-merge placement, captured visibility-relative item history, qualified provenance and rollback-consumed private presentation places. |
 | ENG-46 | Store properties: own-layer-only values/history, pending changes, no child inheritance or merge. |
 | ENG-47, ENG-48 | Slot reads/removal: tombstone masks ancestors, earlier value retained, absent remove refuses; one-property read does not gather other properties. |
-| ENG-50, ENG-53, ENG-54, ENG-55, ENG-56 | Validation: pending schema, missing definitions/types, unknown type, empty names, visible/null references, valid target subclasses, no default/required application; target restriction remains open. |
+| ENG-50, ENG-53, ENG-54, ENG-55, ENG-56 | Validation: pending schema, missing definitions/types, unknown type, empty names, visible/null references, enforced target concept and transitive subclasses, unrelated-target refusal, no default/required application. |
 | ENG-51, ENG-52 | Deferred migration checks/evaluator; first-build schema edits do not scan old instances. |
 | ENG-60, ENG-65, ENG-67, and QRY-10 to QRY-15 of gyldan-query (moved from ENG-61, ENG-64, ENG-66, ENG-68) | Queries: inheritance/deduplication, once-only preparation, exact mixed numbers, whole-tree refusal, missing/negation/entries, stable cursor and every range type/bound. |
 | ENG-69 | Direct result wrapping: actual derived concept, owned deduplicated descriptor graph, complete metadata before each result, recursive types and cold/stale class caches; no per-result identity/schema calls or eager property gathering; pending matching and starting-schema classes remain distinct, with canonical object-handle rules preserved. |
 | ENG-62, ENG-63 | Deferred indexes; first-build scans remain the only query path. Their search is gyldan-query's (QRY-20 to QRY-25). |
 | ENG-70, ENG-71, ENG-72, ENG-73 | Counting tests grow history/prior writes separately; bounded-chunk boundaries, reused resolution facts and parent publication during child transaction. |
 | ENG-75, ENG-76, ENG-77, ENG-78, ENG-79 | Independent per-handle transactions, complete captured views, read-your-writes for every read form, every state refusal and unchanged transaction after rejected write. |
-| ENG-80, ENG-81, ENG-82, ENG-83, ENG-84, ENG-85, ENG-86 | Bootstrap replay, first-root naming, stable child labels, fixed-version validation, close semantics and visible-instance checks; unresolved bootstrap/child-during-transaction choices stay explicit. |
+| ENG-80, ENG-81, ENG-82, ENG-83, ENG-84, ENG-85, ENG-86 | Ordinary bootstrap capture/replay at root change 1, ready-root receipt, first changing root caller change 2, child local 0/first change 1, first-root naming, stable child labels, atomic child adoption/list/ordinal, early transaction-open child refusal without source/journal/factory effects, fixed-version validation, close semantics and visible-instance checks. |
 | ENG-87, ENG-88 | Root/child identity and ancestry lists: root/database UUID equality, empty/singleton list, foreign/self/cyclic/unsupported parents, separate full versions and concept inheritance. |
 | ENG-90, ENG-91, ENG-92, ENG-93, ENG-94, ENG-95 | Merge: overwrites/removals/dependency creation, child unchanged, all named refusals, repeated no-op, parent-only numbering and resolved replay records. |
 | ENG-100, ENG-101, ENG-102, ENG-103, ENG-104, ENG-105, ENG-106 | Ordinary schema records: inheritance traversal/cycles/descendant conflicts, shared definition deduplication, unique names, metadata type/default checks and historical schema visibility. |
@@ -744,22 +770,25 @@ change requirements or dependencies.
   Confirm that representation against generations' roots and shared's
   readiness checks; this is a provider proof, not an established contradiction
   or permission to add a synthetic child transaction.
-- **Cross-layer presentation:** engine open decision 3 and core's history and
-  listing decisions govern ancestor/local order, merge-created placement and
-  last/previous history. Preserve all provenance without selecting an
-  ancestor-first policy or a global clock.
+- **Cross-layer presentation:** apply the agreed child/ancestor/pending creation
+  order and append-on-merge placement. Item history follows captured visibility
+  and retains provenance/mixed states; transaction navigation stays local.
+  These decisions do not introduce a global clock.
 - **Unseen-unit UUID collisions:** engine open decision 1 needs an assembly/
   source agreement. Per-handle visibility checks alone cannot prove database-wide
   uniqueness under concurrent sibling creation.
-- **Schema/merge choices:** target-concept enforcement, property attachment
-  name consistency, carrying new definitions into visible concepts and merge
-  schema validation remain the named core/engine decisions. Ordinary merge
-  overwrite behavior is already settled and must not be replaced by conflict
-  detection.
-- **Lifecycle choices:** bootstrap numbering, creating a child during a parent
-  transaction, permitted arbitrary full versions and public threading rules
+- **Schema/merge choices:** property attachment name consistency and selection
+  of newly added definitions for visible concepts remain separate details.
+  Strict whole-merge validation and transitive reference-target enforcement are
+  settled. Preserve ordinary child-wins value overwrite and defer migration
+  repair; an invalid destination result never becomes an accepted merge.
+- **Lifecycle choices:** permitted arbitrary full versions and public threading rules
   remain core decisions. Root naming, direct-parent list shape and closed-child
-  merge refusal are already requirements.
+  merge refusal are already requirements. Bootstrap numbering is settled:
+  recorded root change 1, first changing root caller 2, child initial 0/first 1.
+  Child creation during an open parent transaction is also settled: refuse
+  before source/journal/factory/storage effects; publish adoption/list/ordinal
+  atomically only after successful preparation.
 - **Generated value fixtures:** core's codec must preserve ENG-114's text bytes
   and float content while meeting CORE-75/76's deterministic schema encoding.
   Engine uses those fixtures and does not introduce a second codec, reject
