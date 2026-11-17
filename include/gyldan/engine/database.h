@@ -1266,7 +1266,8 @@ template <class Factory> class BasicDatabase {
             core::Handle at(const core::Version &view) const override {
                 session_->check();
                 if (fixed_ || endpoint_->transaction) {
-                    const auto frontier = fixed_ ? *fixed_ : endpoint_->transaction->logical->base_view();
+                    const auto frontier =
+                        fixed_ ? *fixed_ : endpoint_->transaction->logical->base_view();
                     if (view.layers().size() != frontier.layers().size()) {
                         throw core::KeyError(core::KeyFault::unknown_change);
                     }
@@ -1295,18 +1296,25 @@ template <class Factory> class BasicDatabase {
                 }
                 return session_->handle(unit_, current());
             }
+
             core::Handle ancestor(const core::Uuid &identity) const override {
                 const auto view = current();
-                const auto from = std::ranges::find_if(view.layers(), [&](const auto &layer) { return layer.handle == identity; });
-                if (from == view.layers().end()) { throw core::KeyError(core::KeyFault::unknown_change); }
-                if (from == view.layers().begin()) { return session_->handle(unit_, view); }
+                const auto from = std::ranges::find_if(
+                    view.layers(), [&](const auto &layer) { return layer.handle == identity; });
+                if (from == view.layers().end()) {
+                    throw core::KeyError(core::KeyFault::unknown_change);
+                }
+                if (from == view.layers().begin()) {
+                    return session_->handle(unit_, view);
+                }
                 std::shared_ptr<Unit> selected;
                 {
                     std::lock_guard lock(session_->database->metadata);
                     selected = session_->database->units.at(identity);
                 }
                 std::vector<Layer> suffix(from, view.layers().end());
-                return session_->handle(std::move(selected), View(std::move(suffix), view.database_identity()));
+                return session_->handle(std::move(selected),
+                                        View(std::move(suffix), view.database_identity()));
             }
 
             core::Handle create_handle(core::HandleMode mode) override {

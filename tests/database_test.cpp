@@ -97,11 +97,13 @@ void snapshots_retain_pending_state_and_report_selected_changes() {
     const auto newer_parent = root.commit();
     std::vector<core::LayerChange> newer(cutoff.layers().begin(), cutoff.layers().end());
     newer.back().change = newer_parent;
-    refuses<core::KeyError>(core::KeyFault::unknown_change, [&] { child.at(core::Version(newer)); });
+    refuses<core::KeyError>(core::KeyFault::unknown_change,
+                            [&] { child.at(core::Version(newer)); });
     const auto ancestor = child.ancestor(root.uuid());
     require(ancestor.get(fixture.instance, "payload") == integer(3),
             "ancestor capture escaped the transaction's parent frontier");
-    refuses<core::KeyError>(core::KeyFault::unknown_change, [&] { child.ancestor(fixture.concept_id); });
+    refuses<core::KeyError>(core::KeyFault::unknown_change,
+                            [&] { child.ancestor(fixture.concept_id); });
     child.rollback();
     require(root.closure() == core::ClosureState::open, "live handle reported closed");
     auto alias = root;
