@@ -54,7 +54,7 @@ builder, record application, commit, and handles/history/merge. All model
 algorithms are templates, with no platform sections.
 
 - Conditions are evaluated, and later indexes searched, by [gyldan-query](../../gyldan-query/dev-docs/DESIGN.md).
-  Engine turns core's condition into gyldan-query's, supplies the values of
+  Engine directly consumes the Query-owned condition exposed by Core, supplies the values of
   one view, and checks what needs the schema (ENG-65); gyldan-query owns what
   a condition means (QRY-10 to QRY-15).
 
@@ -570,8 +570,9 @@ validate the entire tree: concept and property existence/type, ordered bounds,
 reference-range refusal and empty property names. A malformed leaf anywhere
 refuses the whole query.
 
-Translate core's tree into gyldan-query's condition once per query, and
-evaluate it with gyldan-query against each candidate's stored values: what
+Use the Query-owned tree received through Core directly; do not translate
+it into a second AST. Prepare schema/slot access once per query, then
+evaluate with Query against each candidate's stored values: what
 all/any/not, the looks, missing values, numbers and ranges mean is designed
 there (QRY-10 to QRY-15). Engine supplies the values of the captured view,
 including the keyed entries an any-entry look reads.
