@@ -1,7 +1,23 @@
 # Engine validation
 
-17 November 2026. Validation of the first Engine implementation with Memory
+17 November 2026. See the current [testing checkpoint](TESTING_CHECKPOINT.md).
+Validation of the first Engine implementation with Memory
 as its heap driver. No GitHub Actions run or check is part of this work.
+
+## Working post-alpha checkpoint
+
+The corrected checkpoint passes **52/52** complete local MSVC Release tests
+(23.23 s), **4/4** source/installed-package consumers (39.43 s), and the
+provider/journal focus under GCC Release (**2/2**, 3.43 s). The provider's
+16 regression groups also pass MSVC Debug (49.12 s) and Release (3.93 s).
+This includes unit-local known-staging rollback, one end acknowledgment,
+same-session retry, stopped-writer recovery under authority, independent
+writers and diagnostic context. Power-off recovery/rebuild is not a gate.
+
+The original `gyldan-alpha-0.0.0` tag is preserved as a development snapshot.
+Use the later working checkpoint commits for Engine/Memory testing. The
+cross-platform rerun for that correction is separate from the older archived
+runs below; those older runs do not qualify the revised same-session policy.
 
 ## Implementation exercised
 
@@ -65,6 +81,7 @@ durability, sealing, file recovery and multiprocess qualification belong to
 Shared and its providers. Query indexes, migrations, reclamation,
 multiple-parent handles and automatic larger segments remain deferred under
 the requirements. Known noncommitted staging-I/O now follows the human's
-base-visible rollback and sticky end-error rule, separately from commit-I/O
-uncertainty. Same-session native writer replacement remains a separate policy;
-the supplied Memory journals do not generate native I/O failures.
+base-visible rollback and one end-error acknowledgment, separately from
+commit-I/O uncertainty. Same-session retry uses internal stopped-writer recovery;
+the supplied Memory journals do not generate native I/O failures. Native
+power-off recovery/rebuild qualification is outside this testing checkpoint.

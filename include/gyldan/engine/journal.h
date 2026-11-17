@@ -30,11 +30,25 @@ struct JournalResult {
 class JournalError : public std::runtime_error {
     JournalPhase phase_;
     JournalResult result_;
+    std::optional<core::Uuid> handle_;
+    std::optional<core::Uuid> attempt_;
 public:
-    JournalError(JournalPhase phase, JournalResult result)
-        : std::runtime_error("journal operation failed"), phase_(phase), result_(std::move(result)) {}
+    JournalError(JournalPhase phase, JournalResult result,
+                 std::optional<core::Uuid> handle = std::nullopt,
+                 std::optional<core::Uuid> attempt = std::nullopt)
+        : std::runtime_error("journal operation failed"), phase_(phase), result_(std::move(result)),
+          handle_(handle), attempt_(attempt) {}
     JournalPhase phase() const noexcept { return phase_; }
     const JournalResult& result() const noexcept { return result_; }
+    std::optional<core::Uuid> handle_uuid() const noexcept { return handle_; }
+    std::optional<core::Uuid> attempt_uuid() const noexcept { return attempt_; }
+    bool known_noncommit() const noexcept { return result_.durability == Durability::refused; }
+    // Attach the authoritative enclosing operation's diagnostic identity. This
+    // never replaces the original failure phase, outcome, cause, or cleanup.
+    void set_context(core::Uuid handle, core::Uuid attempt) noexcept {
+        handle_ = handle;
+        attempt_ = attempt;
+    }
 };
 
 class JournalMark : public base::TypedNumber<JournalMark, std::uint64_t> {

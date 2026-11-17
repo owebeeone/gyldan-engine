@@ -44,6 +44,9 @@ public:
 // retained fixed snapshots readable and do not perform current-readiness checks.
 // Journal.resolve(unit,attempt), when present, is the outcome authority; otherwise
 // the heap implementation uses evidence retained by this database owner.
+// Journal.recover_after_staging_failure(unit,oldAttempt), when supplied, replaces
+// a stopped known-noncommitted writer under the newly acquired storage proof,
+// before a new attempt UUID is drawn. A refused repair can be retried in-session.
 template<class Factory> class BasicDatabase {
 public:
     using Storage = typename Factory::Storage;
@@ -336,7 +339,8 @@ private:
             }
             template<class Function> decltype(auto) run(Function&& function) {
                 try { return std::forward<Function>(function)(); }
-                catch (const JournalError& error) {
+                catch (JournalError& error) {
+                    error.set_context(owner, attempt);
                     result = error.result(); failure();
                     if (known_staging_io(error)) { session.schedule_repair(owner, attempt, affected); }
                     throw;
@@ -389,7 +393,8 @@ private:
             const auto found = repairs.find(unit);
             if (found == repairs.end() || !found->second.attempt) { return; }
             if constexpr (requires { journal.recover_after_staging_failure(unit, *found->second.attempt); }) {
-                journal.recover_after_staging_failure(unit, *found->second.attempt);
+                try { journal.recover_after_staging_failure(unit, *found->second.attempt); }
+                catch (JournalError& error) { error.set_context(unit, *found->second.attempt); throw; }
             }
             found->second.attempt.reset(); found->second.unit.reset();
         }
@@ -520,7 +525,7 @@ private:
         }
         static void observe(Attempt& recording, const core::CommitBody& body, core::Uuid unit, core::Uuid attempt, JournalResult& result) {
             try { result = recording.make_durable(body); }
-            catch (const JournalError& error) { result = error.result(); throw; }
+            catch (JournalError& error) { error.set_context(unit, attempt); result = error.result(); throw; }
             require_durable(result, unit, attempt);
         }
         void publication_failed(const std::shared_ptr<Unit>& unit, core::Uuid attempt, std::optional<core::ChangeNumber> change,
@@ -547,10 +552,11 @@ private:
                 auto open = std::make_unique<Open>(std::move(writer), std::move(logical), prior);
                 { std::lock_guard lock(database->metadata); unit->writer_open = true; }
                 endpoint->transaction = std::move(open);
-            } catch (const JournalError& error) {
+            } catch (JournalError& error) {
+                if (attempted) { error.set_context(unit->id, *attempted); }
                 if (writer) { writer->abort(); }
                 if (attempted) { outcome(unit->id, *attempted, error.result().durability == Durability::unknown ? core::TransactionOutcome::unknown() : core::TransactionOutcome::not_committed()); }
-                if (attempted && known_staging_io(error)) { rollback_only(unit, endpoint, *attempted); }
+                if (attempted && known_staging_io(error)) { schedule_repair(unit->id, *attempted, unit); }
                 else { journal_failure(error, attempted); }
                 throw;
             } catch (...) { if (attempted) { outcome(unit->id, *attempted, core::TransactionOutcome::not_committed()); } if (writer) { writer->abort(); } throw; }
@@ -576,7 +582,7 @@ private:
                 record_metadata(*database, *open.writer, unit, *publication);
                 auto published = open.writer->commit([&] {
                     try { durable = logical.make_durable(prepared); }
-                    catch (const JournalError& error) { durable = error.result(); throw; }
+                    catch (JournalError& error) { error.set_context(unit->id, logical.attempt_id()); durable = error.result(); throw; }
                     require_durable(durable, unit->id, logical.attempt_id());
                 });
                 publication->storage = std::move(published);
@@ -586,7 +592,8 @@ private:
                 const auto error = std::current_exception();
                 bool rollback_visible = false;
                 try { std::rethrow_exception(error); }
-                catch (const JournalError& failed) {
+                catch (JournalError& failed) {
+                    failed.set_context(unit->id, logical.attempt_id());
                     rollback_visible = failed.phase() == JournalPhase::staging && failed.result().failure == JournalFailure::io && failed.result().durability == Durability::refused;
                 } catch (...) {}
                 outcome(unit->id, logical.attempt_id(), durable.durability == Durability::unknown ? core::TransactionOutcome::unknown()
@@ -630,17 +637,20 @@ private:
                 if (unit_->closed) { throw core::StateError(core::StateFault::closed_handle); }
             }
             Txn& transaction() {
-                writable(); if (!endpoint_->transaction) { throw core::StateError(core::StateFault::no_transaction); }
+                writable(); if (endpoint_->rollback_error) { std::rethrow_exception(endpoint_->rollback_error); }
+                if (!endpoint_->transaction) { throw core::StateError(core::StateFault::no_transaction); }
                 return *endpoint_->transaction->logical;
             }
             template<class Function> decltype(auto) mutate(Function&& function) {
                 auto& txn = transaction(); session_->prepare_failure_views();
                 try { return std::forward<Function>(function)(txn); }
-                catch (const JournalError& error) {
+                catch (JournalError& error) {
+                    error.set_context(unit_->id, txn.attempt_id());
                     if (error.result().failure == JournalFailure::io || error.result().durability == Durability::unknown) {
                         const auto attempt = txn.attempt_id();
                         session_->outcome(unit_->id, attempt, error.result().durability == Durability::unknown ? core::TransactionOutcome::unknown() : core::TransactionOutcome::not_committed());
-                        session_->journal_failure(error, attempt);
+                        if (Session::known_staging_io(error)) { session_->rollback_only(unit_, endpoint_, attempt); }
+                        else { session_->journal_failure(error, attempt); }
                     }
                     throw;
                 }
@@ -715,14 +725,14 @@ private:
                 std::vector<core::Handle> result; for (const auto& child : children) { result.push_back(session_->handle(child)); } return result;
             }
             void close() override { lifecycle([&] { session_->close_unit(unit_, endpoint_); }); }
-            core::InTransaction in_transaction() const override { session_->check(); return !fixed_ && endpoint_->transaction ? core::InTransaction::open : core::InTransaction::none; }
+            core::InTransaction in_transaction() const override { session_->check(); return !fixed_ && (endpoint_->transaction || endpoint_->rollback_error) ? core::InTransaction::open : core::InTransaction::none; }
             void start_transaction() override { writable(); session_->start(unit_, endpoint_); }
             core::ChangeNumber commit() override {
-                session_->check(); if (!fixed_ && session_->staging_error) { std::rethrow_exception(session_->staging_error); }
+                session_->check(); if (!fixed_) { session_->acknowledge(unit_, endpoint_); }
                 writable(); return session_->commit(unit_, endpoint_);
             }
             void rollback() override {
-                session_->check(); if (!fixed_ && session_->staging_error) { std::rethrow_exception(session_->staging_error); }
+                session_->check(); if (!fixed_) { session_->acknowledge(unit_, endpoint_); }
                 writable(); if (!endpoint_->transaction) { throw core::StateError(core::StateFault::no_transaction); }
                 endpoint_->transaction->logical->rollback(); session_->release(unit_, endpoint_, true);
             }
@@ -810,10 +820,11 @@ private:
             return core::Handle(std::make_shared<Handle>(this->shared_from_this(), std::move(unit), std::move(fixed)));
         }
         void bootstrap_unit(const std::shared_ptr<Unit>& unit) {
+            auto writer = begin_writer(unit); recover_if_needed(unit->id);
             LifecycleAttempt attempt(*this, unit->id, unit, core::ChangeNumber::first(), true);
             attempt.run([&] {
             const auto attempt_id = attempt.attempt; auto& durable = attempt.result;
-            auto writer = unit->storage.begin(); auto recording = journal.begin(unit->id, attempt_id);
+            auto recording = journal.begin(unit->id, attempt_id);
             const core::Version base({{unit->id, core::ChangeNumber::before_first()}});
             std::vector<core::Record> records{core::Records::begin(unit->id, base)};
             std::vector<core::ReplayDecision> decisions; std::vector<core::Uuid> identities;
@@ -871,12 +882,19 @@ private:
             if constexpr (requires { database->factory.check_write(); }) { database->factory.check_write(); }
             const auto id = [&] { if constexpr (requires { database->factory.root_uuid(); }) { return database->factory.root_uuid(); } else { return database->logical; } }();
             { std::lock_guard source_lock(database->sources); database->drawn.insert(id); }
+            std::shared_ptr<Unit> retry_unit;
+            PrivateWriter retry_writer;
+            if (const auto repair = repairs.find(id); repair != repairs.end() && repair->second.attempt) {
+                retry_unit = repair->second.unit;
+                if (!retry_unit) { throw core::StateError(core::StateFault::rebuilding); }
+                retry_writer.writer = begin_writer(retry_unit); recover_if_needed(id);
+            }
             LifecycleAttempt attempt(*this, id, {}, std::nullopt, true);
             auto unit = attempt.run([&] {
             const auto attempt_id = attempt.attempt; auto& durable = attempt.result;
-            auto unit = std::make_shared<Unit>(id, make_storage(*database, {id, {}, core::HandleMode::overlay, std::string(name), {}}), std::string(name));
+            auto unit = retry_unit ? retry_unit : std::make_shared<Unit>(id, make_storage(*database, {id, {}, core::HandleMode::overlay, std::string(name), {}}), std::string(name));
             attempt.affected = unit;
-            auto writer = unit->storage.begin();
+            auto writer = retry_writer.writer ? std::move(retry_writer.writer) : begin_writer(unit);
             auto recording = journal.begin(id, attempt_id); recording.add(core::Records::root(id, name));
             const auto body = core::Commits::make(std::nullopt, core::ChangeNumber::before_first(), {}, {});
             auto publication = std::make_shared<Publication>(Publication{unit->storage.latest(), core::ChangeNumber::before_first(), {}, {}, {}, attempt_id, recording.publication_bytes()});
@@ -905,7 +923,7 @@ private:
               if (parent->writer_open) { throw core::StateError(core::StateFault::transaction_open); }
               database->refresh_unlocked(parent);
               if (parent->closed) { throw core::StateError(core::StateFault::closed_handle); } }
-            auto parent_writer = parent->storage.begin();
+            auto parent_writer = begin_writer(parent); recover_if_needed(parent->id);
             const auto id = next();
             std::unique_lock lock(database->metadata);
             if (parent->closed) { throw core::StateError(core::StateFault::closed_handle); }
@@ -942,7 +960,7 @@ private:
         void close_unit(const std::shared_ptr<Unit>& unit, const std::shared_ptr<Endpoint>& endpoint) {
             check(true);
             { std::lock_guard lock(database->metadata); if (unit->writer_open || endpoint->transaction) { throw core::StateError(core::StateFault::transaction_open); } database->refresh_unlocked(unit); }
-            auto writer = unit->storage.begin(); const auto base = database->capture(unit);
+            auto writer = begin_writer(unit); recover_if_needed(unit->id); const auto base = database->capture(unit);
             LifecycleAttempt attempt(*this, unit->id, unit, std::nullopt, false);
             attempt.run([&] {
             const auto attempt_id = attempt.attempt; auto& durable = attempt.result;
@@ -986,13 +1004,18 @@ private:
             if (child->id < parent->id) { source_authority.writer = begin_writer(child); destination_authority.writer = begin_writer(parent); }
             else { destination_authority.writer = begin_writer(parent); source_authority.writer = begin_writer(child); }
             auto& writer = destination_authority.writer;
+            recover_if_needed(parent->id);
             const auto source = database->capture(child); const auto destination = database->capture(parent);
             { std::lock_guard lock(database->metadata); if (child->closed || parent->closed) { throw core::StateError(core::StateFault::closed_handle); } }
             const MergeReader from{source, child}, to{destination, parent};
             const auto plan = all ? merge::plan_all(from, to) : merge::plan_selected(from, to, selection);
             const auto before = destination.layers().front().change;
             if (plan.empty()) { writer->abort(); return before; }
-            const auto change = before.next(); const auto attempt_id = next(); auto recording = journal.begin(parent->id, attempt_id);
+            const auto change = before.next();
+            LifecycleAttempt attempt(*this, parent->id, parent, change, false);
+            return attempt.run([&] {
+            const auto attempt_id = attempt.attempt; auto& durable = attempt.result;
+            auto recording = journal.begin(parent->id, attempt_id);
             std::vector<core::Record> records{core::Records::merge(child->id, parent->id, source.version(), destination.version())};
             std::vector<core::ReplayDecision> decisions; std::vector<core::Uuid> creations;
             auto operation = core::OperationNumber::first();
@@ -1009,7 +1032,6 @@ private:
             publication->base.assign(destination.layers().begin() + 1, destination.layers().end());
             for (const auto& write : plan.writes) { publication->touched.push_back(write.slot); }
             prepare_publication(parent, publication);
-            JournalResult durable{Durability::refused, JournalFailure::ordinary};
             try {
                 try { recording.add_batch(records); }
                 catch (const JournalError& error) { durable = error.result(); throw; }
@@ -1020,6 +1042,7 @@ private:
                 publication->storage = writer->commit([&] { observe(recording, body, parent->id, attempt_id, durable); });
                 install(parent, publication, true); return change;
             } catch (...) { publication_failed(parent, attempt_id, change, durable); try { writer->abort(); } catch (...) {} throw; }
+            });
         }
         class Provider final : public core::StorageProvider<> {
             std::shared_ptr<Session> session_;

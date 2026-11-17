@@ -466,11 +466,13 @@ clarified human rule for a proven noncommitted staging failure restores the
 transaction-start live view and makes the original failure sticky at transaction
 end; the immediate append error is still reported. Earlier immutable captured
 views retain their snapshots. JRN-81 stops that native writer, and JRN-34/37
-prohibit using it again. The current conservative assembly withdraws writing
-capabilities; same-session writer replacement versus fresh-session recovery is
-a separate native policy decision. Do not infer that replacement is authorized
-merely from visible rollback. Normal Memory NoJournal/CaptureJournal provide
-strong non-I/O admission and do not require a physical I/O implementation.
+prohibit using it again. The human's settled rule requires a new transaction in
+the same open session: the explicit failed marker stays open until one end
+acknowledgment, then the next begin internally replaces/repairs the writer under
+normal authority before new attempt effects. Scope rollback to the failed unit;
+other units remain independent. Implicit/lifecycle failures end at their API
+boundary. Normal Memory NoJournal/CaptureJournal provide strong non-I/O admission
+and do not require a physical I/O implementation or power-off rebuild.
 
 ## Future Shared compatibility design, not a Memory native gate
 

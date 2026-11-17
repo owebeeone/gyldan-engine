@@ -65,11 +65,15 @@ are prepared before I/O so failure cleanup can move them without constructing
 a replacement model. Commit-I/O/unknown outcomes retain the separate pending
 read-state contract; they cannot promise rollback.
 
-The implementation conservatively withdraws the affected session's writing
-capabilities. Whether stopped writers may be replaced within that same session
-is a separate native policy decision, not approval inferred from visible
-rollback. Memory's supplied NoJournal/CaptureJournal do not generate native I/O
-failures, and these hooks do not constitute disk qualification by Memory.
+The affected explicit transaction becomes rollback-only until one end
+acknowledgment consumes the marker and rethrows the original error. Other units
+remain healthy. The next begin in the same open session calls the optional
+`journal.recover_after_staging_failure(unit, old_attempt)` hook under storage
+writer authority, before drawing a fresh attempt UUID. A stopped native writer
+is replaced rather than reused. Recovery refusal remains retryable without a
+new attempt. Failed BEGIN and implicit lifecycle/merge operations auto-end.
+Memory's supplied NoJournal/CaptureJournal do not generate native I/O failures;
+these hooks do not constitute power-off recovery qualification by Memory.
 
 ## Apply, replay and catch-up
 

@@ -180,7 +180,7 @@ struct RetainedFactory {
         void fail_next_begin() { faults_->begin = true; }
         void fail_next_put() { faults_->put = true; }
     };
-    struct State { std::map<core::Uuid, Storage> units; std::optional<core::Uuid> root; unsigned makes = 0; unsigned opens = 0; std::optional<core::Uuid> blocked; bool fail_make = false; bool fail_begin = false; };
+    struct State { std::map<core::Uuid, Storage> units; std::optional<core::Uuid> root; unsigned makes = 0; unsigned opens = 0; unsigned stales = 0; unsigned retired = 0; std::optional<core::Uuid> blocked; bool fail_make = false; bool fail_begin = false; };
     std::shared_ptr<State> state = std::make_shared<State>();
     Storage make(const engine::UnitDefinition& definition) const {
         ++state->makes;
@@ -194,6 +194,8 @@ struct RetainedFactory {
         return storage;
     }
     Storage open(core::Uuid id) const { ++state->opens; if (state->blocked == id) { throw std::runtime_error("unavailable selected child"); } return state->units.at(id); }
+    void mark_stale() const { ++state->stales; }
+    void retire_writing() const noexcept { ++state->retired; }
     std::optional<Storage> lookup_root(std::string_view name) const {
         if (!state->root) { return std::nullopt; }
         auto storage = open(*state->root); if (storage.latest().empty()) { return std::nullopt; }
@@ -244,6 +246,10 @@ void child_refusal_precedes_source_journal_factory_and_storage_work() {
 struct ControlledJournal {
     struct State {
         bool staging_io = false, staging_ordinary = false, confirmed_exception = false, returned_failure = false;
+        bool recovery_io = false;
+        std::map<core::Uuid, core::Uuid> stopped;
+        unsigned repairs = 0;
+        std::function<void(core::Uuid)> recovery_probe{};
         core::Uuid last_attempt;
         std::exception_ptr cause = std::make_exception_ptr(std::runtime_error("original journal cause"));
     };
@@ -252,6 +258,7 @@ struct ControlledJournal {
     struct Attempt {
         engine::CaptureJournal::Attempt actual;
         std::shared_ptr<State> state;
+        core::Uuid unit, attempt;
         engine::JournalMark before() const { return actual.before(); }
         base::Bytes publication_bytes() const { return actual.publication_bytes(); }
         void add(const core::Record& record) { add_batch(std::span<const core::Record>(&record, 1)); }
@@ -260,6 +267,7 @@ struct ControlledJournal {
                 throw engine::JournalError(engine::JournalPhase::staging, {engine::Durability::refused, engine::JournalFailure::ordinary, state->cause, {}});
             }
             if (std::exchange(state->staging_io, false)) {
+                state->stopped.insert_or_assign(unit, attempt);
                 throw engine::JournalError(engine::JournalPhase::staging, {engine::Durability::refused, engine::JournalFailure::io, state->cause, {}});
             }
             actual.add_batch(records);
@@ -276,7 +284,18 @@ struct ControlledJournal {
         }
         void rollback() noexcept { actual.rollback(); }
     };
-    Attempt begin(core::Uuid unit, core::Uuid attempt) const { state->last_attempt = attempt; return {capture.begin(unit, attempt), state}; }
+    void recover_after_staging_failure(core::Uuid unit, core::Uuid attempt) const {
+        if (state->recovery_probe) { state->recovery_probe(unit); }
+        require(state->stopped.at(unit) == attempt, "repair did not identify stopped attempt");
+        if (std::exchange(state->recovery_io, false)) {
+            throw engine::JournalError(engine::JournalPhase::staging, {engine::Durability::refused, engine::JournalFailure::io, state->cause, {}});
+        }
+        ++state->repairs; state->stopped.erase(unit);
+    }
+    Attempt begin(core::Uuid unit, core::Uuid attempt) const {
+        require(!state->stopped.contains(unit), "stopped journal reused before internal repair");
+        state->last_attempt = attempt; return {capture.begin(unit, attempt), state, unit, attempt};
+    }
 };
 void journal_failures_retain_accepted_pending_and_preserve_committed_outcomes() {
     using Database = engine::BasicDatabase<Factory>;
@@ -292,12 +311,14 @@ void journal_failures_retain_accepted_pending_and_preserve_committed_outcomes() 
     require(!root.try_get(fixture.instance, "payload") && !fixed_before_stage.try_get(fixture.instance, "payload"), "known staging I/O did not expose transaction-start base");
     refuses<core::KeyError>(core::KeyFault::unknown_instance, [&] { root.concept_of(pending_only); });
     const auto captured_result = captured_query.next(); require(captured_result && captured_result->instance_uuid() == fixture.instance, "staging rollback changed an already captured query");
-    for (const bool commit : {false, true}) {
-        try { if (commit) { root.commit(); } else { root.rollback(); } throw std::runtime_error("staging end error was forgotten"); }
-        catch (const engine::JournalError& error) { require(error.phase() == engine::JournalPhase::staging && error.result().cause == journal.state->cause, "transaction end replaced original staging failure"); }
-    }
+    require(root.in_transaction() == core::InTransaction::open, "failed transaction marker was not open");
+    refuses<core::StateError>(core::StateFault::transaction_open, [&] { root.start_transaction(); });
+    try { root.rollback(); throw std::runtime_error("staging end error was forgotten"); }
+    catch (const engine::JournalError& error) { require(error.phase() == engine::JournalPhase::staging && error.result().cause == journal.state->cause, "transaction end replaced original staging failure"); }
+    require(root.in_transaction() == core::InTransaction::none, "failed marker acknowledgement did not end transaction");
+    refuses<core::StateError>(core::StateFault::no_transaction, [&] { root.commit(); });
     require(storage->transaction_outcome(root.uuid(), failed_attempt).status() == core::TransactionStatus::not_committed, "known staging noncommit lost");
-    refuses<core::StateError>(core::StateFault::stale_after_io_failure, [&] { root.start_transaction(); });
+    root.start_transaction(); root.rollback(); require(journal.state->repairs == 1, "same-session begin did not replace stopped journal");
     auto fresh = database.open(base::CountingUuidSource{}, journal); auto live = fresh->get_handle("main");
     require(!live.try_get(fixture.instance, "payload"), "staged values were published during failure");
     live.start_transaction(); live.set(fixture.instance, "payload", core::Key::none(), integer(3));
@@ -426,10 +447,9 @@ void merge_staging_failures_are_classified_without_an_open_endpoint() {
     require(storage->transaction_outcome(root.uuid(), failed).status() == core::TransactionStatus::not_committed
         && root.version() == io_before && root.get(fixture.instance, "payload") == integer(2)
         && child.get(fixture.instance, "payload") == integer(4), "merge staging I/O lost retained state/outcome");
-    refuses<core::StateError>(core::StateFault::stale_after_io_failure, [&] { root.start_transaction(); });
-    auto fresh = database.open(base::CountingUuidSource{}, journal); auto again = fresh->get_handle("main");
-    again.children().front().merge_all_to_parent();
-    require(again.get(fixture.instance, "payload") == integer(4), "merge staging failure did not release both authorities");
+    require(root.in_transaction() == core::InTransaction::none && child.in_transaction() == core::InTransaction::none, "merge failure left phantom marker");
+    child.merge_all_to_parent();
+    require(root.get(fixture.instance, "payload") == integer(4) && journal.state->repairs == 1, "merge same-session retry did not repair/release both authorities");
 }
 void lifecycle_staging_failures_always_have_outcomes_and_retry_cleanly() {
     for (const bool io : {false, true}) {
@@ -441,22 +461,20 @@ void lifecycle_staging_failures_always_have_outcomes_and_retry_cleanly() {
         catch (const engine::JournalError& error) { require(error.result().cause == journal.state->cause, "root staging cause lost"); }
         const auto root_attempt = journal.state->last_attempt;
         require(storage->transaction_outcome(database_id, root_attempt).status() == core::TransactionStatus::not_committed, "root staging outcome absent");
-        if (io) { storage = database.open(base::CountingUuidSource{}, journal); }
         auto root = storage->get_handle("main"); const auto baseline = root.version();
         inject();
         try { root.create_handle(core::HandleMode::overlay); throw std::runtime_error("child staging refusal ignored"); }
         catch (const engine::JournalError& error) { require(error.result().cause == journal.state->cause, "child staging cause lost"); }
         const auto child_attempt = journal.state->last_attempt;
         require(storage->transaction_outcome(root.uuid(), child_attempt).status() == core::TransactionStatus::not_committed && root.version() == baseline, "child staging changed state or lost outcome");
-        if (io) { storage = database.open(base::CountingUuidSource{}, journal); root = storage->get_handle("main"); }
         auto child = root.create_handle(core::HandleMode::overlay); require(child.label() == "main.1", "failed child consumed committed ordinal");
         inject();
         try { root.close(); throw std::runtime_error("close staging refusal ignored"); }
         catch (const engine::JournalError& error) { require(error.result().cause == journal.state->cause, "close staging cause lost"); }
         const auto close_attempt = journal.state->last_attempt;
         require(storage->transaction_outcome(root.uuid(), close_attempt).status() == core::TransactionStatus::not_committed && root.version() == baseline, "close staging changed state or lost outcome");
-        if (io) { storage = database.open(base::CountingUuidSource{}, journal); root = storage->get_handle("main"); }
         root.start_transaction(); require(root.commit() == core::ChangeNumber::first(), "failed lifecycle consumed model change");
+        require(journal.state->repairs == (io ? 3u : 0u), "lifecycle retry did not repair each stopped writer in same session");
     }
 }
 void lifecycle_factory_storage_and_metadata_failures_are_known_noncommits() {
@@ -479,8 +497,60 @@ void lifecycle_factory_storage_and_metadata_failures_are_known_noncommits() {
         root.close();
     }
 }
+void known_staging_io_is_unit_local_consumed_once_and_repairs_under_authority() {
+    for (const bool end_with_commit : {false, true}) {
+        RetainedFactory factory; CountedSource source; ControlledJournal journal;
+        engine::BasicDatabase<RetainedFactory> database(database_id, factory);
+        auto storage = database.open(source, journal); auto root = storage->get_handle("main"); const auto fixture = populate(root);
+        auto child = root.create_handle(core::HandleMode::overlay);
+        journal.state->recovery_probe = [factory](core::Uuid unit) {
+            try { auto writer = factory.state->units.at(unit).begin(); writer->abort(); }
+            catch (const generations::HeapLockRefused&) { return; }
+            catch (const generations::InvalidUse& error) {
+                if (error.fault() == generations::UsageFault::commit_already_open || error.fault() == generations::UsageFault::commit_still_open) { return; }
+                throw;
+            }
+            throw std::runtime_error("journal repair occurred without the selected storage authority");
+        };
+        child.start_transaction(); child.set_store("independent", core::Key::none(), integer(9));
+        root.start_transaction(); root.set(fixture.instance, "payload", core::Key::none(), integer(1));
+        const auto pending_only = root.create_instance(fixture.concept_id, ""); const auto failed = journal.state->last_attempt;
+        journal.state->staging_io = true;
+        try { root.set(fixture.instance, "payload", core::Key::none(), integer(2)); throw std::runtime_error("staging failure not raised"); }
+        catch (const engine::JournalError& error) {
+            require(error.handle_uuid() == root.uuid() && error.attempt_uuid() == failed && error.known_noncommit(), "staging diagnostic lost unit/attempt/proven rollback");
+        }
+        require(root.in_transaction() == core::InTransaction::open && !root.try_get(fixture.instance, "payload"), "failed unit did not restore base/open rollback marker");
+        refuses<core::KeyError>(core::KeyFault::unknown_instance, [&] { root.concept_of(pending_only); });
+        const auto calls = *source.calls;
+        refuses<core::StateError>(core::StateFault::transaction_open, [&] { root.start_transaction(); });
+        try { root.set_store("blocked", core::Key::none(), integer(1)); throw std::runtime_error("rollback-only mutation accepted"); }
+        catch (const engine::JournalError&) {}
+        require(*source.calls == calls && child.in_transaction() == core::InTransaction::open && child.try_get_store("independent") == integer(9), "failed unit damaged another transaction/source");
+        child.commit(); require(child.try_get_store("independent") == integer(9), "independent transaction could not commit");
+        try { if (end_with_commit) { root.commit(); } else { root.rollback(); } throw std::runtime_error("failure acknowledgement was forgotten"); }
+        catch (const engine::JournalError& error) { require(error.result().cause == journal.state->cause && error.attempt_uuid() == failed, "end replaced original staging cause/context"); }
+        require(root.in_transaction() == core::InTransaction::none, "acknowledged marker remained open");
+        refuses<core::StateError>(core::StateFault::no_transaction, [&] { root.rollback(); });
+        const auto before_recovery = *source.calls; journal.state->recovery_io = true;
+        try { root.start_transaction(); throw std::runtime_error("writer recovery refusal ignored"); }
+        catch (const engine::JournalError& error) { require(error.attempt_uuid() == failed, "recovery error invented an attempt"); }
+        require(*source.calls == before_recovery && root.in_transaction() == core::InTransaction::none, "failed repair drew UUID or opened transaction");
+        root.start_transaction(); require(journal.state->last_attempt != failed && journal.state->repairs == 1, "same-session retry did not get repaired/fresh attempt");
+        root.set(fixture.instance, "payload", core::Key::none(), integer(3)); root.commit();
+        require(root.get(fixture.instance, "payload") == integer(3) && factory.state->stales == 0 && factory.state->retired == 0, "known staging failure globally quarantined healthy session");
+        const auto before_begin = root.version(); journal.state->staging_io = true;
+        try { root.start_transaction(); throw std::runtime_error("BEGIN staging failure ignored"); }
+        catch (const engine::JournalError& error) { require(error.handle_uuid() == root.uuid(), "failed BEGIN lacks owner context"); }
+        const auto begin_attempt = journal.state->last_attempt;
+        require(root.in_transaction() == core::InTransaction::none && root.version() == before_begin
+            && storage->transaction_outcome(root.uuid(), begin_attempt).status() == core::TransactionStatus::not_committed, "failed BEGIN left phantom marker/effects/unknown outcome");
+        root.start_transaction(); require(journal.state->last_attempt != begin_attempt && journal.state->repairs == 2, "failed BEGIN did not repair before fresh attempt");
+        root.rollback();
+    }
+}
 }
 int main() {
-    try { lifecycle_versions_transactions_and_reopen(); layered_modes_merge_store_and_history(); distinct_sessions_and_shared_handle_copies(); complete_capture_replays_without_historical_source_draws(); failed_bootstrap_retries_without_a_second_root_lifecycle(); trusted_root_adoption_rebuilds_only_metadata_and_refreshes_published_roots(); child_refusal_precedes_source_journal_factory_and_storage_work(); journal_failures_retain_accepted_pending_and_preserve_committed_outcomes(); parent_adoption_and_required_unit_loading_do_not_touch_siblings(); merge_requires_child_and_parent_authorities_across_engine_owners(); parent_replay_adopts_without_child_io_then_repairs_only_required_child(); foreign_newest_reads_walk_only_new_roots_and_abandoned_attempts_are_known(); merge_staging_failures_are_classified_without_an_open_endpoint(); lifecycle_staging_failures_always_have_outcomes_and_retry_cleanly(); lifecycle_factory_storage_and_metadata_failures_are_known_noncommits(); }
+    try { lifecycle_versions_transactions_and_reopen(); layered_modes_merge_store_and_history(); distinct_sessions_and_shared_handle_copies(); complete_capture_replays_without_historical_source_draws(); failed_bootstrap_retries_without_a_second_root_lifecycle(); trusted_root_adoption_rebuilds_only_metadata_and_refreshes_published_roots(); child_refusal_precedes_source_journal_factory_and_storage_work(); journal_failures_retain_accepted_pending_and_preserve_committed_outcomes(); parent_adoption_and_required_unit_loading_do_not_touch_siblings(); merge_requires_child_and_parent_authorities_across_engine_owners(); parent_replay_adopts_without_child_io_then_repairs_only_required_child(); foreign_newest_reads_walk_only_new_roots_and_abandoned_attempts_are_known(); merge_staging_failures_are_classified_without_an_open_endpoint(); lifecycle_staging_failures_always_have_outcomes_and_retry_cleanly(); lifecycle_factory_storage_and_metadata_failures_are_known_noncommits(); known_staging_io_is_unit_local_consumed_once_and_repairs_under_authority(); }
     catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }
 }

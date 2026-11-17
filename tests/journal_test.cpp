@@ -1,5 +1,7 @@
+#include <exception>
 #include <iostream>
 #include <stdexcept>
+#include <string_view>
 #include <gyldan/engine/journal.h>
 
 namespace {
@@ -48,11 +50,45 @@ void stale_attempt_cannot_overwrite_or_close_twice() {
     nothing.add(core::Records::root(id, "main"));
     require(nothing.make_durable(commit).durability == engine::Durability::confirmed, "no-journal protocol failed");
 }
+void diagnostic_context_preserves_the_original_failure() {
+    using namespace gyldan;
+    const auto handle = core::Uuid::parse("00000000-0000-4000-8000-000000000011");
+    const auto attempt = core::Uuid::parse("00000000-0000-4000-8000-000000000012");
+    const auto cause = std::make_exception_ptr(std::runtime_error("original staging failure"));
+    const auto cleanup = std::make_exception_ptr(std::logic_error("original cleanup failure"));
+    engine::JournalError failure(engine::JournalPhase::staging,
+        {engine::Durability::refused, engine::JournalFailure::io, cause, cleanup});
+    static_assert(noexcept(failure.set_context(handle, attempt)));
+    static_assert(noexcept(failure.handle_uuid()) && noexcept(failure.attempt_uuid()) && noexcept(failure.known_noncommit()));
+    require(!failure.handle_uuid() && !failure.attempt_uuid(), "legacy constructor invented journal context");
+    require(failure.known_noncommit(), "known journal refusal was not reported as a noncommit");
+    failure.set_context(handle, attempt);
+    require(failure.handle_uuid() == handle && failure.attempt_uuid() == attempt, "journal context was not attached");
+    failure.set_context(attempt, handle);
+    require(failure.handle_uuid() == attempt && failure.attempt_uuid() == handle, "enclosing context did not override prior diagnostics");
+    require(failure.phase() == engine::JournalPhase::staging && failure.result().durability == engine::Durability::refused
+        && failure.result().failure == engine::JournalFailure::io && failure.result().cause == cause
+        && failure.result().cleanup == cleanup && std::string_view(failure.what()) == "journal operation failed",
+        "attaching context changed the original journal failure");
+    bool retained_cause = false, retained_cleanup = false;
+    try { std::rethrow_exception(failure.result().cause); }
+    catch (const std::runtime_error& error) { retained_cause = std::string_view(error.what()) == "original staging failure"; }
+    try { std::rethrow_exception(failure.result().cleanup); }
+    catch (const std::logic_error& error) { retained_cleanup = std::string_view(error.what()) == "original cleanup failure"; }
+    require(retained_cause && retained_cleanup, "journal failure lost its original exception objects");
+    const engine::JournalError unknown(engine::JournalPhase::commit,
+        {engine::Durability::unknown, engine::JournalFailure::ordinary, cause, cleanup}, handle, attempt);
+    require(unknown.handle_uuid() == handle && unknown.attempt_uuid() == attempt && !unknown.known_noncommit(),
+        "context constructor or unknown-outcome reporting is incorrect");
+    const engine::JournalError confirmed(engine::JournalPhase::commit, engine::JournalResult::confirmed());
+    require(!confirmed.known_noncommit(), "confirmed outcome was reported as a noncommit");
+}
 }
 int main() {
     try {
         capture_is_committed_owned_and_unit_local();
         stale_attempt_cannot_overwrite_or_close_twice();
+        diagnostic_context_preserves_the_original_failure();
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';
         return 1;
