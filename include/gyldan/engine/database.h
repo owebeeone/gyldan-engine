@@ -844,16 +844,22 @@ template <class Factory> class BasicDatabase {
             }
         }
 
+        enum class PublicationKind { numbered, close };
+
         void install(const std::shared_ptr<Unit> &unit,
-                     const std::shared_ptr<Publication> &publication, bool numbered) noexcept {
+                     const std::shared_ptr<Publication> &publication,
+                     PublicationKind kind) noexcept {
             std::lock_guard lock(database->metadata);
             unit->latest = publication;
+            const bool numbered = kind == PublicationKind::numbered;
             if (numbered) {
                 if (!unit->history.empty() && unit->history.back()->change == publication->change) {
                     unit->history.back() = publication;
                 } else {
                     unit->history.push_back(publication);
                 }
+            } else {
+                unit->closed = true;
             }
             if (publication->attempt) {
                 database->outcomes.at({unit->id, *publication->attempt}) =
@@ -1019,7 +1025,7 @@ template <class Factory> class BasicDatabase {
                     require_durable(durable, unit->id, logical.attempt_id());
                 });
                 publication->storage = std::move(published);
-                install(unit, publication, true);
+                install(unit, publication, PublicationKind::numbered);
                 release(unit, endpoint);
                 return *prepared.change;
             } catch (...) {
@@ -1116,11 +1122,15 @@ template <class Factory> class BasicDatabase {
                 return fixed_ ? *fixed_ : session_->read(unit_, endpoint_);
             }
 
-            void writable() const {
+            void check_write_access() const {
                 session_->check(true);
                 if (fixed_) {
                     throw core::StateError(core::StateFault::fixed_handle);
                 }
+            }
+
+            void writable() const {
+                check_write_access();
                 std::lock_guard lock(session_->database->metadata);
                 if (unit_->closed) {
                     throw core::StateError(core::StateFault::closed_handle);
@@ -1165,6 +1175,10 @@ template <class Factory> class BasicDatabase {
             template <class Function> decltype(auto) lifecycle(Function &&function) {
                 writable();
                 session_->prepare_failure_views();
+                return handle_lifecycle_failure(std::forward<Function>(function));
+            }
+
+            template <class Function> decltype(auto) handle_lifecycle_failure(Function &&function) {
                 try {
                     return std::forward<Function>(function)();
                 } catch (const JournalError &error) {
@@ -1348,7 +1362,8 @@ template <class Factory> class BasicDatabase {
             }
 
             void close() override {
-                lifecycle([&] { session_->close_unit(unit_, endpoint_); });
+                check_write_access();
+                handle_lifecycle_failure([&] { session_->close_unit(unit_, endpoint_); });
             }
 
             core::InTransaction in_transaction() const override {
@@ -1890,12 +1905,27 @@ template <class Factory> class BasicDatabase {
             check(true);
             {
                 std::lock_guard lock(database->metadata);
+                if (unit->closed) {
+                    return;
+                }
                 if (unit->writer_open || endpoint->transaction) {
                     throw core::StateError(core::StateFault::transaction_open);
                 }
                 database->refresh_unlocked(unit);
+                if (unit->closed) {
+                    return;
+                }
             }
             auto writer = begin_writer(unit);
+            {
+                std::lock_guard lock(database->metadata);
+                // Another owner may have closed the unit before we acquired its writer.
+                database->refresh_unlocked(unit);
+                if (unit->closed) {
+                    return;
+                }
+            }
+            prepare_failure_views();
             recover_if_needed(unit->id);
             const auto base = database->capture(unit);
             LifecycleAttempt attempt(*this, unit->id, unit, std::nullopt, false);
@@ -1921,9 +1951,7 @@ template <class Factory> class BasicDatabase {
                 try {
                     publication->storage = writer->commit(
                         [&] { observe(recording, body, unit->id, attempt_id, durable); });
-                    install(unit, publication, false);
-                    std::lock_guard lock(database->metadata);
-                    unit->closed = true;
+                    install(unit, publication, PublicationKind::close);
                 } catch (...) {
                     publication_failed(unit, attempt_id, std::nullopt, durable);
                     try {
@@ -2093,7 +2121,7 @@ template <class Factory> class BasicDatabase {
                     record_metadata(*database, *writer, parent, *publication);
                     publication->storage = writer->commit(
                         [&] { observe(recording, body, parent->id, attempt_id, durable); });
-                    install(parent, publication, true);
+                    install(parent, publication, PublicationKind::numbered);
                     return change;
                 } catch (...) {
                     publication_failed(parent, attempt_id, change, durable);

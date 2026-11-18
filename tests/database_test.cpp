@@ -612,6 +612,47 @@ struct CountedSource {
     }
 };
 
+void repeated_close_keeps_the_original_publication() {
+    RetainedFactory factory;
+    CountedSource source;
+    engine::CaptureJournal journal;
+    engine::BasicDatabase<RetainedFactory> database(database_id, factory);
+    auto storage = database.open(source, journal);
+    auto root = storage->get_handle("main");
+    const auto fixture = populate(root);
+    auto alias = root;
+    auto fixed = root.fixed();
+    engine::BasicDatabase<RetainedFactory> peer_database(database_id, factory);
+    auto peer = peer_database.open(source, journal);
+    auto cached = peer->get_handle("main");
+    const auto version = root.version();
+    const auto initial_records = journal.snapshot().size();
+    root.start_transaction();
+    refuses<core::StateError>(core::StateFault::transaction_open, [&] { alias.close(); });
+    root.rollback();
+    const auto initial_draws = *source.calls;
+    root.close();
+    require(root.closure() == core::ClosureState::closed && root.version() == version &&
+                journal.snapshot().size() == initial_records + 1 &&
+                *source.calls == initial_draws + 1,
+            "first close did not publish exactly one unnumbered close");
+    const auto generation = factory.state->units.at(root.uuid()).latest().generation();
+
+    alias.close();
+    cached.close();
+    engine::BasicDatabase<RetainedFactory> reopened_database(database_id, factory);
+    auto reopened = reopened_database.open(source, journal);
+    auto again = reopened->get_handle("main");
+    again.close();
+    refuses<core::StateError>(core::StateFault::fixed_handle, [&] { fixed.close(); });
+    require(again.closure() == core::ClosureState::closed && again.version() == version &&
+                again.concept_of(fixture.instance) == fixture.concept_id &&
+                journal.snapshot().size() == initial_records + 1 &&
+                *source.calls == initial_draws + 1 &&
+                factory.state->units.at(again.uuid()).latest().generation() == generation,
+            "repeated close changed the publication, journal, UUID source or reads");
+}
+
 void child_refusal_precedes_source_journal_factory_and_storage_work() {
     RetainedFactory factory;
     CountedSource source;
@@ -1421,6 +1462,10 @@ int main(int argc, char **argv) {
     try {
         if (argc == 2 && std::string_view(argv[1]) == "commit-preparation") {
             failed_commit_preparation_ends_the_attempt();
+            return 0;
+        }
+        if (argc == 2 && std::string_view(argv[1]) == "repeated-close") {
+            repeated_close_keeps_the_original_publication();
             return 0;
         }
         lifecycle_versions_transactions_and_reopen();
