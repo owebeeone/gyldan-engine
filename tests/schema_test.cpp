@@ -307,6 +307,64 @@ void definition_writes_check_key_name_type_and_default_in_either_order() {
     });
 }
 
+void validator_metadata_refuses_invalid_rules_values_and_names() {
+    World world;
+    world.concept_type(id(1), "Thing");
+    world.definition(id(2), "amount", core::PropertyType::number);
+    world.attach(id(1), "amount", id(2));
+    world.add(id(3), id(1));
+    const auto rule = Value::string(
+        R"({"op":"ge","left":{"kind":"$self"},"right":{"kind":"literal","type":"integer","data":"0"}})");
+    const auto validate_rule = [&](const Value &candidate) {
+        schema::validate_slot(world, id(2), "validator", Key::none(), candidate);
+    };
+    refuses<core::ValueError>(core::ValueFault::invalid_validator,
+                              [&] { validate_rule(Value::string("{}")); });
+    refuses<core::ValueError>(core::ValueFault::invalid_validator, [&] {
+        validate_rule(Value::string(std::string(core::builtins::name_validator)));
+    });
+    refuses<core::ValueError>(core::ValueFault::unsupported_validator, [&] {
+        validate_rule(Value::string(
+            R"({"op":"ge","left":{"kind":"$self"},"right":{"kind":"field","property_id":"e470b9aa-3089-5cf8-a103-06d497f91c29"}})"));
+    });
+    const auto negative = Value::integer(core::NumericCodec::integer(-1));
+    world.set(id(2), "default", negative);
+    refuses<core::ValueError>(core::ValueFault::validator_failed, [&] { validate_rule(rule); });
+    const auto positive = Value::integer(core::NumericCodec::integer(2));
+    world.set(id(2), "default", positive);
+    validate_rule(rule);
+    world.set(id(2), "validator", rule);
+    const auto definition = schema::property_definition(world, id(1), "amount");
+    require(definition && definition->validator == rule.as_string(), "validator metadata lost");
+    schema::validate_value(world, id(3), "amount", positive);
+    refuses<core::ValueError>(core::ValueFault::validator_failed,
+                              [&] { schema::validate_value(world, id(3), "amount", negative); });
+    refuses<core::ValueError>(core::ValueFault::validator_failed, [&] {
+        schema::validate_slot(world, id(2), "default", Key::none(), negative);
+    });
+    refuses<core::ValueError>(core::ValueFault::invalid_validator, [&] {
+        schema::validate_slot(world, id(2), "property_type", Key::none(), Value::string("string"));
+    });
+
+    const auto nul_name = std::string("a\0b", 3);
+    refuses<core::ValueError>(core::ValueFault::validator_failed, [&] {
+        schema::validate_slot(world, id(1), "name", Key::none(), Value::string(nul_name));
+    });
+    refuses<core::ValueError>(core::ValueFault::validator_failed, [&] {
+        schema::validate_slot(world, id(2), "name", Key::none(), Value::string("class"));
+    });
+    refuses<core::ValueError>(core::ValueFault::validator_failed, [&] {
+        schema::validate_slot(world, id(1), "properties", Key::text(nul_name),
+                              Value::reference(id(2)));
+    });
+    refuses<core::ValueError>(core::ValueFault::unsupported_validator, [&] {
+        schema::validate_removal(world, {core::builtins::name_id, "validator", Key::none()});
+    });
+    world.definition(id(4), "description", core::PropertyType::string);
+    world.attach(id(1), "description", id(4));
+    schema::validate_value(world, id(3), "description", Value::string(nul_name));
+}
+
 void schema_names_and_malformed_reached_data_are_distinct() {
     World world;
     world.concept_type(id(1), "same");
@@ -355,6 +413,7 @@ int main() {
         cycle_conflict_and_wrong_extends_key_are_atomic_refusals();
         descendant_conflicts_are_checked_in_complete_candidate_schema();
         definition_writes_check_key_name_type_and_default_in_either_order();
+        validator_metadata_refuses_invalid_rules_values_and_names();
         schema_names_and_malformed_reached_data_are_distinct();
         malformed_cycle_default_and_parent_kind_are_detected();
     } catch (const std::exception &error) {

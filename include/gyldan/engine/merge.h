@@ -198,9 +198,8 @@ template <class Parent> void validate(const MergePlan &plan, const Parent &paren
             if (write.value) {
                 schema::validate_slot(candidate, write.slot.instance, write.slot.property,
                                       write.slot.key, *write.value);
-            } else if (candidate.concept_of(write.slot.instance) == core::builtins::property_id &&
-                       !write.slot.key.is_none()) {
-                throw core::ValueError(core::ValueFault::wrong_key_kind);
+            } else {
+                schema::validate_removal(candidate, write.slot);
             }
         }
     } catch (const base::Damaged &) {

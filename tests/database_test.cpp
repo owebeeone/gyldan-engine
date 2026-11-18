@@ -255,6 +255,62 @@ void complete_capture_replays_without_historical_source_draws() {
             "replayed database cannot continue with explicit source");
 }
 
+void value_validators_check_pending_writes_and_survive_replay() {
+    using Database = engine::BasicDatabase<Factory>;
+    Database database(database_id, {});
+    engine::CaptureJournal journal;
+    auto storage = database.open(base::CountingUuidSource{}, journal);
+    auto root = storage->get_handle("main");
+    const auto fixture = populate(root);
+    root.start_transaction();
+    root.set(fixture.instance, "payload", core::Key::none(), integer(-5));
+    root.commit();
+    const auto before = root.fixed();
+    auto child = root.create_handle(core::HandleMode::cow);
+    child.start_transaction();
+    child.set(fixture.instance, "payload", core::Key::none(), integer(-9));
+    child.commit();
+    const std::string rule =
+        R"({"op":"ge","left":{"kind":"$self"},"right":{"kind":"literal","type":"integer","data":"0"}})";
+    const auto install = [&] {
+        root.set(fixture.definition, "validator", core::Key::none(), core::Value::string(rule));
+    };
+    root.start_transaction();
+    root.set(fixture.instance, "payload", core::Key::none(), integer(-7));
+    install();
+    refuses<core::ValueError>(core::ValueFault::validator_failed, [&] { root.commit(); });
+    require(root.version() == before.version(), "failed validator commit was published");
+    root.start_transaction();
+    install();
+    root.commit();
+    require(root.get(fixture.instance, "payload") == integer(-5),
+            "installing a validator rewrote an existing value");
+    require(!before.property_definition(fixture.concept_id, "payload")->validator,
+            "previous schema changed when a rule was installed");
+    const auto installed = root.version();
+    refuses<core::ValueError>(core::ValueFault::validator_failed,
+                              [&] { child.merge_all_to_parent(); });
+    require(root.version() == installed && root.get(fixture.instance, "payload") == integer(-5),
+            "merge published a value rejected by the destination validator");
+
+    auto replayed = engine::replay_changes(
+        typename Database::ReplayReceiver(Database(database_id, {})), journal.snapshot());
+    auto replay_storage = replayed.open(base::CountingUuidSource{});
+    auto after = replay_storage->get_handle("main");
+    const auto definition = after.property_definition(fixture.concept_id, "payload");
+    require(definition && definition->validator == rule, "journal replay lost validator metadata");
+    require(after.get(fixture.instance, "payload") == integer(-5),
+            "journal replay changed an untouched historical value");
+    after.start_transaction();
+    refuses<core::ValueError>(core::ValueFault::validator_failed, [&] {
+        after.set(fixture.instance, "payload", core::Key::none(), integer(-1));
+    });
+    after.set(fixture.instance, "payload", core::Key::none(), integer(3));
+    after.commit();
+    require(after.get(fixture.instance, "payload") == integer(3),
+            "replayed validator refused a passing value");
+}
+
 struct BootstrapFailureJournal {
     struct State {
         bool fail = true;
@@ -1472,6 +1528,7 @@ int main(int argc, char **argv) {
         layered_modes_merge_store_and_history();
         distinct_sessions_and_shared_handle_copies();
         complete_capture_replays_without_historical_source_draws();
+        value_validators_check_pending_writes_and_survive_replay();
         failed_bootstrap_retries_without_a_second_root_lifecycle();
         trusted_root_adoption_rebuilds_only_metadata_and_refreshes_published_roots();
         child_refusal_precedes_source_journal_factory_and_storage_work();

@@ -341,6 +341,17 @@ own changes. A **view** and its **version** are defined in ENG-131.
 - **ENG-56.** The engine applies neither `default` nor `required` (CORE-8).
   A read returns only what is stored, never a definition's default, and no
   write or commit is refused because a required property has no value.
+- **ENG-57.** Engine evaluates a property's value-only `validator` rule
+  when assigning a value. Installing or changing a rule checks the tree,
+  the declared type and the current default. Assigning a default checks the
+  installed rule. A change to which rules apply also checks effective
+  writes in the same pending commit against its final schema. Untouched
+  existing values are preserved and no retrospective scan is required.
+  Merge and journal replay apply the same checks to their effective
+  writes. Invalid rules, unsupported field references and rejected values
+  have the named reasons `invalid_validator`, `unsupported_validator`
+  and `validator_failed`. Cross-field rules are refused until their
+  transaction and activation semantics are implemented.
 
 ### Queries
 
@@ -594,6 +605,10 @@ own changes. A **view** and its **version** are defined in ENG-131.
   concept the handle can see; a write that would break this is refused with
   a value error (CORE-86). Finding a concept by name gives the first match in
   the order a listing of concepts yields them (ENG-44).
+  Concept and property definition names, and the keys that attach property
+  definitions under a name, satisfy the shared built-in identifier rule.
+  The built-in name rule and the schema bindings for its name and validator
+  slots stay in place.
 - **ENG-105.** A write to a property of a property definition is refused with
   a value error (CORE-87) if it has a key, since each is single valued; if it
   gives an empty name; if it gives a type that is not the name of a property

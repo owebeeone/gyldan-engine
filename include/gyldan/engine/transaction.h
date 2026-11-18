@@ -70,7 +70,8 @@ template <class Storage, class Attempt> class Transaction {
         }
         return property == "name" || property == "property_type" || property == "required" ||
                property == "default" || property == "target_concept" || property == "python_name" ||
-               property == "shape" || property == "element_type" || property == "value_type";
+               property == "shape" || property == "element_type" || property == "value_type" ||
+               property == "validator";
     }
 
     std::optional<core::Uuid> committed_concept(core::Uuid instance) const {
@@ -333,6 +334,27 @@ template <class Storage, class Attempt> class Transaction {
         }
     }
 
+    void validate_pending_rules(const std::vector<SlotDelta> &writes) const {
+        const SchemaReader selected(*this, pending_);
+        const auto changes_rule = [&](const SlotDelta &write) {
+            const auto &name = write.slot.property;
+            if (name == "validator" || name == "property_type") {
+                return selected.concept_of(write.slot.instance) == core::builtins::property_id;
+            }
+            if (name == "extends" || name == "properties") {
+                return selected.concept_of(write.slot.instance) == core::builtins::concept_id;
+            }
+            return false;
+        };
+        if (std::ranges::any_of(writes, changes_rule)) {
+            for (const auto &write : writes) {
+                if (write.value) {
+                    schema::validate_pending_validator(selected, write.slot, *write.value);
+                }
+            }
+        }
+    }
+
   public:
     Transaction(View base, core::Uuid attempt, Attempt journal)
         : base_(std::move(base)), attempt_(attempt), journal_(std::move(journal)) {
@@ -383,7 +405,9 @@ template <class Storage, class Attempt> class Transaction {
         auto originals = remember_original(originals_, slot, false, previous);
         auto candidate =
             std::make_shared<const PendingDelta>(pending_->with_slot(slot, std::nullopt));
-        validate_candidate(SchemaReader(*this, candidate), slot.instance, slot.property);
+        const SchemaReader prospective(*this, candidate);
+        schema::validate_removal(prospective, slot);
+        validate_candidate(prospective, slot.instance, slot.property);
         const auto record = core::Records::remove(slot);
         accept(std::move(candidate), stores_, std::move(originals),
                {{record, std::move(slot), std::nullopt, false, next_operation()}});
@@ -501,6 +525,7 @@ template <class Storage, class Attempt> class Transaction {
         if (result.creations.empty() && result.writes.empty() && result.store_writes.empty()) {
             return result;
         }
+        validate_pending_rules(result.writes);
         result.change = after.next();
         std::vector<core::Uuid> creations;
         for (const auto &value : result.creations) {

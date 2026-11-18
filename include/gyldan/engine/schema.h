@@ -11,6 +11,7 @@
 #include <gyldan/base/error.h>
 #include <gyldan/core/builtins.h>
 #include <gyldan/core/definition.h>
+#include <gyldan/validator/validator.h>
 
 namespace gyldan::engine::schema {
 using core::Key;
@@ -207,7 +208,127 @@ PropertyDefinition definition(const Reader &view, Uuid id, std::string name,
             text("python_name"),
             text("shape"),
             text("element_type"),
-            text("value_type")};
+            text("value_type"),
+            text("validator")};
+}
+
+inline validator::Domain validator_domain(core::PropertyType type) {
+    switch (type) {
+    case core::PropertyType::string:
+        return validator::Domain::text;
+    case core::PropertyType::number:
+        return validator::Domain::number;
+    case core::PropertyType::bigint:
+        return validator::Domain::bigint;
+    case core::PropertyType::boolean:
+        return validator::Domain::boolean;
+    case core::PropertyType::null:
+        return validator::Domain::null;
+    case core::PropertyType::concept_instance:
+        return validator::Domain::reference;
+    case core::PropertyType::unknown:
+        return validator::Domain::any;
+    }
+    throw core::ValueError(core::ValueFault::unknown_property_type);
+}
+
+inline validator::Value validator_value(const Value &value) {
+    switch (value.kind()) {
+    case core::ValueKind::text:
+        return value.as_string();
+    case core::ValueKind::integer:
+        return core::NumericCodec::to_external(value.as_integer());
+    case core::ValueKind::real:
+        return value.as_real();
+    case core::ValueKind::bigint:
+        return validator::BigInteger{value.as_bigint().to_string()};
+    case core::ValueKind::boolean:
+        return value.as_boolean();
+    case core::ValueKind::null:
+        return validator::Null{};
+    case core::ValueKind::reference:
+        if (const auto id = value.as_reference()) {
+            return validator::Reference{id->text()};
+        }
+        return validator::Reference{std::nullopt};
+    }
+    throw core::ValueError(core::ValueFault::wrong_value_kind);
+}
+
+inline validator::Rule prepare_validator(std::string_view json, core::PropertyType type) {
+    try {
+        auto rule = validator::Rule::from_json(json);
+        if (!rule.fields().empty()) {
+            throw core::ValueError(core::ValueFault::unsupported_validator);
+        }
+        rule.check_types(validator_domain(type));
+        return rule;
+    } catch (const validator::InvalidRule &) {
+        throw core::ValueError(core::ValueFault::invalid_validator);
+    }
+}
+
+inline void require_validated(const validator::Rule &rule, const Value &value) {
+    if (rule.evaluate(validator_value(value)) != validator::Result::pass) {
+        throw core::ValueError(core::ValueFault::validator_failed);
+    }
+}
+
+inline void validate_definition_value(const PropertyDefinition &definition, const Value &value) {
+    if (definition.type != core::PropertyType::unknown && definition.type != value.type()) {
+        throw core::ValueError(core::ValueFault::wrong_value_kind);
+    }
+    if (!definition.validator) {
+        return;
+    }
+    if (definition.definition == core::builtins::name_id && value.is_string() &&
+        value.as_string().empty()) {
+        throw core::ValueError(core::ValueFault::empty_property_name);
+    }
+    require_validated(prepare_validator(*definition.validator, definition.type), value);
+}
+
+template <class Reader>
+std::optional<validator::Rule> read_validator(const Reader &view, Uuid id,
+                                              core::PropertyType type) {
+    const auto stored = view.try_get(id, "validator", Key::none());
+    if (!stored) {
+        return std::nullopt;
+    }
+    if (!stored->is_string()) {
+        malformed(base::Damage::invalid_value, "property validator text");
+    }
+    return prepare_validator(stored->as_string(), type);
+}
+
+template <class Reader> void validate_slot_name(const Reader &view, std::string_view name) {
+    if (name.empty()) {
+        throw core::ValueError(core::ValueFault::empty_property_name);
+    }
+    const auto rule = read_validator(view, core::builtins::name_id, core::PropertyType::string);
+    if (!rule) {
+        malformed(base::Damage::missing, "builtin name validator");
+    }
+    require_validated(*rule, Value::string(std::string(name)));
+}
+
+inline std::optional<Uuid> builtin_validator_binding(Uuid owner, const Key &key) {
+    if (key.kind() != core::KeyKind::text) {
+        return std::nullopt;
+    }
+    const auto name = key.as_text();
+    if ((owner == core::builtins::concept_id || owner == core::builtins::property_id) &&
+        name == "name") {
+        return core::builtins::name_id;
+    }
+    if (owner == core::builtins::property_id && name == "validator") {
+        return core::builtins::validator_id;
+    }
+    return std::nullopt;
+}
+
+inline bool builtin_validator_type(Uuid id) {
+    return id == core::builtins::name_id || id == core::builtins::validator_id;
 }
 
 template <class Reader>
@@ -321,9 +442,7 @@ void validate_value(const Reader &view, Uuid instance, std::string_view property
         throw core::ValueError(core::ValueFault::wrong_value_kind);
     }
     const auto definition = detail::definition(view, reference->second, reference->first, true);
-    if (definition.type != core::PropertyType::unknown && definition.type != value.type()) {
-        throw core::ValueError(core::ValueFault::wrong_value_kind);
-    }
+    detail::validate_definition_value(definition, value);
     if (!value.is_reference() || value.is_null_reference()) {
         return;
     }
@@ -335,6 +454,18 @@ void validate_value(const Reader &view, Uuid instance, std::string_view property
     }
     if (definition.target_concept && !concept_is_a(view, actual, *definition.target_concept)) {
         throw core::ValueError(core::ValueFault::wrong_reference_target);
+    }
+}
+
+// Validate an effective write again when the transaction has changed the
+// applicable validators. Untouched readings stay in their original view.
+template <class Reader>
+void validate_pending_validator(const Reader &view, const core::PropertyRef &slot,
+                                const Value &value) {
+    const auto definition =
+        property_definition(view, view.concept_of(slot.instance), slot.property);
+    if (definition && definition->validator) {
+        detail::validate_definition_value(*definition, value);
     }
 }
 
@@ -361,6 +492,13 @@ void validate_slot(const Reader &view, Uuid instance, std::string_view property,
             if (property == "extends" && key.as_text() != value.as_reference()->text()) {
                 throw core::ValueError(core::ValueFault::invalid_key);
             }
+            if (property == "properties") {
+                detail::validate_slot_name(view, key.as_text());
+                const auto binding = detail::builtin_validator_binding(instance, key);
+                if (binding && binding != value.as_reference()) {
+                    throw core::ValueError(core::ValueFault::unsupported_validator);
+                }
+            }
             const detail::WithSlot candidate(view, instance, property, key, value);
             // The just-supplied reference and key have been checked above;
             // existing reached metadata remains subject to damage checking.
@@ -378,9 +516,16 @@ void validate_slot(const Reader &view, Uuid instance, std::string_view property,
     }
     if (property == "property_type") {
         const auto type = core::parse_type(value.as_string());
+        if (detail::builtin_validator_type(instance) && type != core::PropertyType::string) {
+            throw core::ValueError(core::ValueFault::unsupported_validator);
+        }
+        const auto rule = detail::read_validator(view, instance, type);
         if (const auto current = view.try_get(instance, "default", Key::none())) {
             if (type == core::PropertyType::unknown || current->type() != type) {
                 throw core::ValueError(core::ValueFault::wrong_value_kind);
+            }
+            if (rule) {
+                detail::require_validated(*rule, *current);
             }
         }
     }
@@ -389,6 +534,42 @@ void validate_slot(const Reader &view, Uuid instance, std::string_view property,
         if (type == core::PropertyType::unknown || value.type() != type) {
             throw core::ValueError(core::ValueFault::wrong_value_kind);
         }
+        if (const auto rule = detail::read_validator(view, instance, type)) {
+            detail::require_validated(*rule, value);
+        }
+    }
+    if (property == "validator") {
+        if (!value.is_string()) {
+            throw core::ValueError(core::ValueFault::invalid_validator);
+        }
+        const auto rule = detail::prepare_validator(value.as_string(),
+                                                    detail::declared_type(view, instance, true));
+        if (instance == core::builtins::name_id &&
+            rule.to_json() != core::builtins::name_validator) {
+            throw core::ValueError(core::ValueFault::unsupported_validator);
+        }
+        if (const auto current = view.try_get(instance, "default", Key::none())) {
+            detail::require_validated(rule, *current);
+        }
+    }
+}
+
+template <class Reader> void validate_removal(const Reader &view, const core::PropertyRef &slot) {
+    const auto kind = view.concept_of(slot.instance);
+    if (kind == core::builtins::property_id) {
+        if (!slot.key.is_none()) {
+            throw core::ValueError(core::ValueFault::wrong_key_kind);
+        }
+        if ((slot.property == "validator" && slot.instance == core::builtins::name_id) ||
+            (slot.property == "property_type" &&
+             (detail::builtin_validator_type(slot.instance) ||
+              view.try_get(slot.instance, "validator", Key::none())))) {
+            throw core::ValueError(core::ValueFault::unsupported_validator);
+        }
+    }
+    if (kind == core::builtins::concept_id && slot.property == "properties" &&
+        detail::builtin_validator_binding(slot.instance, slot.key)) {
+        throw core::ValueError(core::ValueFault::unsupported_validator);
     }
 }
 
