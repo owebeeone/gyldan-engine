@@ -977,32 +977,34 @@ template <class Factory> class BasicDatabase {
             auto &open = *endpoint->transaction;
             auto &logical = *open.logical;
             const auto before = logical.base_view().layers().front().change;
-            const auto prepared = logical.prepare(before);
-            if (!prepared.change) {
-                logical.rollback();
-                release(unit, endpoint, true);
-                return before;
-            }
-            auto publication = std::make_shared<Publication>(
-                Publication{logical.base_view().layers().front().storage,
-                            *prepared.change,
-                            {},
-                            {},
-                            {},
-                            logical.attempt_id()});
-            publication->prior = open.prior;
-            publication->base.assign(logical.base_view().layers().begin() + 1,
-                                     logical.base_view().layers().end());
-            for (const auto &creation : prepared.creations) {
-                publication->creations.push_back(creation.instance);
-            }
-            for (const auto &write : prepared.writes) {
-                publication->touched.push_back(write.slot);
-            }
-            prepare_publication(unit, publication);
-            prepare_failure_views();
+            std::optional<core::ChangeNumber> change;
             JournalResult durable{Durability::refused, JournalFailure::ordinary};
             try {
+                const auto prepared = logical.prepare(before);
+                if (!prepared.change) {
+                    logical.rollback();
+                    release(unit, endpoint, true);
+                    return before;
+                }
+                auto publication = std::make_shared<Publication>(
+                    Publication{logical.base_view().layers().front().storage,
+                                *prepared.change,
+                                {},
+                                {},
+                                {},
+                                logical.attempt_id()});
+                publication->prior = open.prior;
+                publication->base.assign(logical.base_view().layers().begin() + 1,
+                                         logical.base_view().layers().end());
+                for (const auto &creation : prepared.creations) {
+                    publication->creations.push_back(creation.instance);
+                }
+                for (const auto &write : prepared.writes) {
+                    publication->touched.push_back(write.slot);
+                }
+                prepare_publication(unit, publication);
+                prepare_failure_views();
+                change = prepared.change;
                 Txn::apply(*open.writer, prepared);
                 Layout::publication(*open.writer, logical.attempt_id(), publication->prior);
                 record_metadata(*database, *open.writer, unit, *publication);
@@ -1021,6 +1023,13 @@ template <class Factory> class BasicDatabase {
                 release(unit, endpoint);
                 return *prepared.change;
             } catch (...) {
+                if (!change) {
+                    // Preparation failed before the writer applied any changes.
+                    // start() already reserved the outcome entry.
+                    logical.rollback();
+                    release(unit, endpoint, true);
+                    throw;
+                }
                 const auto error = std::current_exception();
                 bool rollback_visible = false;
                 try {
@@ -1036,11 +1045,11 @@ template <class Factory> class BasicDatabase {
                         durable.durability == Durability::unknown
                             ? core::TransactionOutcome::unknown()
                         : durable.durability == Durability::confirmed
-                            ? core::TransactionOutcome::committed(*prepared.change)
+                            ? core::TransactionOutcome::committed(*change)
                             : core::TransactionOutcome::not_committed());
                 if (durable.durability != Durability::refused) {
                     std::lock_guard lock(database->metadata);
-                    unit->recovery_change = prepared.change;
+                    unit->recovery_change = change;
                     unit->recovery_attempt = logical.attempt_id();
                 }
                 if (rollback_visible) {

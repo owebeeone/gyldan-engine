@@ -9,6 +9,7 @@ foreach(check journal history schema pending_trie value_codec merge query replay
     endif()
     add_test(NAME engine.${check} COMMAND gyldan_engine_${check}_test)
 endforeach()
+add_test(NAME engine.commit_preparation COMMAND gyldan_engine_database_test commit-preparation)
 add_subdirectory(composition)
 include("${PROJECT_SOURCE_DIR}/cmake/EngineTesting.cmake")
 gyldan_engine_register_package_checks()

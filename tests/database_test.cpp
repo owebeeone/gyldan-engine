@@ -1,6 +1,8 @@
 #include <iostream>
 #include <memory>
+#include <new>
 #include <stdexcept>
+#include <string_view>
 #include <gyldan/engine/database.h>
 
 namespace {
@@ -360,9 +362,25 @@ struct RetainedFactory {
 
           public:
             inline static std::size_t previous_calls = 0;
+            inline static bool fail_next_copy = false;
 
             View(typename Inner::View view) : view_(std::move(view)) {}
 
+            View(const View &other) : View(copy(other)) {}
+
+            View(View &&) noexcept = default;
+            View &operator=(const View &) = default;
+            View &operator=(View &&) noexcept = default;
+
+          private:
+            static typename Inner::View copy(const View &other) {
+                if (std::exchange(fail_next_copy, false)) {
+                    throw std::bad_alloc();
+                }
+                return other.view_;
+            }
+
+          public:
             bool empty() const {
                 return view_.empty();
             }
@@ -627,6 +645,8 @@ struct ControlledJournal {
         bool recovery_io = false;
         std::map<core::Uuid, core::Uuid> stopped;
         unsigned repairs = 0;
+        unsigned durable_calls = 0;
+        unsigned rollbacks = 0;
         std::function<void(core::Uuid)> recovery_probe{};
         core::Uuid last_attempt;
         std::exception_ptr cause =
@@ -671,6 +691,7 @@ struct ControlledJournal {
         }
 
         engine::JournalResult make_durable(const core::CommitBody &body) {
+            ++state->durable_calls;
             auto result = actual.make_durable(body);
             if (std::exchange(state->confirmed_exception, false)) {
                 throw engine::JournalError(engine::JournalPhase::commit,
@@ -689,6 +710,7 @@ struct ControlledJournal {
         }
 
         void rollback() noexcept {
+            ++state->rollbacks;
             actual.rollback();
         }
     };
@@ -713,6 +735,52 @@ struct ControlledJournal {
         return {capture.begin(unit, attempt), state, unit, attempt};
     }
 };
+
+void failed_commit_preparation_ends_the_attempt() {
+    engine::BasicDatabase<RetainedFactory> database(database_id, {});
+    ControlledJournal journal;
+    auto storage = database.open(base::CountingUuidSource{}, journal);
+    auto root = storage->get_handle("main");
+    const auto fixture = populate(root);
+    const auto before = root.version();
+    const auto durable_calls = journal.state->durable_calls;
+    const auto rollbacks = journal.state->rollbacks;
+    root.start_transaction();
+    const auto failed = journal.state->last_attempt;
+    const auto unpublished = root.create_instance(fixture.concept_id, "");
+    root.set(fixture.instance, "payload", core::Key::none(), integer(1));
+
+    bool allocation_failed = false;
+    // Building the publication copies the captured storage view.
+    RetainedFactory::Storage::View::fail_next_copy = true;
+    try {
+        static_cast<void>(root.commit());
+    } catch (const std::bad_alloc &) {
+        allocation_failed = true;
+    }
+    RetainedFactory::Storage::View::fail_next_copy = false;
+
+    require(allocation_failed, "commit preparation did not hit the injected allocation failure");
+    require(root.in_transaction() == core::InTransaction::none,
+            "failed commit preparation left the transaction open");
+    require(journal.state->durable_calls == durable_calls &&
+                journal.state->rollbacks == rollbacks + 1,
+            "failed commit preparation did not roll back without a durability call");
+    require(storage->transaction_outcome(root.uuid(), failed).status() ==
+                core::TransactionStatus::not_committed,
+            "failed commit preparation did not record a known noncommit");
+    require(root.version() == before && !root.try_get(fixture.instance, "payload"),
+            "failed commit preparation changed the published state");
+    refuses<core::KeyError>(core::KeyFault::unknown_instance,
+                            [&] { root.concept_of(unpublished); });
+
+    root.start_transaction();
+    require(journal.state->last_attempt != failed, "retry reused the failed attempt UUID");
+    root.set(fixture.instance, "payload", core::Key::none(), integer(2));
+    require(root.commit() == before.layers().front().change.next() &&
+                root.get(fixture.instance, "payload") == integer(2),
+            "retry did not publish at the next available change");
+}
 
 void journal_failures_retain_accepted_pending_and_preserve_committed_outcomes() {
     using Database = engine::BasicDatabase<Factory>;
@@ -1349,8 +1417,12 @@ void failed_child_staging_publishes_no_definition_and_retry_keeps_the_ordinal() 
 }
 } // namespace
 
-int main() {
+int main(int argc, char **argv) {
     try {
+        if (argc == 2 && std::string_view(argv[1]) == "commit-preparation") {
+            failed_commit_preparation_ends_the_attempt();
+            return 0;
+        }
         lifecycle_versions_transactions_and_reopen();
         layered_modes_merge_store_and_history();
         distinct_sessions_and_shared_handle_copies();
