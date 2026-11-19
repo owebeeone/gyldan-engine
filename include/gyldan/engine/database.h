@@ -34,6 +34,10 @@ class JournalCommitOutcomeUnknown : public core::CommitOutcomeUnknown {
     }
 };
 
+// Providers can preserve their public refusal while asking Engine to retire
+// the session after a current storage admission loses a known physical file.
+struct StorageAdmissionLost {};
+
 // Factory contract (all optional hooks are detected by their exact expressions):
 //   Storage; make(const UnitDefinition&) -> Storage, or make(Uuid) for simple
 //   heap bindings; lookup_root(name) -> optional<Storage>; open(Uuid) -> Storage.
@@ -113,12 +117,18 @@ template <class Factory> class BasicDatabase {
             drawn.insert(id);
         }
 
-        std::vector<Layer> capture_unlocked(const std::shared_ptr<Unit> &unit) const {
-            const_cast<State *>(this)->refresh_unlocked(unit);
+        enum class Refresh { current, last_admitted };
+
+        std::vector<Layer> capture_unlocked(const std::shared_ptr<Unit> &unit,
+                                            Refresh refresh = Refresh::current) const {
+            if (refresh == Refresh::current) {
+                const_cast<State *>(this)->refresh_unlocked(unit);
+            }
             std::vector<Layer> result{{unit->id, unit->latest->change, unit->latest->storage}};
             if (const auto parent = unit->parent.lock()) {
-                auto ancestors = unit->mode == core::HandleMode::cow ? unit->creation_base
-                                                                     : capture_unlocked(parent);
+                auto ancestors = unit->mode == core::HandleMode::cow
+                                     ? unit->creation_base
+                                     : capture_unlocked(parent, refresh);
                 result.insert(result.end(), ancestors.begin(), ancestors.end());
             }
             return result;
@@ -746,6 +756,36 @@ template <class Factory> class BasicDatabase {
             }
         }
 
+        template <class Call> decltype(auto) with_storage_admission(Call &&call) {
+            try {
+                return std::forward<Call>(call)();
+            } catch (const StorageAdmissionLost &) {
+                if (!stale) {
+                    // Capture only trusted publications or in-memory pending views.
+                    // Refreshing here could read a replacement or fail again.
+                    {
+                        std::lock_guard lock(database->metadata);
+                        for (const auto &[id, endpoint] : endpoints) {
+                            if (endpoint->transaction) {
+                                endpoint->failure_backup = endpoint->transaction->logical->view();
+                                endpoint->base_failure_backup =
+                                    endpoint->transaction->logical->base_view();
+                            } else {
+                                endpoint->failure_backup.emplace(
+                                    database->capture_unlocked(database->units.at(id),
+                                                               State::Refresh::last_admitted),
+                                    database->identity);
+                                endpoint->base_failure_backup =
+                                    endpoint->failure_backup->committed();
+                            }
+                        }
+                    }
+                    fail_session();
+                }
+                throw;
+            }
+        }
+
         void journal_failure(const JournalError &error,
                              std::optional<core::Uuid> failed_attempt = {}) {
             if (known_staging_io(error)) {
@@ -1180,7 +1220,7 @@ template <class Factory> class BasicDatabase {
 
             template <class Function> decltype(auto) handle_lifecycle_failure(Function &&function) {
                 try {
-                    return std::forward<Function>(function)();
+                    return session_->with_storage_admission(std::forward<Function>(function));
                 } catch (const JournalError &error) {
                     session_->journal_failure(error);
                     throw;
@@ -1346,19 +1386,21 @@ template <class Factory> class BasicDatabase {
 
             std::vector<core::Handle> children() const override {
                 session_->check();
-                std::vector<std::shared_ptr<Unit>> children;
-                {
-                    std::lock_guard lock(session_->database->metadata);
-                    session_->database->refresh_unlocked(unit_);
-                    for (const auto id : unit_->child_ids) {
-                        children.push_back(session_->database->ensure_unlocked(id));
+                return session_->with_storage_admission([&] {
+                    std::vector<std::shared_ptr<Unit>> children;
+                    {
+                        std::lock_guard lock(session_->database->metadata);
+                        session_->database->refresh_unlocked(unit_);
+                        for (const auto id : unit_->child_ids) {
+                            children.push_back(session_->database->ensure_unlocked(id));
+                        }
                     }
-                }
-                std::vector<core::Handle> result;
-                for (const auto &child : children) {
-                    result.push_back(session_->handle(child));
-                }
-                return result;
+                    std::vector<core::Handle> result;
+                    for (const auto &child : children) {
+                        result.push_back(session_->handle(child));
+                    }
+                    return result;
+                });
             }
 
             void close() override {
@@ -1375,7 +1417,7 @@ template <class Factory> class BasicDatabase {
 
             void start_transaction() override {
                 writable();
-                session_->start(unit_, endpoint_);
+                session_->with_storage_admission([&] { session_->start(unit_, endpoint_); });
             }
 
             core::ChangeNumber commit() override {
@@ -2148,7 +2190,7 @@ template <class Factory> class BasicDatabase {
                 session_->check_new_handle();
                 session_->prepare_failure_views();
                 try {
-                    return session_->root(name);
+                    return session_->with_storage_admission([&] { return session_->root(name); });
                 } catch (const JournalError &error) {
                     session_->journal_failure(error);
                     throw;
