@@ -344,10 +344,28 @@ void schema_edits_validate_effective_writes_before_commit() {
                 !root.try_get(fixture.instance, "payload"),
             "an invalid effective write published with a type change");
 
+    const auto text = core::Value::string("seven");
+    root.start_transaction();
+    set_type("string");
+    set_payload(text);
+    set_type("number");
+    refuses<core::ValueError>(core::ValueFault::wrong_value_kind, [&] { root.commit(); });
+    require(root.version() == before_type && journal.snapshot().size() == type_records &&
+                !root.try_get(fixture.instance, "payload"),
+            "an invalid effective write published after the type was restored");
+
+    root.start_transaction();
+    set_type("string");
+    set_payload(text);
+    set_type("number");
+    set_payload(integer(7));
+    root.commit();
+    require(root.get(fixture.instance, "payload") == integer(7),
+            "restoring the type blocked a compatible effective write");
+
     root.start_transaction();
     set_payload(integer(7));
     set_type("string");
-    const auto text = core::Value::string("seven");
     set_payload(text);
     root.commit();
     require(root.get(fixture.instance, "payload") == text,
@@ -387,6 +405,48 @@ void schema_edits_validate_effective_writes_before_commit() {
                 after.property_definition(fixture.concept_id, "payload")->target_concept ==
                     allowed_concept,
             "replay did not reproduce the effective write and the final schema");
+}
+
+void property_definition_creation_and_attachment_are_atomic() {
+    using Database = engine::BasicDatabase<Factory>;
+    Database database(database_id, {});
+    engine::CaptureJournal journal;
+    auto storage = database.open(base::CountingUuidSource{}, journal);
+    auto root = storage->get_handle("main");
+    const std::vector<core::InitialProperty> initial{
+        {"property_type", core::Key::none(), core::Value::string("number")},
+        {"required", core::Key::none(), core::Value::boolean(false)}};
+    root.start_transaction();
+    const auto parent = root.create_instance(core::builtins::concept_id, "Parent");
+    const auto child = root.create_instance(core::builtins::concept_id, "Child");
+    root.set(child, "extends", core::Key::text(parent.text()), core::Value::reference(parent));
+    root.create_property_definition(parent, "parent_field", initial);
+    root.create_property_definition(child, "child_field", initial);
+    root.commit();
+
+    root.start_transaction();
+    const auto before = root.view_identity();
+    refuses<core::ValueError>(core::ValueFault::conflicting_definition, [&] {
+        root.create_property_definition(child, "parent_field", initial);
+    });
+    refuses<core::ValueError>(core::ValueFault::conflicting_definition, [&] {
+        root.create_property_definition(parent, "child_field", initial);
+    });
+    require(root.view_identity() == before, "refusing an attachment admitted pending operations");
+
+    const auto field = root.create_property_definition(parent, "new_field", initial);
+    const auto instance = root.create_instance(child, "");
+    root.set(instance, "new_field", core::Key::none(), integer(13));
+    root.commit();
+
+    auto replayed = engine::replay_changes(
+        typename Database::ReplayReceiver(Database(database_id, {})), journal.snapshot());
+    auto replay_storage = replayed.open(base::CountingUuidSource{});
+    const auto after = replay_storage->get_handle("main");
+    const auto definition = after.property_definition(child, "new_field");
+    require(after.version() == root.version() && definition && definition->definition == field &&
+                after.get(instance, "new_field") == integer(13),
+            "replay did not restore the attached definition and its first use");
 }
 
 struct BootstrapFailureJournal {
@@ -1606,12 +1666,17 @@ int main(int argc, char **argv) {
             schema_edits_validate_effective_writes_before_commit();
             return 0;
         }
+        if (argc == 2 && std::string_view(argv[1]) == "property-definition") {
+            property_definition_creation_and_attachment_are_atomic();
+            return 0;
+        }
         lifecycle_versions_transactions_and_reopen();
         layered_modes_merge_store_and_history();
         distinct_sessions_and_shared_handle_copies();
         complete_capture_replays_without_historical_source_draws();
         value_validators_check_pending_writes_and_survive_replay();
         schema_edits_validate_effective_writes_before_commit();
+        property_definition_creation_and_attachment_are_atomic();
         failed_bootstrap_retries_without_a_second_root_lifecycle();
         trusted_root_adoption_rebuilds_only_metadata_and_refreshes_published_roots();
         child_refusal_precedes_source_journal_factory_and_storage_work();

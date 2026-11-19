@@ -11,6 +11,7 @@ foreach(check journal history schema pending_trie value_codec merge query replay
 endforeach()
 add_test(NAME engine.commit_preparation COMMAND gyldan_engine_database_test commit-preparation)
 add_test(NAME engine.commit_schema COMMAND gyldan_engine_database_test commit-schema)
+add_test(NAME engine.property_definition COMMAND gyldan_engine_database_test property-definition)
 add_test(NAME engine.repeated_close COMMAND gyldan_engine_database_test repeated-close)
 add_subdirectory(composition)
 include("${PROJECT_SOURCE_DIR}/cmake/EngineTesting.cmake")

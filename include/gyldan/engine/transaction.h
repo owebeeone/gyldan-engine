@@ -334,23 +334,19 @@ template <class Storage, class Attempt> class Transaction {
         }
     }
 
-    void validate_pending_schema(const std::vector<SlotDelta> &writes) const {
-        const SchemaReader selected(*this, pending_);
-        const auto changes_schema = [&](const SlotDelta &write) {
-            const auto &name = write.slot.property;
-            if (name == "validator" || name == "property_type" || name == "target_concept") {
-                return selected.concept_of(write.slot.instance) == core::builtins::property_id;
-            }
-            if (name == "extends" || name == "properties") {
-                return selected.concept_of(write.slot.instance) == core::builtins::concept_id;
-            }
-            return false;
-        };
-        if (!std::ranges::any_of(writes, changes_schema)) {
-            return;
+    static bool changes_write_validation(const SchemaReader &view, const core::PropertyRef &slot) {
+        const auto &name = slot.property;
+        if (name == "validator" || name == "property_type" || name == "target_concept") {
+            return view.concept_of(slot.instance) == core::builtins::property_id;
         }
-        // Replay validates the effective effects against their final schema.
-        // An accepted write may have used a different schema earlier in this transaction.
+        if (name == "extends" || name == "properties") {
+            return view.concept_of(slot.instance) == core::builtins::concept_id;
+        }
+        return false;
+    }
+
+    static void validate_pending_schema(const SchemaReader &selected,
+                                        const std::vector<SlotDelta> &writes) {
         schema::validate_schema(selected, selected.visible_concepts());
         for (const auto &write : writes) {
             if (write.value) {
@@ -420,8 +416,9 @@ template <class Storage, class Attempt> class Transaction {
                {{record, std::move(slot), std::nullopt, false, next_operation()}});
     }
 
+  private:
     void create(core::Uuid instance, core::Uuid concept_id, std::string_view name,
-                std::span<const core::InitialProperty> initial) {
+                std::span<const core::InitialProperty> initial, std::optional<core::Uuid> owner) {
         require_open();
         const SchemaReader current(*this, pending_);
         if (current.concept_of(concept_id) != core::builtins::concept_id) {
@@ -460,7 +457,39 @@ template <class Storage, class Attempt> class Transaction {
             const auto concepts = selected.visible_concepts();
             schema::validate_schema(selected, concepts);
         }
+        if (owner) {
+            schema::detail::require_concept(current, *owner);
+            core::PropertyRef attachment{*owner, "properties", core::Key::text(std::string(name))};
+            const auto previous = current.try_get(*owner, attachment.property, attachment.key);
+            if (previous) {
+                throw core::ValueError(core::ValueFault::conflicting_definition);
+            }
+            const auto reference = core::Value::reference(instance);
+            schema::validate_slot(selected, *owner, attachment.property, attachment.key, reference);
+            candidate =
+                std::make_shared<const PendingDelta>(candidate->with_slot(attachment, reference));
+            validate_candidate(SchemaReader(*this, candidate), *owner, attachment.property);
+            originals = remember_original(std::move(originals), attachment, false, previous);
+            records.push_back({core::Records::set(attachment, reference), std::move(attachment),
+                               std::nullopt, false, number.next()});
+        }
         accept(std::move(candidate), stores_, std::move(originals), std::move(records));
+    }
+
+  public:
+    void create(core::Uuid instance, core::Uuid concept_id, std::string_view name,
+                std::span<const core::InitialProperty> initial) {
+        create(instance, concept_id, name, initial, std::nullopt);
+    }
+
+    void create_property_definition(core::Uuid instance, core::Uuid owner, std::string_view name,
+                                    std::span<const core::InitialProperty> initial) {
+        require_open();
+        core::require_property_name(name);
+        if (std::ranges::any_of(initial, [](const auto &field) { return field.property == "name"; })) {
+            throw core::ValueError(core::ValueFault::conflicting_definition);
+        }
+        create(instance, core::builtins::property_id, name, initial, owner);
     }
 
     std::optional<core::Value> try_get_store(std::string_view property,
@@ -499,6 +528,8 @@ template <class Storage, class Attempt> class Transaction {
         Prepared result;
         result.creations = pending_->creation_order();
         std::vector<core::ReplayDecision> decisions;
+        const SchemaReader selected(*this, pending_);
+        bool schema_edited = false;
         for (const auto &operation : operations_) {
             bool effective = operation.created.has_value();
             if (operation.slot) {
@@ -517,6 +548,9 @@ template <class Storage, class Attempt> class Transaction {
                             result.store_writes.push_back(*final);
                         }
                     } else {
+                        // A restored schema slot can still have governed other writes.
+                        schema_edited =
+                            schema_edited || changes_write_validation(selected, *operation.slot);
                         const auto *final =
                             pending_->slots.find(model_detail::pending_slot_key(*operation.slot));
                         effective = final && final->value != original->value;
@@ -532,7 +566,9 @@ template <class Storage, class Attempt> class Transaction {
         if (result.creations.empty() && result.writes.empty() && result.store_writes.empty()) {
             return result;
         }
-        validate_pending_schema(result.writes);
+        if (schema_edited && !result.writes.empty()) {
+            validate_pending_schema(selected, result.writes);
+        }
         result.change = after.next();
         std::vector<core::Uuid> creations;
         for (const auto &value : result.creations) {

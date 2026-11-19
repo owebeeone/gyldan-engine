@@ -1475,6 +1475,16 @@ template <class Factory> class BasicDatabase {
                 return id;
             }
 
+            core::Uuid
+            create_property_definition(const core::Uuid &owner, std::string_view name,
+                                       const std::vector<core::InitialProperty> &initial) override {
+                return mutate([&](Txn &txn) {
+                    const auto id = session_->next();
+                    txn.create_property_definition(id, owner, name, initial);
+                    return id;
+                });
+            }
+
             bool concept_is_a(const core::Uuid &id, const core::Uuid &ancestor) const override {
                 return schema::concept_is_a(current(), id, ancestor);
             }

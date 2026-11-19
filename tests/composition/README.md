@@ -16,10 +16,11 @@ shared Grow slot domains, checked and unchecked providers, retained snapshots,
 multiple segment rollovers, rollback of allocation and object-ID cursors, and
 a publication-hook refusal that leaves every structure at the prior snapshot.
 
-The parent project may use `add_subdirectory(tests/composition)`. The directory
-also builds as a standalone CMake project with no test-framework dependency.
-It registers `Engine.storage-composition` with CTest. This proves storage
-composition; it does not claim the Engine model or native durability exists.
+The Engine project includes the fixture with `add_subdirectory(tests/composition)`.
+The directory also configures as a standalone CMake project and loads Engine's
+dependency targets. It registers `Engine.storage-composition` and
+`Engine.value-limits` with CTest. GoogleTest is used by the separate
+structure-model tests.
 
 `include/gyldan/engine/storage.h` exports the reusable `UnitStorage<Base>`
 binding used by the model implementation. It provides immutable byte values,

@@ -346,7 +346,8 @@ own changes. A **view** and its **version** are defined in ENG-131.
   the declared type and the current default. Assigning a default checks the
   installed rule. Changes to types, reference targets, validators or
   inherited property bindings also check effective writes in the pending
-  commit against its final schema. Untouched existing values are preserved
+  commit against its final schema, including when the schema change is
+  reverted before commit. Untouched existing values are preserved
   and no retrospective scan is required. Merge and journal replay apply the
   same checks to their effective writes. Invalid rules, unsupported field
   references and rejected values have the named reasons
