@@ -561,9 +561,31 @@ template <class Reader> void validate_removal(const Reader &view, const core::Pr
     }
 }
 
+template <class Reader>
+bool changes_concept_schema(const Reader &view, Uuid instance, std::string_view property) {
+    return (property == "extends" || property == "properties" || property == "name") &&
+           view.concept_of(instance) == core::builtins::concept_id;
+}
+
+template <class Reader>
+bool changes_write_validation(const Reader &view, const core::PropertyRef &slot) {
+    const auto &name = slot.property;
+    if (name == "validator" || name == "property_type" || name == "target_concept") {
+        return view.concept_of(slot.instance) == core::builtins::property_id;
+    }
+    if (name == "extends" || name == "properties") {
+        return view.concept_of(slot.instance) == core::builtins::concept_id;
+    }
+    return false;
+}
+
+enum class ConceptNames { unique, inherited_duplicates };
+
 // Concepts are supplied in the handle's visible order. Iterating their IDs is
 // sufficient; this does not copy values or scan ordinary model instances.
-template <class Reader> void validate_schema(const Reader &view, std::span<const Uuid> concepts) {
+template <class Reader>
+void validate_schema(const Reader &view, std::span<const Uuid> concepts,
+                     ConceptNames naming = ConceptNames::unique) {
     std::vector<std::string> names;
     for (const auto id : concepts) {
         detail::require_concept(view, id);
@@ -571,10 +593,12 @@ template <class Reader> void validate_schema(const Reader &view, std::span<const
         if (!name || !name->is_string() || name->as_string().empty()) {
             throw core::ValueError(core::ValueFault::empty_property_name);
         }
-        if (std::ranges::find(names, name->as_string()) != names.end()) {
-            throw core::ValueError(core::ValueFault::conflicting_definition);
+        if (naming == ConceptNames::unique) {
+            if (std::ranges::find(names, name->as_string()) != names.end()) {
+                throw core::ValueError(core::ValueFault::conflicting_definition);
+            }
+            names.push_back(name->as_string());
         }
-        names.push_back(name->as_string());
         (void)detail::definitions(view, id, detail::Purpose::candidate, true);
     }
 }

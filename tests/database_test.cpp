@@ -1,8 +1,11 @@
+#include <barrier>
+#include <exception>
 #include <iostream>
 #include <memory>
 #include <new>
 #include <stdexcept>
 #include <string_view>
+#include <thread>
 #include <gyldan/engine/database.h>
 
 namespace {
@@ -253,6 +256,105 @@ void complete_capture_replays_without_historical_source_draws() {
     after.commit();
     require(after.get(fixture.instance, "payload") == integer(3),
             "replayed database cannot continue with explicit source");
+}
+
+void overlay_name_collisions_replay_effects_and_rename() {
+    using Database = engine::BasicDatabase<Factory>;
+    Database database(database_id, {});
+    engine::CaptureJournal journal;
+    auto storage = database.open(base::CountingUuidSource{}, journal);
+    auto root = storage->get_handle("main");
+    const auto fixture = populate(root);
+    auto child = root.create_handle(core::HandleMode::overlay);
+    child.start_transaction();
+    const auto child_concept = child.create_instance(core::builtins::concept_id, "Reused");
+    child.commit();
+    root.start_transaction();
+    const auto root_concept = root.create_instance(core::builtins::concept_id, "Reused");
+    root.commit();
+
+    child.start_transaction();
+    child.set(fixture.instance, "payload", core::Key::none(), integer(9));
+    child.commit();
+    const auto verify_replay = [&](std::optional<core::Uuid> renamed) {
+        auto replayed = engine::replay_changes(
+            typename Database::ReplayReceiver(Database(database_id, {})), journal.snapshot());
+        auto replay_storage = replayed.open(base::CountingUuidSource{});
+        const auto replay_root = replay_storage->get_handle("main");
+        const auto replay_child = replay_root.children().front();
+        require(replay_child.version() == child.version() &&
+                    replay_child.get(fixture.instance, "payload") == integer(9),
+                "replay lost the ordinary overlay write across a visible name collision");
+        require(replay_root.find_concept("Reused") == root_concept &&
+                    replay_child.find_concept("Reused") ==
+                        (renamed ? root_concept : child_concept) &&
+                    replay_child.try_find_concept("Renamed") == renamed,
+                "replay changed overlay concept lookup order or failed to apply the rename");
+    };
+    verify_replay(std::nullopt);
+
+    child.start_transaction();
+    child.set(child_concept, "name", core::Key::none(), core::Value::string("Renamed"));
+    child.commit();
+    verify_replay(child_concept);
+
+    auto records = journal.snapshot();
+    records.back().records.back() = core::Records::set({child_concept, "name", core::Key::none()},
+                                                       core::Value::string("Thing"));
+    refuses<base::Damaged>(base::Damage::inconsistent, [&] {
+        engine::replay_changes(typename Database::ReplayReceiver(Database(database_id, {})),
+                               records);
+    });
+}
+
+void fixed_readers_enumerate_children_during_writes_and_adoption() {
+    engine::BasicDatabase<Factory> database(database_id, {});
+    auto first = database.open(base::CountingUuidSource{});
+    auto independent = database.open(base::CountingUuidSource{});
+    auto root = first->get_handle("main");
+    auto other_root = independent->get_handle("main");
+    auto writer = root.create_handle(core::HandleMode::overlay);
+    const auto reader = root.fixed();
+    constexpr int passes = 16;
+    std::barrier starting(3);
+    std::exception_ptr read_failure;
+    std::exception_ptr adoption_failure;
+    std::jthread reading([&] {
+        starting.arrive_and_wait();
+        try {
+            for (int pass = 0; pass != passes; ++pass) {
+                require(!reader.children().empty(), "fixed reader lost an admitted child");
+            }
+        } catch (...) {
+            read_failure = std::current_exception();
+        }
+    });
+    std::jthread adopting([&] {
+        starting.arrive_and_wait();
+        try {
+            for (int pass = 0; pass != passes; ++pass) {
+                other_root.create_handle(core::HandleMode::overlay);
+            }
+        } catch (...) {
+            adoption_failure = std::current_exception();
+        }
+    });
+    starting.arrive_and_wait();
+    for (int pass = 0; pass != passes; ++pass) {
+        writer.start_transaction();
+        writer.set_store("counter", core::Key::none(), integer(pass));
+        writer.commit();
+    }
+    reading.join();
+    adopting.join();
+    for (const auto &failure : {read_failure, adoption_failure}) {
+        if (failure) {
+            std::rethrow_exception(failure);
+        }
+    }
+    require(reader.children().size() == static_cast<std::size_t>(passes + 1) &&
+                writer.try_get_store("counter") == integer(passes - 1),
+            "concurrent adoption or child writes lost published state");
 }
 
 void value_validators_check_pending_writes_and_survive_replay() {
@@ -877,7 +979,7 @@ struct ControlledJournal {
     struct State {
         bool staging_io = false, staging_ordinary = false, confirmed_exception = false,
              returned_failure = false;
-        bool recovery_io = false;
+        bool recovery_io = false, commit_io = false;
         std::map<core::Uuid, core::Uuid> stopped;
         unsigned repairs = 0;
         unsigned durable_calls = 0;
@@ -927,6 +1029,11 @@ struct ControlledJournal {
 
         engine::JournalResult make_durable(const core::CommitBody &body) {
             ++state->durable_calls;
+            if (std::exchange(state->commit_io, false)) {
+                throw engine::JournalError(
+                    engine::JournalPhase::commit,
+                    {engine::Durability::refused, engine::JournalFailure::io, state->cause, {}});
+            }
             auto result = actual.make_durable(body);
             if (std::exchange(state->confirmed_exception, false)) {
                 throw engine::JournalError(engine::JournalPhase::commit,
@@ -970,6 +1077,51 @@ struct ControlledJournal {
         return {capture.begin(unit, attempt), state, unit, attempt};
     }
 };
+
+void retiring_a_session_preserves_a_rollback_only_siblings_view() {
+    engine::BasicDatabase<Factory> database(database_id, {});
+    ControlledJournal journal;
+    auto storage = database.open(base::CountingUuidSource{}, journal);
+    auto root = storage->get_handle("main");
+    const auto fixture = populate(root);
+    root.start_transaction();
+    root.set(fixture.instance, "payload", core::Key::none(), integer(1));
+    root.commit();
+    auto first = root.create_handle(core::HandleMode::overlay);
+    auto second = root.create_handle(core::HandleMode::overlay);
+    first.start_transaction();
+    journal.state->staging_io = true;
+    try {
+        first.set(fixture.instance, "payload", core::Key::none(), integer(2));
+        throw std::runtime_error("first sibling ignored staging I/O failure");
+    } catch (const engine::JournalError &error) {
+        require(error.phase() == engine::JournalPhase::staging, "wrong first sibling failure");
+    }
+    second.start_transaction();
+    second.set(fixture.instance, "payload", core::Key::none(), integer(3));
+    journal.state->commit_io = true;
+    try {
+        second.commit();
+        throw std::runtime_error("second sibling ignored publication failure");
+    } catch (const engine::JournalError &error) {
+        require(error.phase() == engine::JournalPhase::commit, "wrong second sibling failure");
+    }
+
+    auto fresh = database.open(base::CountingUuidSource{});
+    auto live_root = fresh->get_handle("main");
+    live_root.start_transaction();
+    live_root.set(fixture.instance, "payload", core::Key::none(), integer(4));
+    live_root.commit();
+    auto live_first = live_root.children().front();
+    live_first.start_transaction();
+    live_first.rollback();
+
+    refuses<core::StateError>(core::StateFault::stale_after_io_failure, [&] { first.commit(); });
+    refuses<core::StateError>(core::StateFault::stale_after_io_failure, [&] { first.rollback(); });
+    require(first.get(fixture.instance, "payload") == integer(1) &&
+                live_first.get(fixture.instance, "payload") == integer(4),
+            "ending a stale rollback-only sibling replaced its retained read view");
+}
 
 void failed_commit_preparation_ends_the_attempt() {
     engine::BasicDatabase<RetainedFactory> database(database_id, {});
@@ -1087,6 +1239,15 @@ void journal_failures_retain_accepted_pending_and_preserve_committed_outcomes() 
     }
     require(live.get(fixture.instance, "payload") == integer(3),
             "confirmed failure discarded retained pending view");
+    require(core::detail::ReadCapture::from(live).get(fixture.instance, "payload") == integer(3) &&
+                !core::detail::ReadCapture::from(live, core::SnapshotState::committed)
+                     .try_get(fixture.instance, "payload"),
+            "internal capture lost the difference between retained pending and committed reads");
+    refuses<core::StateError>(core::StateFault::stale_after_io_failure, [&] { live.snapshot(); });
+    refuses<core::StateError>(core::StateFault::stale_after_io_failure, [&] { live.fixed(); });
+    refuses<core::StateError>(core::StateFault::stale_after_io_failure, [&] { live.at(expected); });
+    refuses<core::StateError>(core::StateFault::stale_after_io_failure,
+                              [&] { live.at(live.version()); });
     require(fresh->transaction_outcome(live.uuid(), known_committed_attempt) ==
                 core::TransactionOutcome::committed(expected),
             "known commit was labelled noncommit");
@@ -1670,10 +1831,16 @@ int main(int argc, char **argv) {
             property_definition_creation_and_attachment_are_atomic();
             return 0;
         }
+        if (argc == 2 && std::string_view(argv[1]) == "registry-concurrency") {
+            fixed_readers_enumerate_children_during_writes_and_adoption();
+            return 0;
+        }
         lifecycle_versions_transactions_and_reopen();
         layered_modes_merge_store_and_history();
         distinct_sessions_and_shared_handle_copies();
         complete_capture_replays_without_historical_source_draws();
+        overlay_name_collisions_replay_effects_and_rename();
+        fixed_readers_enumerate_children_during_writes_and_adoption();
         value_validators_check_pending_writes_and_survive_replay();
         schema_edits_validate_effective_writes_before_commit();
         property_definition_creation_and_attachment_are_atomic();
@@ -1681,6 +1848,7 @@ int main(int argc, char **argv) {
         trusted_root_adoption_rebuilds_only_metadata_and_refreshes_published_roots();
         child_refusal_precedes_source_journal_factory_and_storage_work();
         journal_failures_retain_accepted_pending_and_preserve_committed_outcomes();
+        retiring_a_session_preserves_a_rollback_only_siblings_view();
         parent_adoption_and_required_unit_loading_do_not_touch_siblings();
         merge_requires_child_and_parent_authorities_across_engine_owners();
         parent_replay_adopts_without_child_io_then_repairs_only_required_child();

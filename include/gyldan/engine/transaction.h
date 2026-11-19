@@ -327,22 +327,10 @@ template <class Storage, class Attempt> class Transaction {
 
     void validate_candidate(const SchemaReader &view, core::Uuid instance,
                             std::string_view property) const {
-        if ((view.concept_of(instance) == core::builtins::concept_id) &&
-            (property == "extends" || property == "properties" || property == "name")) {
+        if (schema::changes_concept_schema(view, instance, property)) {
             const auto concepts = view.visible_concepts();
             schema::validate_schema(view, concepts);
         }
-    }
-
-    static bool changes_write_validation(const SchemaReader &view, const core::PropertyRef &slot) {
-        const auto &name = slot.property;
-        if (name == "validator" || name == "property_type" || name == "target_concept") {
-            return view.concept_of(slot.instance) == core::builtins::property_id;
-        }
-        if (name == "extends" || name == "properties") {
-            return view.concept_of(slot.instance) == core::builtins::concept_id;
-        }
-        return false;
     }
 
     static void validate_pending_schema(const SchemaReader &selected,
@@ -549,8 +537,8 @@ template <class Storage, class Attempt> class Transaction {
                         }
                     } else {
                         // A restored schema slot can still have governed other writes.
-                        schema_edited =
-                            schema_edited || changes_write_validation(selected, *operation.slot);
+                        schema_edited = schema_edited ||
+                                        schema::changes_write_validation(selected, *operation.slot);
                         const auto *final =
                             pending_->slots.find(model_detail::pending_slot_key(*operation.slot));
                         effective = final && final->value != original->value;

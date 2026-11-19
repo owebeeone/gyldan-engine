@@ -147,7 +147,11 @@ template <class Parent> class ProspectiveReader {
     const MergePlan &plan_;
 };
 
-template <class Parent> void validate(const MergePlan &plan, const Parent &parent) {
+namespace detail {
+enum class Validation { merge, ordinary_replay };
+
+template <class Parent>
+void validate_plan(const MergePlan &plan, const Parent &parent, Validation purpose) {
     for (std::size_t i = 0; i != plan.writes.size(); ++i) {
         for (std::size_t j = 0; j != i; ++j) {
             if (detail::same_slot(plan.writes[i].slot, plan.writes[j].slot)) {
@@ -169,13 +173,17 @@ template <class Parent> void validate(const MergePlan &plan, const Parent &paren
         if (!name->is_string() || name->as_string().empty()) {
             throw base::Damaged(base::Damage::invalid_value, "destination concept name");
         }
-        if (std::ranges::find(existing_names, name->as_string()) != existing_names.end()) {
-            throw base::Damaged(base::Damage::inconsistent, "destination concept names");
+        if (purpose == Validation::merge) {
+            if (std::ranges::find(existing_names, name->as_string()) != existing_names.end()) {
+                throw base::Damaged(base::Damage::inconsistent, "destination concept names");
+            }
+            existing_names.push_back(name->as_string());
         }
-        existing_names.push_back(name->as_string());
     }
     const ProspectiveReader candidate(parent, plan);
     std::vector<core::Uuid> introduced;
+    auto naming = purpose == Validation::merge ? schema::ConceptNames::unique
+                                               : schema::ConceptNames::inherited_duplicates;
     for (const auto &creation : plan.creates) {
         if (detail::contains(parent, creation.instance) ||
             std::ranges::find(introduced, creation.instance) != introduced.end()) {
@@ -184,6 +192,7 @@ template <class Parent> void validate(const MergePlan &plan, const Parent &paren
         introduced.push_back(creation.instance);
         if (creation.concept_id == core::builtins::concept_id) {
             concepts.push_back(creation.instance);
+            naming = schema::ConceptNames::unique;
         }
     }
     try {
@@ -192,7 +201,18 @@ template <class Parent> void validate(const MergePlan &plan, const Parent &paren
             // validation always uses the complete prospective logical state.
             (void)schema::concept_is_a(candidate, creation.concept_id, creation.concept_id);
         }
-        schema::validate_schema(candidate, concepts);
+        // A live overlay may inherit a collision from a later ancestor commit.
+        // Ordinary transactions can keep that state until a schema edit checks
+        // the names in the prospective view, including when repairing a name.
+        if (naming == schema::ConceptNames::inherited_duplicates &&
+            std::ranges::any_of(plan.writes, [&](const auto &write) {
+                return schema::changes_concept_schema(candidate, write.slot.instance,
+                                                      write.slot.property) ||
+                       schema::changes_write_validation(candidate, write.slot);
+            })) {
+            naming = schema::ConceptNames::unique;
+        }
+        schema::validate_schema(candidate, concepts, naming);
         for (const auto &write : plan.writes) {
             core::require_property_name(write.slot.property);
             if (write.value) {
@@ -207,6 +227,16 @@ template <class Parent> void validate(const MergePlan &plan, const Parent &paren
         // the prospective combination is a refused merge, not damaged bytes.
         throw core::ValueError(core::ValueFault::wrong_value_kind);
     }
+}
+} // namespace detail
+
+template <class Parent> void validate(const MergePlan &plan, const Parent &parent) {
+    detail::validate_plan(plan, parent, detail::Validation::merge);
+}
+
+template <class Parent>
+void validate_replayed_transaction(const MergePlan &plan, const Parent &parent) {
+    detail::validate_plan(plan, parent, detail::Validation::ordinary_replay);
 }
 
 namespace detail {

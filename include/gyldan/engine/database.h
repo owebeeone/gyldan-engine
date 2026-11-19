@@ -2,6 +2,8 @@
 // storage capabilities; journals/sources/process guards are explicit inputs.
 #pragma once
 #include <algorithm>
+#include <atomic>
+#include <exception>
 #include <functional>
 #include <map>
 #include <memory>
@@ -36,7 +38,9 @@ class JournalCommitOutcomeUnknown : public core::CommitOutcomeUnknown {
 
 // Providers can preserve their public refusal while asking Engine to retire
 // the session after a current storage admission loses a known physical file.
-struct StorageAdmissionLost {};
+struct StorageAdmissionLost {
+    std::exception_ptr cause{};
+};
 
 // Factory contract (all optional hooks are detected by their exact expressions):
 //   Storage; make(const UnitDefinition&) -> Storage, or make(Uuid) for simple
@@ -154,16 +158,24 @@ template <class Factory> class BasicDatabase {
             return *found;
         }
 
-        View historical(const std::shared_ptr<Unit> &unit, core::ChangeNumber change) const {
+        View historical(const std::shared_ptr<Unit> &unit, core::ChangeNumber change,
+                        Refresh refresh = Refresh::last_admitted) {
             std::lock_guard lock(metadata);
+            if (refresh == Refresh::current) {
+                refresh_unlocked(unit);
+            }
             const auto point = checkpoint_unlocked(unit, change);
             std::vector<Layer> layers{{unit->id, point->change, point->storage}};
             layers.insert(layers.end(), point->base.begin(), point->base.end());
             return View(std::move(layers), identity);
         }
 
-        View historical(const std::shared_ptr<Unit> &unit, const core::Version &version) const {
+        View historical(const std::shared_ptr<Unit> &unit, const core::Version &version,
+                        Refresh refresh = Refresh::last_admitted) {
             std::lock_guard lock(metadata);
+            if (refresh == Refresh::current) {
+                refresh_unlocked(unit);
+            }
             std::vector<Layer> layers;
             auto current = unit;
             for (const auto &coordinate : version.layers()) {
@@ -583,8 +595,8 @@ template <class Factory> class BasicDatabase {
         std::shared_ptr<const core::ViewGuard> process;
         std::map<core::Uuid, std::shared_ptr<Endpoint>> endpoints;
         std::map<core::Uuid, Repair> repairs;
-        bool closed = false;
-        bool stale = false;
+        std::atomic<bool> closed = false;
+        std::atomic<bool> stale = false;
 
         Session(std::shared_ptr<State> owner, Uuids source, Journal recording,
                 std::shared_ptr<const core::ViewGuard> guard)
@@ -665,26 +677,44 @@ template <class Factory> class BasicDatabase {
         }
 
         std::shared_ptr<Endpoint> endpoint(const std::shared_ptr<Unit> &unit) {
+            std::lock_guard lock(database->metadata);
+            if (closed) {
+                throw core::StateError(core::StateFault::closed_handle);
+            }
+            if (stale) {
+                throw core::StateError(core::StateFault::stale_after_io_failure);
+            }
             const auto found = endpoints.find(unit->id);
             if (found != endpoints.end()) {
                 return found->second;
             }
-            repairs.try_emplace(unit->id);
             auto result = std::make_shared<Endpoint>();
             endpoints.emplace(unit->id, result);
             return result;
         }
 
-        View read(const std::shared_ptr<Unit> &unit,
-                  const std::shared_ptr<Endpoint> &endpoint) const {
-            check();
-            if (endpoint->retained) {
-                return *endpoint->retained;
+        View read_unlocked(const std::shared_ptr<Unit> &unit, const Endpoint &endpoint,
+                           typename State::Refresh refresh = State::Refresh::current) const {
+            if (endpoint.retained) {
+                return *endpoint.retained;
             }
-            if (endpoint->transaction) {
-                return endpoint->transaction->logical->view();
+            if (endpoint.transaction) {
+                return endpoint.transaction->logical->view();
             }
-            return database->capture(unit);
+            if (refresh == State::Refresh::current && database->rebuilding) {
+                throw core::StateError(core::StateFault::rebuilding);
+            }
+            return View(database->capture_unlocked(unit, refresh), database->identity);
+        }
+
+        View read(const std::shared_ptr<Unit> &unit, const Endpoint &endpoint) const {
+            std::lock_guard lock(database->metadata);
+            return read_unlocked(unit, endpoint);
+        }
+
+        std::shared_ptr<Unit> registered_unit(core::Uuid id) const {
+            std::lock_guard lock(database->metadata);
+            return database->units.at(id);
         }
 
         void release(const std::shared_ptr<Unit> &unit, const std::shared_ptr<Endpoint> &endpoint,
@@ -703,8 +733,9 @@ template <class Factory> class BasicDatabase {
         }
 
         void prepare_failure_views() {
+            std::lock_guard lock(database->metadata);
             for (const auto &[id, endpoint] : endpoints) {
-                endpoint->failure_backup = read(database->units.at(id), endpoint);
+                endpoint->failure_backup = read_unlocked(database->units.at(id), *endpoint);
                 endpoint->base_failure_backup = endpoint->transaction
                                                     ? endpoint->transaction->logical->base_view()
                                                     : endpoint->failure_backup->committed();
@@ -712,28 +743,34 @@ template <class Factory> class BasicDatabase {
         }
 
         void fail_session(std::optional<core::Uuid> failed_attempt = {},
-                          bool rollback_visible = false) {
-            if (stale) {
-                return;
-            }
-            // Prepare complete logical retained views before candidate storage
-            // is abandoned; their pending tries do not point at new allocations.
-            for (const auto &[id, endpoint] : endpoints) {
-                if (!endpoint->failure_backup || !endpoint->base_failure_backup) {
-                    endpoint->failure_backup = read(database->units.at(id), endpoint);
-                    endpoint->base_failure_backup =
-                        endpoint->transaction ? endpoint->transaction->logical->base_view()
-                                              : endpoint->failure_backup->committed();
+                          bool rollback_visible = false,
+                          typename State::Refresh refresh = State::Refresh::current) {
+            {
+                std::lock_guard lock(database->metadata);
+                if (stale) {
+                    return;
                 }
+                // Prepare complete logical retained views before candidate storage
+                // is abandoned; their pending tries do not point at new allocations.
+                for (const auto &[id, endpoint] : endpoints) {
+                    if (refresh == State::Refresh::last_admitted || !endpoint->failure_backup ||
+                        !endpoint->base_failure_backup) {
+                        endpoint->failure_backup =
+                            read_unlocked(database->units.at(id), *endpoint, refresh);
+                        endpoint->base_failure_backup =
+                            endpoint->transaction ? endpoint->transaction->logical->base_view()
+                                                  : endpoint->failure_backup->committed();
+                    }
+                }
+                for (const auto &[id, endpoint] : endpoints) {
+                    (void)id;
+                    endpoint->retained = rollback_visible ? std::move(endpoint->base_failure_backup)
+                                                          : std::move(endpoint->failure_backup);
+                    endpoint->failure_backup.reset();
+                    endpoint->base_failure_backup.reset();
+                }
+                stale = true;
             }
-            for (const auto &[id, endpoint] : endpoints) {
-                (void)id;
-                endpoint->retained = rollback_visible ? std::move(endpoint->base_failure_backup)
-                                                      : std::move(endpoint->failure_backup);
-                endpoint->failure_backup.reset();
-                endpoint->base_failure_backup.reset();
-            }
-            stale = true;
             if constexpr (requires { database->factory.mark_stale(); }) {
                 try {
                     database->factory.mark_stale();
@@ -746,7 +783,10 @@ template <class Factory> class BasicDatabase {
                     if (!failed_attempt || attempt != *failed_attempt) {
                         outcome(id, attempt, core::TransactionOutcome::not_committed());
                     }
-                    release(database->units.at(id), endpoint);
+                    release(registered_unit(id), endpoint);
+                } else if (endpoint->rollback_error) {
+                    release(registered_unit(id), endpoint);
+                    endpoint->rollback_error = {};
                 }
             }
             if constexpr (requires { database->factory.retire_writing(); }) {
@@ -759,28 +799,12 @@ template <class Factory> class BasicDatabase {
         template <class Call> decltype(auto) with_storage_admission(Call &&call) {
             try {
                 return std::forward<Call>(call)();
-            } catch (const StorageAdmissionLost &) {
-                if (!stale) {
-                    // Capture only trusted publications or in-memory pending views.
-                    // Refreshing here could read a replacement or fail again.
-                    {
-                        std::lock_guard lock(database->metadata);
-                        for (const auto &[id, endpoint] : endpoints) {
-                            if (endpoint->transaction) {
-                                endpoint->failure_backup = endpoint->transaction->logical->view();
-                                endpoint->base_failure_backup =
-                                    endpoint->transaction->logical->base_view();
-                            } else {
-                                endpoint->failure_backup.emplace(
-                                    database->capture_unlocked(database->units.at(id),
-                                                               State::Refresh::last_admitted),
-                                    database->identity);
-                                endpoint->base_failure_backup =
-                                    endpoint->failure_backup->committed();
-                            }
-                        }
-                    }
-                    fail_session();
+            } catch (const StorageAdmissionLost &loss) {
+                // Capture only trusted publications or in-memory pending views.
+                // Refreshing here could read a replacement or fail again.
+                fail_session({}, false, State::Refresh::last_admitted);
+                if (loss.cause) {
+                    std::rethrow_exception(loss.cause);
                 }
                 throw;
             }
@@ -811,7 +835,7 @@ template <class Factory> class BasicDatabase {
 
         void acknowledge(const std::shared_ptr<Unit> &unit,
                          const std::shared_ptr<Endpoint> &endpoint) {
-            if (!endpoint->rollback_error) {
+            if (stale || !endpoint->rollback_error) {
                 return;
             }
             auto error = std::exchange(endpoint->rollback_error, {});
@@ -824,10 +848,9 @@ template <class Factory> class BasicDatabase {
         }
 
         void close_session() noexcept {
-            if (closed) {
+            if (closed.exchange(true)) {
                 return;
             }
-            closed = true;
             try {
                 process->check();
             } catch (...) {
@@ -840,9 +863,14 @@ template <class Factory> class BasicDatabase {
                 }
                 return;
             }
+            {
+                // Finish any registration already in progress. Later calls
+                // observe the closed session while holding the same lock.
+                std::lock_guard lock(database->metadata);
+            }
             for (auto &[id, endpoint] : endpoints) {
                 if (endpoint->transaction || endpoint->rollback_error) {
-                    release(database->units.at(id), endpoint, true);
+                    release(registered_unit(id), endpoint, true);
                     endpoint->rollback_error = {};
                     endpoint->retained.reset();
                 }
@@ -972,7 +1000,7 @@ template <class Factory> class BasicDatabase {
                 recover_if_needed(unit->id);
                 prepare_failure_views();
                 const auto base = database->capture(unit);
-                const auto attempt = next();
+                const auto attempt = reserve_repair_and_next(unit->id);
                 attempted = attempt;
                 outcome(unit->id, attempt, core::TransactionOutcome::unknown());
                 auto recording = journal.begin(unit->id, attempt);
@@ -1159,7 +1187,23 @@ template <class Factory> class BasicDatabase {
 
             View current() const {
                 session_->check();
-                return fixed_ ? *fixed_ : session_->read(unit_, endpoint_);
+                return fixed_ ? *fixed_ : session_->read(unit_, *endpoint_);
+            }
+
+            View snapshot_view(core::SnapshotState state) const {
+                if (state == core::SnapshotState::visible) {
+                    return current();
+                }
+                session_->check();
+                if (!fixed_ && endpoint_->transaction) {
+                    return endpoint_->transaction->logical->base_view();
+                }
+                return current().committed();
+            }
+
+            core::Handle capture_for_read(core::SnapshotState state) const override {
+                return core::Handle(
+                    std::make_shared<Handle>(session_, unit_, snapshot_view(state)));
             }
 
             void check_write_access() const {
@@ -1276,7 +1320,8 @@ template <class Factory> class BasicDatabase {
             Handle(std::shared_ptr<Session> session, std::shared_ptr<Unit> unit,
                    std::optional<View> fixed = {})
                 : session_(std::move(session)), unit_(std::move(unit)),
-                  endpoint_(session_->endpoint(unit_)), fixed_(std::move(fixed)) {}
+                  endpoint_(fixed ? nullptr : session_->endpoint(unit_)), fixed_(std::move(fixed)) {
+            }
 
             core::Uuid uuid() const override {
                 session_->check();
@@ -1319,15 +1364,21 @@ template <class Factory> class BasicDatabase {
             }
 
             core::Handle at(core::ChangeNumber change) const override {
-                session_->check();
+                session_->check_new_handle();
                 if (fixed_ && change > fixed_->layers().front().change) {
                     throw core::KeyError(core::KeyFault::unknown_change);
                 }
-                return session_->handle(unit_, session_->database->historical(unit_, change));
+                const auto refresh = fixed_ || endpoint_->transaction
+                                         ? State::Refresh::last_admitted
+                                         : State::Refresh::current;
+                return session_->with_storage_admission([&] {
+                    return session_->handle(unit_,
+                                            session_->database->historical(unit_, change, refresh));
+                });
             }
 
             core::Handle at(const core::Version &view) const override {
-                session_->check();
+                session_->check_new_handle();
                 if (fixed_ || endpoint_->transaction) {
                     const auto frontier =
                         fixed_ ? *fixed_ : endpoint_->transaction->logical->base_view();
@@ -1341,23 +1392,22 @@ template <class Factory> class BasicDatabase {
                         }
                     }
                 }
-                return session_->handle(unit_, session_->database->historical(unit_, view));
+                const auto refresh = fixed_ || endpoint_->transaction
+                                         ? State::Refresh::last_admitted
+                                         : State::Refresh::current;
+                return session_->with_storage_admission([&] {
+                    return session_->handle(unit_,
+                                            session_->database->historical(unit_, view, refresh));
+                });
             }
 
             core::Handle fixed() const override {
-                session_->check();
-                const auto view = fixed_ ? *fixed_
-                                  : endpoint_->transaction
-                                      ? endpoint_->transaction->logical->base_view()
-                                      : current();
-                return session_->handle(unit_, view.committed());
+                return snapshot(core::SnapshotState::committed);
             }
 
             core::Handle snapshot(core::SnapshotState state) const override {
-                if (state == core::SnapshotState::committed) {
-                    return fixed();
-                }
-                return session_->handle(unit_, current());
+                session_->check_new_handle();
+                return session_->handle(unit_, snapshot_view(state));
             }
 
             core::Handle ancestor(const core::Uuid &identity) const override {
@@ -2608,7 +2658,11 @@ template <class Factory> class BasicDatabase {
             }
             if (!lifecycle) {
                 try {
-                    merge::validate(plan, *candidate.base);
+                    if (candidate.header.kind == ReplayKind::transaction) {
+                        merge::validate_replayed_transaction(plan, *candidate.base);
+                    } else {
+                        merge::validate(plan, *candidate.base);
+                    }
                 } catch (const core::ValueError &) {
                     inconsistent();
                 } catch (const core::KeyError &) {
