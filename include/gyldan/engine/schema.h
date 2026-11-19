@@ -457,18 +457,6 @@ void validate_value(const Reader &view, Uuid instance, std::string_view property
     }
 }
 
-// Validate an effective write again when the transaction has changed the
-// applicable validators. Untouched readings stay in their original view.
-template <class Reader>
-void validate_pending_validator(const Reader &view, const core::PropertyRef &slot,
-                                const Value &value) {
-    const auto definition =
-        property_definition(view, view.concept_of(slot.instance), slot.property);
-    if (definition && definition->validator) {
-        detail::validate_definition_value(*definition, value);
-    }
-}
-
 // These extra checks apply to schema writes, still made through ordinary set.
 // The caller checks affected descendants/global concept names against its full
 // prospective view with validate_schema before installing a compound change.

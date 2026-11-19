@@ -334,11 +334,11 @@ template <class Storage, class Attempt> class Transaction {
         }
     }
 
-    void validate_pending_rules(const std::vector<SlotDelta> &writes) const {
+    void validate_pending_schema(const std::vector<SlotDelta> &writes) const {
         const SchemaReader selected(*this, pending_);
-        const auto changes_rule = [&](const SlotDelta &write) {
+        const auto changes_schema = [&](const SlotDelta &write) {
             const auto &name = write.slot.property;
-            if (name == "validator" || name == "property_type") {
+            if (name == "validator" || name == "property_type" || name == "target_concept") {
                 return selected.concept_of(write.slot.instance) == core::builtins::property_id;
             }
             if (name == "extends" || name == "properties") {
@@ -346,11 +346,18 @@ template <class Storage, class Attempt> class Transaction {
             }
             return false;
         };
-        if (std::ranges::any_of(writes, changes_rule)) {
-            for (const auto &write : writes) {
-                if (write.value) {
-                    schema::validate_pending_validator(selected, write.slot, *write.value);
-                }
+        if (!std::ranges::any_of(writes, changes_schema)) {
+            return;
+        }
+        // Replay validates the effective effects against their final schema.
+        // An accepted write may have used a different schema earlier in this transaction.
+        schema::validate_schema(selected, selected.visible_concepts());
+        for (const auto &write : writes) {
+            if (write.value) {
+                schema::validate_slot(selected, write.slot.instance, write.slot.property,
+                                      write.slot.key, *write.value);
+            } else {
+                schema::validate_removal(selected, write.slot);
             }
         }
     }
@@ -525,7 +532,7 @@ template <class Storage, class Attempt> class Transaction {
         if (result.creations.empty() && result.writes.empty() && result.store_writes.empty()) {
             return result;
         }
-        validate_pending_rules(result.writes);
+        validate_pending_schema(result.writes);
         result.change = after.next();
         std::vector<core::Uuid> creations;
         for (const auto &value : result.creations) {

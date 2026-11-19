@@ -311,6 +311,84 @@ void value_validators_check_pending_writes_and_survive_replay() {
             "replayed validator refused a passing value");
 }
 
+void schema_edits_validate_effective_writes_before_commit() {
+    using Database = engine::BasicDatabase<Factory>;
+    Database database(database_id, {});
+    engine::CaptureJournal journal;
+    auto storage = database.open(base::CountingUuidSource{}, journal);
+    auto root = storage->get_handle("main");
+    const auto fixture = populate(root);
+    const auto set_type = [&](std::string type) {
+        root.set(fixture.definition, "property_type", core::Key::none(),
+                 core::Value::string(std::move(type)));
+    };
+    const auto set_payload = [&](core::Value value) {
+        root.set(fixture.instance, "payload", core::Key::none(), std::move(value));
+    };
+    const auto set_target = [&](core::Uuid target) {
+        root.set(fixture.definition, "target_concept", core::Key::none(),
+                 core::Value::reference(target));
+    };
+
+    root.start_transaction();
+    set_type("number");
+    root.commit();
+    const auto before_type = root.version();
+    const auto type_records = journal.snapshot().size();
+
+    root.start_transaction();
+    set_payload(integer(7));
+    set_type("string");
+    refuses<core::ValueError>(core::ValueFault::wrong_value_kind, [&] { root.commit(); });
+    require(root.version() == before_type && journal.snapshot().size() == type_records &&
+                !root.try_get(fixture.instance, "payload"),
+            "an invalid effective write published with a type change");
+
+    root.start_transaction();
+    set_payload(integer(7));
+    set_type("string");
+    const auto text = core::Value::string("seven");
+    set_payload(text);
+    root.commit();
+    require(root.get(fixture.instance, "payload") == text,
+            "a superseded write blocked a valid effective write");
+
+    root.start_transaction();
+    const auto allowed_concept = root.create_instance(core::builtins::concept_id, "Allowed");
+    const auto other_concept = root.create_instance(core::builtins::concept_id, "Other");
+    const auto allowed = root.create_instance(allowed_concept, "");
+    const auto other = root.create_instance(other_concept, "");
+    set_type(std::string(core::type_name(core::PropertyType::concept_instance)));
+    root.commit();
+    const auto before_target = root.version();
+    const auto target_records = journal.snapshot().size();
+
+    root.start_transaction();
+    set_payload(core::Value::reference(other));
+    set_target(allowed_concept);
+    refuses<core::ValueError>(core::ValueFault::wrong_reference_target, [&] { root.commit(); });
+    require(root.version() == before_target && journal.snapshot().size() == target_records &&
+                root.get(fixture.instance, "payload") == text,
+            "an invalid effective reference published with a narrowed target");
+
+    root.start_transaction();
+    set_payload(core::Value::reference(other));
+    set_target(allowed_concept);
+    const auto reference = core::Value::reference(allowed);
+    set_payload(reference);
+    root.commit();
+
+    auto replayed = engine::replay_changes(
+        typename Database::ReplayReceiver(Database(database_id, {})), journal.snapshot());
+    auto replay_storage = replayed.open(base::CountingUuidSource{});
+    const auto after = replay_storage->get_handle("main");
+    require(after.version() == root.version() &&
+                after.get(fixture.instance, "payload") == reference &&
+                after.property_definition(fixture.concept_id, "payload")->target_concept ==
+                    allowed_concept,
+            "replay did not reproduce the effective write and the final schema");
+}
+
 struct BootstrapFailureJournal {
     struct State {
         bool fail = true;
@@ -1524,11 +1602,16 @@ int main(int argc, char **argv) {
             repeated_close_keeps_the_original_publication();
             return 0;
         }
+        if (argc == 2 && std::string_view(argv[1]) == "commit-schema") {
+            schema_edits_validate_effective_writes_before_commit();
+            return 0;
+        }
         lifecycle_versions_transactions_and_reopen();
         layered_modes_merge_store_and_history();
         distinct_sessions_and_shared_handle_copies();
         complete_capture_replays_without_historical_source_draws();
         value_validators_check_pending_writes_and_survive_replay();
+        schema_edits_validate_effective_writes_before_commit();
         failed_bootstrap_retries_without_a_second_root_lifecycle();
         trusted_root_adoption_rebuilds_only_metadata_and_refreshes_published_roots();
         child_refusal_precedes_source_journal_factory_and_storage_work();

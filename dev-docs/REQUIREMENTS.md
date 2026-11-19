@@ -344,12 +344,13 @@ own changes. A **view** and its **version** are defined in ENG-131.
 - **ENG-57.** Engine evaluates a property's value-only `validator` rule
   when assigning a value. Installing or changing a rule checks the tree,
   the declared type and the current default. Assigning a default checks the
-  installed rule. A change to which rules apply also checks effective
-  writes in the same pending commit against its final schema. Untouched
-  existing values are preserved and no retrospective scan is required.
-  Merge and journal replay apply the same checks to their effective
-  writes. Invalid rules, unsupported field references and rejected values
-  have the named reasons `invalid_validator`, `unsupported_validator`
+  installed rule. Changes to types, reference targets, validators or
+  inherited property bindings also check effective writes in the pending
+  commit against its final schema. Untouched existing values are preserved
+  and no retrospective scan is required. Merge and journal replay apply the
+  same checks to their effective writes. Invalid rules, unsupported field
+  references and rejected values have the named reasons
+  `invalid_validator`, `unsupported_validator`
   and `validator_failed`. Cross-field rules are refused until their
   transaction and activation semantics are implemented.
 
