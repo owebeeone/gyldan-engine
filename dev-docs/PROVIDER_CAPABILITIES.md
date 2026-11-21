@@ -44,9 +44,18 @@ bytes; Engine never converts it to an ordinal or predicts a future endpoint.
 
 `ModelLayout::publication(writer, own_attempt, prior_bytes)` writes the actual
 attempt UUID and opaque prior coordinate into the candidate's indexed model
-root. These writes precede the journal durability hook and are published through
-the same Base anchor/object-table/tree root. They are not a separately updated
-sidecar. `ModelLayout::publication(read)` returns the represented coordinates.
+root. The row holds the UUID's sixteen bytes inline, then the prior
+coordinate's length as a word and its bytes; unlike other model UUIDs, the
+attempt UUID adds no canonical-pool entry. These writes precede the journal
+durability hook and are published through the same Base anchor/object-table/tree
+root. They are not a separately updated sidecar. `ModelLayout::publication(read)`
+returns the represented coordinates. There is one row layout and no legacy
+reader. An earlier alpha row held a pool ID where the UUID now starts. Engine
+treats the prior as opaque, so whether such a row is refused depends on the
+provider's prior. Shared's `JournalPublication` prior, the only persisted one,
+follows its length-framed position with a flag byte, so an earlier alpha row
+written with it fails this decoder with named damage rather than being read as
+a UUID. A prior that is only its length and its bytes would not be caught.
 
 `JournalResult` preserves confirmed/refused/unknown durability, ordinary versus
 I/O failure, and the original and cleanup exceptions. `JournalError` also
