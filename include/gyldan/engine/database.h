@@ -1677,6 +1677,15 @@ template <class Factory> class BasicDatabase {
 
             std::vector<core::PropertyRef>
             changed_properties(const core::LayerChange &change) const override {
+                return change_metadata(change).touched;
+            }
+
+            std::vector<core::Uuid>
+            created_instances(const core::LayerChange &change) const override {
+                return change_metadata(change).creations;
+            }
+
+            UnitHistoryMetadata change_metadata(const core::LayerChange &change) const {
                 const auto view = current();
                 const auto layer = std::ranges::find_if(view.layers(), [&](const auto &selected) {
                     return selected.handle == change.handle;
@@ -1684,7 +1693,7 @@ template <class Factory> class BasicDatabase {
                 if (layer == view.layers().end() || change.change > layer->change) {
                     throw core::KeyError(core::KeyFault::unknown_change);
                 }
-                return lookup()(change)->history_metadata().touched;
+                return lookup()(change)->history_metadata();
             }
 
             core::ChangeNumber
