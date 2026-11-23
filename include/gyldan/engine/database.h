@@ -1611,6 +1611,15 @@ template <class Factory> class BasicDatabase {
                 return make_query_cursor(view, view.committed(), id, condition, session_->guard());
             }
 
+            std::vector<core::Uuid> instance_ids(const core::Uuid &id) const override {
+                return matching_instances(current(), id, std::nullopt, session_->guard());
+            }
+
+            std::vector<core::Uuid> find_ids(const core::Uuid &id,
+                                             const core::Condition &condition) const override {
+                return matching_instances(current(), id, condition, session_->guard());
+            }
+
             std::optional<core::LayerChange>
             previous_transaction(core::ChangeNumber before) const override {
                 const auto view = current();

@@ -305,6 +305,34 @@ core::InstanceCursor make_query_cursor(Reader reader, SchemaReader schema_reader
         std::move(context), std::move(condition), std::move(candidates), std::move(metadata)));
 }
 
+// Identities only: the instances make_query_cursor would return, in the same
+// order and after the same condition validation, without capturing the
+// descriptor graph or reading each candidate's concept. Graph selections
+// (gyldan/core/graph.h) need nothing more.
+template <class Reader>
+std::vector<core::Uuid> matching_instances(const Reader &reader, core::Uuid concept_id,
+                                           const std::optional<core::Condition> &condition,
+                                           const std::shared_ptr<const core::ViewGuard> &guard) {
+    if (!guard) {
+        throw core::StateError(core::StateFault::no_provider);
+    }
+    guard->check();
+    core::with_query_errors(
+        [&] { query_detail::validate_condition(reader, concept_id, condition); });
+    std::set<core::Uuid> seen;
+    std::vector<core::Uuid> found;
+    for (const auto instance : reader.instances_of(concept_id)) {
+        if (!seen.insert(instance).second) {
+            continue;
+        }
+        if (!condition ||
+            core::evaluate_condition(*condition, query_detail::InstanceReader(reader, instance))) {
+            found.push_back(instance);
+        }
+    }
+    return found;
+}
+
 template <class Reader>
 core::InstanceCursor make_query_cursor(Reader reader, core::Uuid concept_id,
                                        std::optional<core::Condition> condition,
