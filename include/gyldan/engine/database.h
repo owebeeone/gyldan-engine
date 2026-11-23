@@ -1185,9 +1185,37 @@ template <class Factory> class BasicDatabase {
             std::shared_ptr<Endpoint> endpoint_;
             std::optional<View> fixed_;
 
+            // Derived concepts for the last schema state this handle listed.
+            // Committed layers are fixed for a version and a pending delta is
+            // immutable, so the pair identifies the state; holding the delta
+            // keeps its address from being reused.
+            struct Descendants {
+                std::mutex mutex;
+                std::optional<core::Version> version;
+                std::shared_ptr<const PendingDelta> pending;
+                std::shared_ptr<ConceptDescendants> concepts;
+            };
+            std::shared_ptr<Descendants> descendants_ = std::make_shared<Descendants>();
+
             View current() const {
                 session_->check();
                 return fixed_ ? *fixed_ : session_->read(unit_, *endpoint_);
+            }
+
+            // current(), carrying this handle's derived-concept cache, for
+            // listing instances.
+            View listing() const {
+                auto view = current();
+                auto version = view.version();
+                const std::lock_guard lock(descendants_->mutex);
+                auto &cache = *descendants_;
+                if (!cache.concepts || cache.version != version ||
+                    cache.pending != view.pending()) {
+                    cache.version = std::move(version);
+                    cache.pending = view.pending();
+                    cache.concepts = std::make_shared<ConceptDescendants>();
+                }
+                return view.with_descendants(cache.concepts);
             }
 
             View snapshot_view(core::SnapshotState state) const {
@@ -1202,8 +1230,8 @@ template <class Factory> class BasicDatabase {
             }
 
             core::Handle capture_for_read(core::SnapshotState state) const override {
-                return core::Handle(
-                    std::make_shared<Handle>(session_, unit_, snapshot_view(state)));
+                return core::Handle(std::make_shared<Handle>(session_, unit_,
+                                                             snapshot_view(state), descendants_));
             }
 
             void check_write_access() const {
@@ -1321,6 +1349,15 @@ template <class Factory> class BasicDatabase {
                    std::optional<View> fixed = {})
                 : session_(std::move(session)), unit_(std::move(unit)),
                   endpoint_(fixed ? nullptr : session_->endpoint(unit_)), fixed_(std::move(fixed)) {
+            }
+
+            // A captured read shares its source's derived-concept cache, so
+            // repeated captures of an unchanged view list without rebuilding
+            // it. The cache checks its key on every listing.
+            Handle(std::shared_ptr<Session> session, std::shared_ptr<Unit> unit, View fixed,
+                   std::shared_ptr<Descendants> descendants)
+                : Handle(std::move(session), std::move(unit), std::move(fixed)) {
+                descendants_ = std::move(descendants);
             }
 
             core::Uuid uuid() const override {
@@ -1600,24 +1637,24 @@ template <class Factory> class BasicDatabase {
             }
 
             core::InstanceCursor instances_of(const core::Uuid &id) const override {
-                const auto view = current();
+                const auto view = listing();
                 return make_query_cursor(view, view.committed(), id, std::nullopt,
                                          session_->guard());
             }
 
             core::InstanceCursor find(const core::Uuid &id,
                                       const core::Condition &condition) const override {
-                const auto view = current();
+                const auto view = listing();
                 return make_query_cursor(view, view.committed(), id, condition, session_->guard());
             }
 
             std::vector<core::Uuid> instance_ids(const core::Uuid &id) const override {
-                return matching_instances(current(), id, std::nullopt, session_->guard());
+                return matching_instances(listing(), id, std::nullopt, session_->guard());
             }
 
             std::vector<core::Uuid> find_ids(const core::Uuid &id,
                                              const core::Condition &condition) const override {
-                return matching_instances(current(), id, condition, session_->guard());
+                return matching_instances(listing(), id, condition, session_->guard());
             }
 
             std::optional<core::LayerChange>

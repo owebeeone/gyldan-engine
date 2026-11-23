@@ -2,8 +2,11 @@
 // are resolved anew in every layer and never cross the owning unit boundary.
 #pragma once
 #include <algorithm>
+#include <map>
 #include <memory>
+#include <mutex>
 #include <optional>
+#include <set>
 #include <string_view>
 #include <utility>
 #include <vector>
@@ -128,6 +131,39 @@ struct PendingDelta {
         std::ranges::reverse(result);
         return result;
     }
+};
+
+// The strict descendants of every visible concept, each list in
+// visible_concepts() order. Built on first use from one ancestry walk per
+// concept, so a view that carries it lists derived instances without walking
+// every concept on each call. It describes only the schema state it was built
+// from: its owner keys it by committed version and pending delta.
+class ConceptDescendants {
+  public:
+    template <class View>
+    const std::vector<core::Uuid> &of(const View &view, core::Uuid concept_id) {
+        std::call_once(built_, [&] { build(view); });
+        const auto found = descendants_.find(concept_id);
+        return found == descendants_.end() ? none_ : found->second;
+    }
+
+  private:
+    template <class View> void build(const View &view) {
+        descendants_.clear();
+        for (const auto candidate : view.visible_concepts()) {
+            const auto ancestors =
+                schema::detail::ancestry(view, candidate, schema::detail::Purpose::reading);
+            for (const auto ancestor : ancestors) {
+                if (ancestor != candidate) {
+                    descendants_[ancestor].push_back(candidate);
+                }
+            }
+        }
+    }
+
+    std::once_flag built_;
+    std::map<core::Uuid, std::vector<core::Uuid>> descendants_;
+    std::vector<core::Uuid> none_;
 };
 
 template <class Storage> class ModelView {
@@ -303,15 +339,31 @@ template <class Storage> class ModelView {
         return exact_instances(core::builtins::concept_id);
     }
 
+    // The same view, listing derived concepts from `descendants`, which must
+    // describe this view's schema state.
+    ModelView with_descendants(std::shared_ptr<ConceptDescendants> descendants) const {
+        auto result = *this;
+        result.descendants_ = std::move(descendants);
+        return result;
+    }
+
     std::vector<core::Uuid> instances_of(core::Uuid concept_id) const {
         schema::detail::require_concept(*this, concept_id);
         auto result = exact_instances(concept_id);
-        for (const auto candidate : visible_concepts()) {
-            if (candidate == concept_id || !schema::concept_is_a(*this, candidate, concept_id)) {
-                continue;
-            }
+        const auto append = [&](core::Uuid candidate) {
             auto derived = exact_instances(candidate);
             result.insert(result.end(), derived.begin(), derived.end());
+        };
+        if (descendants_) {
+            for (const auto candidate : descendants_->of(*this, concept_id)) {
+                append(candidate);
+            }
+            return result;
+        }
+        for (const auto candidate : visible_concepts()) {
+            if (candidate != concept_id && schema::concept_is_a(*this, candidate, concept_id)) {
+                append(candidate);
+            }
         }
         return result;
     }
@@ -319,18 +371,21 @@ template <class Storage> class ModelView {
   private:
     std::vector<core::Uuid> exact_instances(core::Uuid concept_id) const {
         std::vector<core::Uuid> result;
+        std::set<core::Uuid> seen;
+        const auto add = [&](core::Uuid instance) {
+            if (seen.insert(instance).second) {
+                result.push_back(instance);
+            }
+        };
         for (const auto &layer : layers_) {
             for (const auto instance : Layout::instances_of(layer.storage, concept_id)) {
-                if (std::ranges::find(result, instance) == result.end()) {
-                    result.push_back(instance);
-                }
+                add(instance);
             }
         }
         if (pending_) {
             for (const auto &created : pending_->creation_order()) {
-                if (created.concept_id == concept_id &&
-                    std::ranges::find(result, created.instance) == result.end()) {
-                    result.push_back(created.instance);
+                if (created.concept_id == concept_id) {
+                    add(created.instance);
                 }
             }
         }
@@ -340,6 +395,7 @@ template <class Storage> class ModelView {
     std::vector<Layer> layers_;
     core::DatabaseIdentity database_;
     std::shared_ptr<const PendingDelta> pending_;
+    std::shared_ptr<ConceptDescendants> descendants_;
     std::optional<core::Uuid> pending_revision_;
     std::optional<core::Uuid> transaction_uuid_;
     core::RevisionNumber revision_ = core::RevisionNumber::initial();
