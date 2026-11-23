@@ -1,11 +1,16 @@
 #include <barrier>
+#include <cstddef>
 #include <exception>
 #include <iostream>
+#include <map>
 #include <memory>
 #include <new>
+#include <optional>
 #include <stdexcept>
 #include <string_view>
 #include <thread>
+#include <utility>
+#include <vector>
 #include <gyldan/engine/database.h>
 
 namespace {
@@ -256,6 +261,93 @@ void complete_capture_replays_without_historical_source_draws() {
     after.commit();
     require(after.get(fixture.instance, "payload") == integer(3),
             "replayed database cannot continue with explicit source");
+}
+
+// Keeps each unit's storage so a test can read the rows the database wrote.
+struct RecordingFactory {
+    using Storage = Factory::Storage;
+    std::shared_ptr<std::map<core::Uuid, Storage>> made =
+        std::make_shared<std::map<core::Uuid, Storage>>();
+
+    Storage make(core::Uuid unit) const {
+        auto storage = Factory{}.make(unit);
+        made->insert_or_assign(unit, storage);
+        return storage;
+    }
+};
+
+using IndexedRows = std::vector<std::pair<base::Bytes, base::Bytes>>;
+
+IndexedRows indexed_rows(const Factory::Storage::View &view) {
+    IndexedRows result;
+    view.for_prefix(Factory::Storage::KeyView{}, [&](auto key, auto value) {
+        const auto key_bytes = engine::model_detail::model_bytes(key);
+        const auto value_bytes = engine::model_detail::model_bytes(value);
+        result.emplace_back(base::Bytes(key_bytes.begin(), key_bytes.end()),
+                            base::Bytes(value_bytes.begin(), value_bytes.end()));
+    });
+    return result;
+}
+
+void live_and_replayed_publications_are_byte_identical_and_pool_free() {
+    using Database = engine::BasicDatabase<RecordingFactory>;
+    using Layout = engine::ModelLayout<Factory::Storage>;
+    const RecordingFactory live_units;
+    Database database(database_id, live_units);
+    engine::CaptureJournal journal;
+    auto storage = database.open(base::CountingUuidSource{}, journal);
+    auto root = storage->get_handle("main");
+    const auto fixture = populate(root);
+    root.start_transaction();
+    root.set(fixture.instance, "payload", core::Key::none(), integer(1));
+    root.commit();
+    auto child = root.create_handle(core::HandleMode::overlay);
+    child.start_transaction();
+    child.set(fixture.instance, "payload", core::Key::none(), integer(2));
+    child.commit();
+    child.merge_all_to_parent();
+    root.start_transaction();
+    root.set_store("setting", core::Key::none(), core::Value::null());
+    root.commit();
+    // The root's newest publication is then the parent-writer row of a child creation.
+    const auto last = root.create_handle(core::HandleMode::cow);
+
+    const RecordingFactory replay_units;
+    auto replayed = engine::replay_changes(
+        typename Database::ReplayReceiver(Database(database_id, replay_units)), journal.snapshot());
+    auto replay_storage = replayed.open(base::CountingUuidSource{});
+    const auto after = replay_storage->get_handle("main");
+    require(after.version() == root.version() && after.children().size() == 2 &&
+                after.children().back().uuid() == last.uuid(),
+            "replay did not reproduce the root and its children");
+    require(live_units.made->size() == 3 && replay_units.made->size() == 3,
+            "live or replayed database made an unexpected unit");
+
+    std::size_t publications = 0;
+    for (const auto &[unit, live] : *live_units.made) {
+        const auto found = replay_units.made->find(unit);
+        require(found != replay_units.made->end(), "replay did not make a live unit");
+        const auto newest = live.latest();
+        require(unit != root.uuid() || Layout::publication(newest),
+                "the root's newest generation has no parent-writer publication");
+        std::optional live_view = newest;
+        std::optional replay_view = found->second.latest();
+        while (live_view && replay_view) {
+            require(indexed_rows(*live_view) == indexed_rows(*replay_view),
+                    "live and replayed generations hold different indexed rows");
+            if (const auto link = Layout::publication(*live_view)) {
+                ++publications;
+                require(!Layout::find_uuid(*live_view, link->attempt) &&
+                            !Layout::find_uuid(*replay_view, link->attempt),
+                        "a publication added its attempt UUID to the canonical pool");
+            }
+            live_view = live_view->previous();
+            replay_view = replay_view->previous();
+        }
+        require(!live_view && !replay_view,
+                "live and replayed units hold different numbers of generations");
+    }
+    require(publications != 0, "no generation held a publication row");
 }
 
 void overlay_name_collisions_replay_effects_and_rename() {
@@ -1839,6 +1931,7 @@ int main(int argc, char **argv) {
         layered_modes_merge_store_and_history();
         distinct_sessions_and_shared_handle_copies();
         complete_capture_replays_without_historical_source_draws();
+        live_and_replayed_publications_are_byte_identical_and_pool_free();
         overlay_name_collisions_replay_effects_and_rename();
         fixed_readers_enumerate_children_during_writes_and_adoption();
         value_validators_check_pending_writes_and_survive_replay();

@@ -640,6 +640,74 @@ void nested_birth_is_immutable_but_bounded_by_parent_ancestry() {
                                [&] { static_cast<void>(Metadata::child_definition(bad, id(3))); });
     }
 }
+
+void publication_row_holds_its_attempt_uuid_inline_and_names_its_damage() {
+    Unit unit;
+    const auto row = Layout::prefix(Layout::Index::publication);
+    auto writer = unit.storage.begin();
+    Metadata::write(*writer, root_descriptor());
+    const auto before = Layout::intern_text(*writer, "before publication");
+    Layout::publication(*writer, id(900), base::Bytes{});
+    const auto after = Layout::intern_text(*writer, "after publication");
+    require(engine::InternIdCodec::to_external(after) ==
+                    engine::InternIdCodec::to_external(before) + 1 &&
+                !Layout::find_uuid(*writer, id(900)),
+            "publication interned its attempt UUID");
+    const auto empty = writer->commit();
+    require(Layout::publication(empty)->attempt == id(900) &&
+                Layout::publication(empty)->prior.empty() && !Layout::find_uuid(empty, id(900)),
+            "absent prior coordinate or pool-free attempt did not round-trip");
+    require(raw(empty, row).size() == Layout::publication_prior_at,
+            "absent prior coordinate is not an inline UUID and a zero length");
+
+    const base::Bytes prior{7, 8, 9};
+    auto second = unit.storage.begin();
+    Layout::publication(*second, id(901), prior);
+    const auto published = second->commit();
+    const auto original = raw(published, row);
+    base::Bytes expected;
+    base::append(expected, id(901).bytes());
+    engine::model_detail::append_word(expected, prior.size());
+    base::append(expected, prior);
+    require(original == expected && Layout::publication(published)->attempt == id(901) &&
+                Layout::publication(published)->prior == prior,
+            "publication row is not the inline UUID, prior length and prior");
+
+    const auto corrupt = [&](base::Bytes bytes, base::Damage reason) {
+        auto candidate = unit.storage.begin();
+        put(*candidate, row, bytes);
+        const auto bad = candidate->commit();
+        refuses<base::Damaged>(reason, [&] { static_cast<void>(Layout::publication(bad)); });
+        require(Layout::publication(published)->attempt == id(901),
+                "damaged successor changed a held publication");
+    };
+    auto bytes = original;
+    bytes.resize(Layout::publication_prior_at - 1);
+    corrupt(bytes, base::Damage::cut_short);
+    bytes = original;
+    bytes.pop_back();
+    corrupt(bytes, base::Damage::inconsistent);
+    bytes = original;
+    bytes.push_back(0);
+    corrupt(bytes, base::Damage::inconsistent);
+    bytes = original;
+    replace_word(bytes, Layout::publication_length_at, prior.size() + 1);
+    corrupt(bytes, base::Damage::inconsistent);
+
+    // An earlier alpha's row, [pool ID][prior length][prior], is refused rather
+    // than read as a UUID. Shared's prior starts with its own length word.
+    base::Bytes framed;
+    engine::model_detail::append_word(framed, prior.size());
+    base::append(framed, prior);
+    framed.push_back(0);
+    base::Bytes earlier;
+    engine::model_detail::append_word(earlier, 1);
+    engine::model_detail::append_word(earlier, framed.size());
+    base::append(earlier, framed);
+    corrupt(earlier, base::Damage::inconsistent);
+    earlier.resize(16);
+    corrupt(earlier, base::Damage::cut_short);
+}
 } // namespace
 
 int main() {
@@ -654,6 +722,7 @@ int main() {
         legacy_metadata_is_readable_without_inventing_child_definition_authority();
         child_definition_ordinal_owner_and_birth_damage_are_refused();
         nested_birth_is_immutable_but_bounded_by_parent_ancestry();
+        publication_row_holds_its_attempt_uuid_inline_and_names_its_damage();
     } catch (const std::exception &error) {
         std::cerr << error.what() << '\n';
         return 1;

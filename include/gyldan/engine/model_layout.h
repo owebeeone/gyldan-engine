@@ -1,6 +1,9 @@
 // Private indexed model representation. UUID/name bytes exist in the unit's
 // canonical pool; persistent rows and reference cells contain only local IDs.
+// The one exception is the publication row, which holds its attempt UUID inline.
 #pragma once
+#include <algorithm>
+#include <cstddef>
 #include <cstdint>
 #include <limits>
 #include <optional>
@@ -354,10 +357,15 @@ template <class Storage> struct ModelLayout {
         return bytes ? cell(read, model_detail::model_bytes(*bytes)) : Slot{};
     }
 
+    // The publication row is the attempt UUID's sixteen bytes, the prior
+    // coordinate's length as a word, then the prior coordinate. The UUID is
+    // stored as is: a commit adds nothing to the canonical pool for it.
+    static constexpr std::size_t publication_length_at = core::Uuid::Bytes{}.size();
+    static constexpr std::size_t publication_prior_at = publication_length_at + 8;
+
     static void publication(Writer &writer, core::Uuid attempt, base::ByteView prior) {
-        const auto identity = intern_uuid(writer, attempt);
         base::Bytes bytes;
-        model_detail::append_word(bytes, InternIdCodec::to_external(identity));
+        base::append(bytes, attempt.bytes());
         model_detail::append_word(bytes, static_cast<std::uint64_t>(prior.size()));
         base::append(bytes, prior);
         const auto row = prefix(Index::publication);
@@ -371,16 +379,19 @@ template <class Storage> struct ModelLayout {
             return std::nullopt;
         }
         const auto bytes = model_detail::model_bytes(*found);
-        if (bytes.size() < 16) {
+        if (bytes.size() < publication_prior_at) {
             throw base::Damaged(base::Damage::cut_short);
         }
-        const auto size = model_detail::word(bytes.subspan(8, 8));
-        if (size != bytes.size() - 16) {
+        const auto size = model_detail::word(bytes.subspan(publication_length_at, 8));
+        if (size != bytes.size() - publication_prior_at) {
             throw base::Damaged(base::Damage::inconsistent, "publication mark length");
         }
-        return PublicationLink{
-            uuid(read, InternIdCodec::from_external(model_detail::word(bytes.first(8)))),
-            base::Bytes(bytes.begin() + 16, bytes.end())};
+        const auto inline_uuid = bytes.first(publication_length_at);
+        core::Uuid::Bytes attempt{};
+        std::copy(inline_uuid.begin(), inline_uuid.end(), attempt.begin());
+        const auto prior = bytes.subspan(publication_prior_at);
+        return PublicationLink{core::Uuid::from_bytes(attempt),
+                               base::Bytes(prior.begin(), prior.end())};
     }
 
     template <class Read> static Slot cell(Read &read, base::ByteView bytes) {
