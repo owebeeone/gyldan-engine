@@ -230,39 +230,58 @@ template <class Storage> class ModelView {
         return Layout::store_slot(layers_.front().storage, property, key).value;
     }
 
-    core::Uuid concept_of(core::Uuid instance) const {
+    // A masking tombstone still has a supplying layer in migration evidence.
+    struct ResolvedSlot {
+        std::optional<core::Value> value;
+        std::optional<core::Uuid> layer;
+    };
+
+    std::optional<std::pair<core::Uuid, core::Uuid>> instance_origin(core::Uuid instance) const {
         if (pending_) {
             const auto key = model_detail::pending_instance_key(instance);
             if (const auto found = pending_->instances.find(key)) {
-                return found->concept_id;
+                return std::pair{found->concept_id, layers_.front().handle};
             }
         }
         for (const auto &layer : layers_) {
             if (const auto found = Layout::instance(layer.storage, instance)) {
-                return found->concept_id;
+                return std::pair{found->concept_id, layer.handle};
             }
         }
+        return std::nullopt;
+    }
+
+    core::Uuid concept_of(core::Uuid instance) const {
+        if (const auto found = instance_origin(instance)) {
+            return found->first;
+        }
         throw core::KeyError(core::KeyFault::unknown_instance);
+    }
+
+    ResolvedSlot resolve_slot(core::Uuid instance, std::string_view property,
+                              const core::Key &key) const {
+        core::require_property_name(property);
+        const core::PropertyRef slot{instance, std::string(property), key};
+        if (pending_) {
+            const auto encoded = model_detail::pending_slot_key(slot);
+            if (const auto found = pending_->slots.find(encoded)) {
+                return {found->value, layers_.front().handle};
+            }
+        }
+        for (const auto &layer : layers_) {
+            const auto found = Layout::slot(layer.storage, slot);
+            if (found.found) {
+                return {found.value, layer.handle};
+            }
+        }
+        return {};
     }
 
     std::optional<core::Value> try_get(core::Uuid instance, std::string_view property,
                                        const core::Key &key = core::Key::none()) const {
         core::require_property_name(property);
         (void)concept_of(instance);
-        const core::PropertyRef slot{instance, std::string(property), key};
-        if (pending_) {
-            const auto encoded = model_detail::pending_slot_key(slot);
-            if (const auto found = pending_->slots.find(encoded)) {
-                return found->value;
-            }
-        }
-        for (const auto &layer : layers_) {
-            const auto found = Layout::slot(layer.storage, slot);
-            if (found.found) {
-                return found.value;
-            }
-        }
-        return std::nullopt;
+        return resolve_slot(instance, property, key).value;
     }
 
     std::vector<core::Key> keys(core::Uuid instance, std::string_view property) const {

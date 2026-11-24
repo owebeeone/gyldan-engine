@@ -266,6 +266,10 @@ template <class Base> class UnitStorage {
             return root_.is_null();
         }
 
+        base::ByteCount payload_limit() const noexcept {
+            return storage_detail::value_payload_limit(context_->table.largest_object());
+        }
+
         auto generation() const {
             if (anchor_.is_null()) {
                 return view_.number();

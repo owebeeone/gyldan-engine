@@ -16,6 +16,7 @@
 #include <gyldan/base/uuid_source.h>
 #include <gyldan/core/storage.h>
 #include <gyldan/engine/merge.h>
+#include <gyldan/engine/migration.h>
 #include <gyldan/engine/query.h>
 #include <gyldan/engine/transaction.h>
 #include <gyldan/engine/database_history.h>
@@ -497,6 +498,9 @@ template <class Factory> class BasicDatabase {
             std::unique_ptr<Open> transaction;
             std::optional<View> retained, failure_backup, base_failure_backup;
             std::exception_ptr rollback_error{};
+            std::shared_ptr<core::MigrationRunner> migration_runner;
+            std::shared_ptr<const migration::EndpointIdentity> migration_identity =
+                std::make_shared<const migration::EndpointIdentity>();
         };
 
         struct Repair {
@@ -604,6 +608,9 @@ template <class Factory> class BasicDatabase {
               process(std::move(guard)) {}
 
         void check(bool writing = false) const {
+            if (writing) {
+                core::require_outside_migration_callback();
+            }
             process->check();
             if (closed) {
                 throw core::StateError(core::StateFault::closed_handle);
@@ -676,7 +683,9 @@ template <class Factory> class BasicDatabase {
             found->second.unit.reset();
         }
 
-        std::shared_ptr<Endpoint> endpoint(const std::shared_ptr<Unit> &unit) {
+        std::shared_ptr<Endpoint>
+        endpoint(const std::shared_ptr<Unit> &unit,
+                 const std::shared_ptr<core::MigrationRunner> &inherited_runner) {
             std::lock_guard lock(database->metadata);
             if (closed) {
                 throw core::StateError(core::StateFault::closed_handle);
@@ -689,6 +698,7 @@ template <class Factory> class BasicDatabase {
                 return found->second;
             }
             auto result = std::make_shared<Endpoint>();
+            result->migration_runner = inherited_runner;
             endpoints.emplace(unit->id, result);
             return result;
         }
@@ -883,6 +893,7 @@ template <class Factory> class BasicDatabase {
         }
 
         std::unique_ptr<typename Storage::Writer> begin_writer(const std::shared_ptr<Unit> &unit) {
+            core::require_outside_migration_callback();
             try {
                 if constexpr (requires {
                                   database->factory.begin(unit->storage, definition(unit));
@@ -1184,6 +1195,8 @@ template <class Factory> class BasicDatabase {
             std::shared_ptr<Unit> unit_;
             std::shared_ptr<Endpoint> endpoint_;
             std::optional<View> fixed_;
+            std::shared_ptr<core::MigrationRunner> fixed_runner_;
+            std::shared_ptr<const migration::EndpointIdentity> fixed_migration_identity_;
 
             // Derived concepts for the last schema state this handle listed.
             // Committed layers are fixed for a version and a pending delta is
@@ -1229,9 +1242,104 @@ template <class Factory> class BasicDatabase {
                 return current().committed();
             }
 
+            std::shared_ptr<core::MigrationRunner> migration_runner() const {
+                if (fixed_) {
+                    return fixed_runner_;
+                }
+                std::lock_guard lock(session_->database->metadata);
+                return endpoint_->migration_runner;
+            }
+
+            const std::shared_ptr<const migration::EndpointIdentity> &migration_endpoint() const {
+                return fixed_ ? fixed_migration_identity_ : endpoint_->migration_identity;
+            }
+
+            // Build pins under the metadata mutex, then release it before
+            // compiling the candidate graph or running any report/converter.
+            std::vector<migration::PinnedView<View>> migration_views() const {
+                auto &database = *session_->database;
+                const std::lock_guard lock(database.metadata);
+                const auto selected = fixed_ ? fixed_->committed()
+                                      : endpoint_->transaction
+                                          ? endpoint_->transaction->logical->base_view()
+                                          : session_->read_unlocked(unit_, *endpoint_).committed();
+                std::vector<migration::PinnedView<View>> result;
+                const auto add = [&](const std::shared_ptr<Unit> &unit, const View &view,
+                                     bool affected, bool scan) {
+                    const auto parent = unit->parent.lock();
+                    result.push_back({{unit->id, parent ? std::optional(parent->id) : std::nullopt,
+                                       !parent                               ? "root"
+                                       : unit->mode == core::HandleMode::cow ? "cow"
+                                                                             : "overlay",
+                                       unit->closed, view.version()},
+                                      unit->label,
+                                      view,
+                                      affected,
+                                      scan,
+                                      {},
+                                      {},
+                                      {}});
+                };
+                add(unit_, selected, true, true);
+                const auto &layers = selected.layers();
+                for (auto from = layers.begin() + 1; from != layers.end(); ++from) {
+                    add(database.units.at(from->handle),
+                        View(std::vector<Layer>(from, layers.end()), database.identity), false,
+                        false);
+                }
+                if (!fixed_ && !session_->stale && !unit_->closed) {
+                    const auto descendants = [&](const auto &self,
+                                                 const std::shared_ptr<Unit> &parent,
+                                                 const std::vector<Layer> &base) -> void {
+                        const auto children = parent->child_ids;
+                        for (const auto id : children) {
+                            const auto child = database.ensure_unlocked(id);
+                            database.refresh_unlocked(child);
+                            const auto overlay = child->mode == core::HandleMode::overlay;
+                            const auto &ancestors = overlay ? base : child->creation_base;
+                            std::vector<Layer> child_layers{
+                                {child->id, child->latest->change, child->latest->storage}};
+                            child_layers.insert(child_layers.end(), ancestors.begin(),
+                                                ancestors.end());
+                            add(child, View(child_layers, database.identity), overlay, true);
+                            if (overlay) {
+                                self(self, child, child_layers);
+                            }
+                        }
+                        if (parent->child_ids != children) {
+                            throw core::StateError(core::StateFault::migration_capture_changed);
+                        }
+                    };
+                    descendants(descendants, unit_, layers);
+                    if (!endpoint_->transaction) {
+                        // Refreshing children may have admitted later parent
+                        // publications. Refuse a mixed effective snapshot.
+                        for (const auto &pin : result) {
+                            if (!pin.scan) {
+                                continue;
+                            }
+                            for (const auto &layer : pin.view.layers()) {
+                                const auto pinned = database.units.at(layer.handle);
+                                if (pinned->latest->change != layer.change) {
+                                    throw core::StateError(
+                                        core::StateFault::migration_capture_changed);
+                                }
+                                if (pinned->mode == core::HandleMode::cow) {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+                std::ranges::sort(result, [](const auto &left, const auto &right) {
+                    return left.topology.handle < right.topology.handle;
+                });
+                return result;
+            }
+
             core::Handle capture_for_read(core::SnapshotState state) const override {
-                return core::Handle(std::make_shared<Handle>(session_, unit_,
-                                                             snapshot_view(state), descendants_));
+                return core::Handle(std::make_shared<Handle>(session_, unit_, snapshot_view(state),
+                                                             descendants_, migration_runner()));
             }
 
             void check_write_access() const {
@@ -1346,17 +1454,22 @@ template <class Factory> class BasicDatabase {
 
           public:
             Handle(std::shared_ptr<Session> session, std::shared_ptr<Unit> unit,
-                   std::optional<View> fixed = {})
+                   std::optional<View> fixed = {},
+                   std::shared_ptr<core::MigrationRunner> inherited_runner = {})
                 : session_(std::move(session)), unit_(std::move(unit)),
-                  endpoint_(fixed ? nullptr : session_->endpoint(unit_)), fixed_(std::move(fixed)) {
-            }
+                  endpoint_(fixed ? nullptr : session_->endpoint(unit_, inherited_runner)),
+                  fixed_(std::move(fixed)),
+                  fixed_runner_(fixed_ ? std::move(inherited_runner) : nullptr),
+                  fixed_migration_identity_(
+                      fixed_ ? std::make_shared<const migration::EndpointIdentity>() : nullptr) {}
 
             // A captured read shares its source's derived-concept cache, so
             // repeated captures of an unchanged view list without rebuilding
             // it. The cache checks its key on every listing.
             Handle(std::shared_ptr<Session> session, std::shared_ptr<Unit> unit, View fixed,
-                   std::shared_ptr<Descendants> descendants)
-                : Handle(std::move(session), std::move(unit), std::move(fixed)) {
+                   std::shared_ptr<Descendants> descendants,
+                   std::shared_ptr<core::MigrationRunner> runner)
+                : Handle(std::move(session), std::move(unit), std::move(fixed), std::move(runner)) {
                 descendants_ = std::move(descendants);
             }
 
@@ -1410,7 +1523,8 @@ template <class Factory> class BasicDatabase {
                                          : State::Refresh::current;
                 return session_->with_storage_admission([&] {
                     return session_->handle(unit_,
-                                            session_->database->historical(unit_, change, refresh));
+                                            session_->database->historical(unit_, change, refresh),
+                                            migration_runner());
                 });
             }
 
@@ -1434,7 +1548,8 @@ template <class Factory> class BasicDatabase {
                                          : State::Refresh::current;
                 return session_->with_storage_admission([&] {
                     return session_->handle(unit_,
-                                            session_->database->historical(unit_, view, refresh));
+                                            session_->database->historical(unit_, view, refresh),
+                                            migration_runner());
                 });
             }
 
@@ -1444,7 +1559,7 @@ template <class Factory> class BasicDatabase {
 
             core::Handle snapshot(core::SnapshotState state) const override {
                 session_->check_new_handle();
-                return session_->handle(unit_, snapshot_view(state));
+                return session_->handle(unit_, snapshot_view(state), migration_runner());
             }
 
             core::Handle ancestor(const core::Uuid &identity) const override {
@@ -1455,7 +1570,7 @@ template <class Factory> class BasicDatabase {
                     throw core::KeyError(core::KeyFault::unknown_change);
                 }
                 if (from == view.layers().begin()) {
-                    return session_->handle(unit_, view);
+                    return session_->handle(unit_, view, migration_runner());
                 }
                 std::shared_ptr<Unit> selected;
                 {
@@ -1464,11 +1579,12 @@ template <class Factory> class BasicDatabase {
                 }
                 std::vector<Layer> suffix(from, view.layers().end());
                 return session_->handle(std::move(selected),
-                                        View(std::move(suffix), view.database_identity()));
+                                        View(std::move(suffix), view.database_identity()),
+                                        migration_runner());
             }
 
             core::Handle create_handle(core::HandleMode mode) override {
-                return lifecycle([&] { return session_->child(unit_, mode); });
+                return lifecycle([&] { return session_->child(unit_, mode, migration_runner()); });
             }
 
             std::vector<core::Handle> children() const override {
@@ -1484,7 +1600,7 @@ template <class Factory> class BasicDatabase {
                     }
                     std::vector<core::Handle> result;
                     for (const auto &child : children) {
-                        result.push_back(session_->handle(child));
+                        result.push_back(session_->handle(child, {}, migration_runner()));
                     }
                     return result;
                 });
@@ -1508,6 +1624,7 @@ template <class Factory> class BasicDatabase {
             }
 
             core::ChangeNumber commit() override {
+                core::require_outside_migration_callback();
                 session_->check();
                 if (!fixed_) {
                     session_->acknowledge(unit_, endpoint_);
@@ -1517,6 +1634,7 @@ template <class Factory> class BasicDatabase {
             }
 
             void rollback() override {
+                core::require_outside_migration_callback();
                 session_->check();
                 if (!fixed_) {
                     session_->acknowledge(unit_, endpoint_);
@@ -1527,6 +1645,58 @@ template <class Factory> class BasicDatabase {
                 }
                 endpoint_->transaction->logical->rollback();
                 session_->release(unit_, endpoint_, true);
+            }
+
+            void set_migration_runner(std::shared_ptr<core::MigrationRunner> runner) override {
+                core::require_outside_migration_callback();
+                session_->check();
+                if (fixed_) {
+                    throw core::StateError(core::StateFault::fixed_handle);
+                }
+                {
+                    const std::lock_guard lock(session_->database->metadata);
+                    if (endpoint_->transaction || endpoint_->rollback_error) {
+                        throw core::StateError(core::StateFault::transaction_open);
+                    }
+                    endpoint_->migration_runner.swap(runner);
+                }
+            }
+
+            core::PreparedMigration
+            prepare_schema_change(const core::MigrationProposal &proposal) const override {
+                session_->check();
+                auto result =
+                    std::make_shared<migration::Prepared<View>>(session_->database->identity);
+                result->database = session_->database->logical;
+                result->publisher = unit_->id;
+                result->endpoint = migration_endpoint();
+                result->runner = migration_runner();
+                result->views = session_->with_storage_admission([&] { return migration_views(); });
+                migration::build(*result, proposal, [&] {
+                    for (;;) {
+                        const auto id = session_->next();
+                        if (!result->effects.definitions.contains(id) &&
+                            std::ranges::none_of(result->views, [&](const auto &pin) {
+                                return pin.view.instance_origin(id).has_value();
+                            })) {
+                            return id;
+                        }
+                    }
+                });
+                return core::PreparedMigration(std::move(result));
+            }
+
+            core::MigrationAssessment
+            check_migrations(const core::PreparedMigration &prepared,
+                             const core::MigrationReportSink &sink) const override {
+                session_->check();
+                auto selected =
+                    std::dynamic_pointer_cast<const migration::Prepared<View>>(prepared.state());
+                if (!selected || selected->endpoint != migration_endpoint() ||
+                    selected->database_identity != session_->database->identity) {
+                    throw core::StateError(core::StateFault::migration_token_stale);
+                }
+                return migration::assess(std::move(selected), sink);
             }
 
             core::Uuid concept_of(const core::Uuid &instance) const override {
@@ -1764,10 +1934,11 @@ template <class Factory> class BasicDatabase {
             }
         };
 
-        core::Handle handle(std::shared_ptr<Unit> unit, std::optional<View> fixed = {}) {
+        core::Handle handle(std::shared_ptr<Unit> unit, std::optional<View> fixed = {},
+                            std::shared_ptr<core::MigrationRunner> runner = {}) {
             check_new_handle();
             return core::Handle(std::make_shared<Handle>(this->shared_from_this(), std::move(unit),
-                                                         std::move(fixed)));
+                                                         std::move(fixed), std::move(runner)));
         }
 
         void bootstrap_unit(const std::shared_ptr<Unit> &unit) {
@@ -1964,7 +2135,8 @@ template <class Factory> class BasicDatabase {
             return handle(unit);
         }
 
-        core::Handle child(const std::shared_ptr<Unit> &parent, core::HandleMode mode) {
+        core::Handle child(const std::shared_ptr<Unit> &parent, core::HandleMode mode,
+                           std::shared_ptr<core::MigrationRunner> runner) {
             check(true);
             {
                 std::lock_guard lock(database->metadata);
@@ -2054,7 +2226,7 @@ template <class Factory> class BasicDatabase {
             });
             lock.unlock();
             ready(unit);
-            return handle(unit);
+            return handle(unit, {}, std::move(runner));
         }
 
         void close_unit(const std::shared_ptr<Unit> &unit,

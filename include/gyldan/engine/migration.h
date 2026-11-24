@@ -1,0 +1,1335 @@
+// Read-only migration preparation and detached record assessment.
+#pragma once
+
+#include <algorithm>
+#include <functional>
+#include <iterator>
+#include <map>
+#include <memory>
+#include <optional>
+#include <ranges>
+#include <set>
+#include <string>
+#include <string_view>
+#include <tuple>
+#include <utility>
+#include <vector>
+#include <gyldan/core/migration_encoding.h>
+#include <gyldan/engine/migration_manifest.h>
+#include <gyldan/engine/model_view.h>
+#include <gyldan/engine/query.h>
+#include <gyldan/engine/schema.h>
+
+namespace gyldan::engine::migration {
+namespace encoding = core::migration_encoding;
+using core::ConceptDescriptor;
+using core::Key;
+using core::MigrationOutcome;
+using core::MigrationSchemaSnapshot;
+using core::PropertyDefinition;
+using core::Uuid;
+using core::Value;
+using Graph = std::vector<ConceptDescriptor>;
+
+inline constexpr std::size_t script_limit = 1024 * 1024;
+inline constexpr std::size_t metadata_limit = 4 * 1024 * 1024;
+inline constexpr auto migration_concept = Uuid::parse("a9f61e0a-8b79-5df8-b068-10a06b9f4aac");
+inline constexpr auto migration_schema_concept =
+    Uuid::parse("c786eb11-0858-5841-a29c-1b886245620e");
+inline constexpr auto migration_binding_concept =
+    Uuid::parse("f0d502b8-cd5b-544f-bd3b-eca20a7b9c19");
+inline constexpr auto migration_applied_concept =
+    Uuid::parse("80512920-38b5-59ad-b7de-6a6c4a087a14");
+
+struct EndpointIdentity {};
+
+[[noreturn]] inline void invalid() {
+    throw core::ValueError(core::ValueFault::invalid_migration);
+}
+
+inline void check_size(std::string_view value, std::size_t limit) {
+    if (value.size() > limit) {
+        throw core::ValueError(core::ValueFault::value_too_large);
+    }
+}
+
+inline const ConceptDescriptor *descriptor(const Graph &graph, Uuid concept_id) {
+    const auto found = std::ranges::find(graph, concept_id, &ConceptDescriptor::concept_id);
+    return found == graph.end() ? nullptr : &*found;
+}
+
+inline const PropertyDefinition *binding(const ConceptDescriptor *item, std::string_view name) {
+    if (!item) {
+        return nullptr;
+    }
+    const auto found = std::ranges::find(item->properties, name, &PropertyDefinition::name);
+    return found == item->properties.end() ? nullptr : &*found;
+}
+
+inline bool copy_compatible(const PropertyDefinition *source, const PropertyDefinition *target) {
+    return source && target && source->definition == target->definition &&
+           source->name == target->name && source->type == target->type &&
+           source->shape == target->shape && source->element_type == target->element_type &&
+           source->value_type == target->value_type &&
+           source->target_concept == target->target_concept;
+}
+
+// Support ordinary native bindings without shape metadata, which may have
+// both a scalar slot and keyed entries. Explicit Python shapes are narrower.
+inline bool permits_key(const PropertyDefinition &definition, const Key &key) {
+    if (!definition.shape) {
+        return true;
+    }
+    if (*definition.shape == "map") {
+        return !key.is_none();
+    }
+    if (*definition.shape == "list") {
+        return key.kind() == core::KeyKind::integer &&
+               key.as_integer().sign() != bigint::Sign::negative;
+    }
+    return key.is_none();
+}
+
+inline core::PropertyType entry_type(const PropertyDefinition &definition) {
+    if (definition.type != core::PropertyType::unknown || !definition.shape) {
+        return definition.type;
+    }
+    const auto &type =
+        *definition.shape == "list" ? definition.element_type : definition.value_type;
+    return type ? core::parse_type(*type) : definition.type;
+}
+
+inline bool derives_from(const Graph &graph, Uuid actual, Uuid target) {
+    std::set<Uuid> seen;
+    std::vector<Uuid> pending{actual};
+    while (!pending.empty()) {
+        const auto current = pending.back();
+        pending.pop_back();
+        if (!seen.insert(current).second) {
+            continue;
+        }
+        if (current == target) {
+            return true;
+        }
+        if (const auto *item = descriptor(graph, current)) {
+            pending.insert(pending.end(), item->extends.begin(), item->extends.end());
+        }
+    }
+    return false;
+}
+
+template <class View>
+void validate_value(const View &view, const Graph &graph, const PropertyDefinition &definition,
+                    const Key &key, const Value &value) {
+    if (!permits_key(definition, key)) {
+        throw core::ValueError(core::ValueFault::wrong_key_kind);
+    }
+    const auto type = key.is_none() ? definition.type : entry_type(definition);
+    if (type != core::PropertyType::unknown && value.type() != type) {
+        throw core::ValueError(core::ValueFault::wrong_value_kind);
+    }
+    schema::detail::validate_definition_value(definition, value);
+    if (value.is_reference() && !value.is_null_reference()) {
+        const auto found = view.instance_origin(*value.as_reference());
+        if (!found || (definition.target_concept &&
+                       !derives_from(graph, found->first, *definition.target_concept))) {
+            throw core::ValueError(core::ValueFault::wrong_reference_target);
+        }
+    }
+}
+
+template <class View>
+void validate_definition(const View &view, const Graph &graph,
+                         const PropertyDefinition &definition) {
+    core::require_property_name(definition.name);
+    if (definition.shape && *definition.shape != "scalar" && *definition.shape != "reference" &&
+        *definition.shape != "list" && *definition.shape != "map") {
+        invalid();
+    }
+    if (definition.shape && ((*definition.shape == "reference" &&
+                              definition.type != core::PropertyType::concept_instance) ||
+                             (*definition.shape == "scalar" &&
+                              definition.type == core::PropertyType::concept_instance))) {
+        invalid();
+    }
+    if (definition.element_type) {
+        (void)core::parse_type(*definition.element_type);
+    }
+    if (definition.value_type) {
+        (void)core::parse_type(*definition.value_type);
+    }
+    if (definition.shape && (*definition.shape == "list" || *definition.shape == "map") &&
+        entry_type(definition) == core::PropertyType::unknown) {
+        invalid();
+    }
+    if (definition.target_concept &&
+        (!descriptor(graph, *definition.target_concept) ||
+         (definition.type != core::PropertyType::concept_instance &&
+          entry_type(definition) != core::PropertyType::concept_instance))) {
+        throw core::ValueError(core::ValueFault::wrong_reference_target);
+    }
+    if (definition.validator) {
+        (void)schema::detail::prepare_validator(*definition.validator, definition.type);
+    }
+    if (definition.default_value) {
+        if (definition.type == core::PropertyType::unknown) {
+            throw core::ValueError(core::ValueFault::wrong_value_kind);
+        }
+        validate_value(view, graph, definition, Key::none(), *definition.default_value);
+    }
+}
+
+template <class View> void check_storage_payload(const View &view, const Value &value) {
+    const auto &storage = view.layers().front().storage;
+    if constexpr (requires { storage.payload_limit(); }) {
+        // A model cell begins with its slot tag. Non-null reference cells
+        // store an eight-byte intern ID in place of the logical UUID.
+        const auto payload =
+            value.is_reference()
+                ? base::ByteCount::bytes(value.is_null_reference() ? 1 : 1 + sizeof(base::WireU64))
+                : base::ByteCount::bytes(1 + ValueCodec<>::encode(value).size());
+        if (payload > storage.payload_limit()) {
+            throw ValueTooLarge(payload, storage.payload_limit());
+        }
+    }
+}
+
+template <class Reader>
+Graph capture_graph(const Reader &reader, const std::vector<Uuid> &concepts) {
+    query_detail::Descriptors<Reader> descriptors(reader);
+    for (const auto id : concepts) {
+        if (!descriptors.add(id)) {
+            throw core::KeyError(core::KeyFault::unknown_concept);
+        }
+    }
+    auto graph = descriptors.finish();
+    std::ranges::sort(graph, {}, &ConceptDescriptor::concept_id);
+    for (auto &item : graph) {
+        std::ranges::sort(item.properties, {}, &PropertyDefinition::name);
+    }
+    return graph;
+}
+
+using SlotAddress = std::tuple<Uuid, std::string, Key>;
+using Slots = std::map<SlotAddress, std::optional<Value>>;
+
+struct SchemaEffects {
+    std::set<Uuid> definitions;
+    Slots slots;
+    std::set<std::string> changed_names;
+};
+
+// An ordinary schema delta over one layer of a pinned Version. In an overlay,
+// slots resolved in closer layers (including tombstones) keep precedence.
+template <class View> class CandidateSchema {
+  public:
+    CandidateSchema(const View &view, Uuid publisher, const SchemaEffects &effects)
+        : view_(view), publisher_(publisher), effects_(effects) {}
+
+    Uuid concept_of(Uuid record) const {
+        if (effects_.definitions.contains(record)) {
+            return core::builtins::property_id;
+        }
+        return view_.concept_of(record);
+    }
+
+    std::optional<Value> try_get(Uuid record, std::string_view property, const Key &key) const {
+        const auto current = view_.resolve_slot(record, property, key);
+        const auto changed = effects_.slots.find({record, std::string(property), key});
+        if (changed == effects_.slots.end() || shadows(current.layer)) {
+            return current.value;
+        }
+        return changed->second;
+    }
+
+    std::vector<Key> keys(Uuid record, std::string_view property) const {
+        auto result = effects_.definitions.contains(record) ? std::vector<Key>{}
+                                                            : view_.keys(record, property);
+        auto next = effects_.slots.lower_bound({record, std::string(property), Key::none()});
+        while (next != effects_.slots.end()) {
+            const auto &[instance, name, key] = next->first;
+            if (instance != record || name != property) {
+                break;
+            }
+            if (!key.is_none() && !shadows(view_.resolve_slot(record, property, key).layer)) {
+                std::erase(result, key);
+                if (next->second) {
+                    result.push_back(key);
+                }
+            }
+            ++next;
+        }
+        std::ranges::sort(result);
+        return result;
+    }
+
+  private:
+    bool shadows(std::optional<Uuid> origin) const {
+        for (const auto &layer : view_.layers()) {
+            if (layer.handle == publisher_) {
+                return false;
+            }
+            if (origin == layer.handle) {
+                return true;
+            }
+        }
+        invalid();
+    }
+
+    const View &view_;
+    Uuid publisher_;
+    const SchemaEffects &effects_;
+};
+
+inline void normalize_ids(std::vector<Uuid> &ids) {
+    std::ranges::sort(ids);
+    if (std::adjacent_find(ids.begin(), ids.end()) != ids.end()) {
+        invalid();
+    }
+}
+
+template <class View>
+SchemaEffects schema_effects(const View &source, const Graph &graph,
+                             const ConceptDescriptor &target) {
+    const auto *old = descriptor(graph, target.concept_id);
+    if (!old || old->name != target.name || old->python_name != target.python_name ||
+        old->extends != target.extends) {
+        invalid();
+    }
+    const auto own = schema::own_property_definitions(source, target.concept_id);
+    const auto owns = [&](const PropertyDefinition &property) {
+        return std::ranges::any_of(own, [&](const auto &item) {
+            return item.definition == property.definition && item.name == property.name;
+        });
+    };
+    SchemaEffects effects;
+    const auto set = [&](Uuid record, std::string_view property, const Key &key,
+                         std::optional<Value> value) {
+        if (source.resolve_slot(record, property, key).value != value) {
+            effects.slots.insert_or_assign({record, std::string(property), key}, std::move(value));
+        }
+    };
+    for (const auto &property : old->properties) {
+        if (!binding(&target, property.name)) {
+            if (!owns(property)) {
+                invalid();
+            }
+            effects.changed_names.insert(property.name);
+            set(target.concept_id, "properties", Key::text(property.name), std::nullopt);
+        }
+    }
+    std::set<Uuid> bindings;
+    std::set<std::string> names;
+    for (const auto &property : target.properties) {
+        if (property.definition.is_nil() || !bindings.insert(property.definition).second ||
+            !names.insert(property.name).second) {
+            invalid();
+        }
+        auto *previous = binding(old, property.name);
+        if (previous && *previous == property) {
+            continue;
+        }
+        if (previous && !owns(*previous)) {
+            invalid();
+        }
+        if (previous && previous->definition == property.definition &&
+            !copy_compatible(previous, &property)) {
+            invalid();
+        }
+        effects.changed_names.insert(property.name);
+        schema::detail::validate_slot_name(source, property.name);
+        const auto existing = source.instance_origin(property.definition);
+        if (existing && (!previous || previous->definition != property.definition)) {
+            invalid();
+        }
+        const auto text = [&](std::string_view name, const std::optional<std::string> &value) {
+            set(property.definition, name, Key::none(),
+                value ? std::optional(Value::string(*value)) : std::nullopt);
+        };
+        const auto reference = [&](std::string_view name, std::optional<Uuid> value) {
+            set(property.definition, name, Key::none(),
+                value ? std::optional(Value::reference(*value)) : std::nullopt);
+        };
+        if (!existing) {
+            effects.definitions.insert(property.definition);
+            text("name", property.name);
+        }
+        text("property_type", std::string(core::type_name(property.type)));
+        set(property.definition, "required", Key::none(),
+            Value::boolean(property.required == core::Required::required));
+        set(property.definition, "default", Key::none(), property.default_value);
+        text("python_name", property.python_name);
+        text("shape", property.shape);
+        text("element_type", property.element_type);
+        text("value_type", property.value_type);
+        text("validator", property.validator);
+        reference("target_concept", property.target_concept);
+        set(target.concept_id, "properties", Key::text(property.name),
+            Value::reference(property.definition));
+    }
+    return effects;
+}
+
+template <class View> struct PinnedView {
+    encoding::TopologyEntry topology;
+    std::string label;
+    View view;
+    bool affected;
+    bool scan;
+    std::optional<MigrationSchemaSnapshot> source;
+    std::optional<MigrationSchemaSnapshot> target;
+    std::vector<core::MigrationReportRow> issues;
+};
+
+template <class View> class Prepared final : public core::PreparedMigration::State {
+  public:
+    explicit Prepared(core::DatabaseIdentity identity) : database_identity(std::move(identity)) {}
+
+    const core::MigrationProposal &proposal() const override {
+        return normalized;
+    }
+
+    const core::MigrationDigest &proposal_digest() const override {
+        return proposal_hash;
+    }
+
+    const core::MigrationDigest &topology_digest() const override {
+        return topology_hash;
+    }
+
+    const core::MigrationVersions &versions() const override {
+        return pins;
+    }
+
+    Uuid database;
+    core::DatabaseIdentity database_identity;
+    Uuid publisher;
+    Uuid migration;
+    std::shared_ptr<const EndpointIdentity> endpoint;
+    std::shared_ptr<core::MigrationRunner> runner;
+    core::MigrationProposal normalized;
+    core::MigrationDigest proposal_hash;
+    core::MigrationDigest topology_hash;
+    core::MigrationVersions pins;
+    SchemaEffects effects;
+    std::vector<PinnedView<View>> views;
+};
+
+inline core::MigrationCounts counts() {
+    return {{MigrationOutcome::passes_unchanged, 0},
+            {MigrationOutcome::passes_after_conversion, 0},
+            {MigrationOutcome::repair_required, 0},
+            {MigrationOutcome::conversion_failed, 0},
+            {MigrationOutcome::unreadable, 0}};
+}
+
+template <class View> class Assessment final : public core::MigrationAssessment::State {
+  public:
+    const core::MigrationDigest &proposal_digest() const override {
+        return prepared->proposal_digest();
+    }
+
+    const core::MigrationDigest &topology_digest() const override {
+        return prepared->topology_digest();
+    }
+
+    const std::optional<core::MigrationDigest> &runtime_digest() const override {
+        return runtime;
+    }
+
+    const core::MigrationDigest &read_set_digest() const override {
+        return read_hash;
+    }
+
+    const core::MigrationVersions &versions() const override {
+        return prepared->versions();
+    }
+
+    const core::MigrationCounts &counts() const override {
+        return results;
+    }
+
+    bool complete() const override {
+        return finished;
+    }
+
+    bool eligible() const override {
+        return finished && blocking == 0;
+    }
+
+    std::uint64_t blocking_count() const override {
+        return blocking;
+    }
+
+    std::shared_ptr<const Prepared<View>> prepared;
+    std::optional<core::MigrationDigest> runtime;
+    core::MigrationDigest read_hash;
+    core::MigrationDigest assessment_hash;
+    core::MigrationCounts results = migration::counts();
+    std::uint64_t blocking = 0;
+    bool finished = true;
+    std::vector<core::MigrationReadEvidence> reads;
+    std::vector<std::pair<Uuid, core::MigrationDigest>> scans;
+};
+
+template <class View>
+core::MigrationReportRow
+report_row(const Prepared<View> &prepared, const PinnedView<View> &view, MigrationOutcome outcome,
+           std::string_view reason, bool blocks, std::optional<Uuid> record = {},
+           std::optional<Uuid> actual = {}, const PropertyDefinition *property = nullptr,
+           std::optional<Key> key = {}) {
+    return {prepared.database,
+            view.topology.handle,
+            view.label,
+            view.topology.version,
+            record,
+            actual,
+            property ? std::optional(property->definition) : std::nullopt,
+            property ? property->name : std::string{},
+            std::move(key),
+            prepared.migration,
+            prepared.migration,
+            outcome,
+            std::string(reason),
+            blocks};
+}
+
+template <class View>
+void check_structural_fallback(Prepared<View> &prepared, PinnedView<View> &child) {
+    if (child.topology.mode != "overlay") {
+        return;
+    }
+    std::set<std::pair<Uuid, std::string>> reported;
+    for (const auto &layer : child.view.layers() | std::views::drop(1)) {
+        const auto found = std::ranges::find_if(
+            prepared.views, [&](const auto &pin) { return pin.topology.handle == layer.handle; });
+        if (found == prepared.views.end() || !found->target) {
+            continue;
+        }
+        for (const auto &before : child.source->graph) {
+            if (!derives_from(child.source->graph, before.concept_id,
+                              prepared.normalized.subject_concept)) {
+                continue;
+            }
+            const auto *ancestor = descriptor(found->target->graph, before.concept_id);
+            const auto *previous = descriptor(found->source->graph, before.concept_id);
+            if (!ancestor) {
+                // A child-only subclass receives ordinary writes to its
+                // shared record IDs only at ancestors that know that class.
+                continue;
+            }
+            const auto *after = descriptor(child.target->graph, before.concept_id);
+            for (const auto &name : prepared.effects.changed_names) {
+                const auto *old_local = binding(&before, name);
+                const auto *new_local = binding(after, name);
+                const auto *old_parent = binding(previous, name);
+                const auto *new_parent = binding(ancestor, name);
+                if (new_parent && new_local && !copy_compatible(new_local, new_parent) &&
+                    (!old_parent || !old_local || copy_compatible(old_local, old_parent)) &&
+                    reported.emplace(before.concept_id, name).second) {
+                    child.issues.push_back(
+                        report_row(prepared, child, MigrationOutcome::repair_required,
+                                   "migration_conflict", true, {}, before.concept_id, new_local));
+                }
+            }
+        }
+        if (found->topology.mode == "cow") {
+            break;
+        }
+    }
+}
+
+template <class View, class Next>
+void build(Prepared<View> &result, core::MigrationProposal proposal, Next &&next) {
+    normalize_ids(proposal.depends_on);
+    normalize_ids(proposal.input_definitions);
+    normalize_ids(proposal.output_definitions);
+    const auto owner = std::ranges::find_if(
+        result.views, [&](const auto &item) { return item.topology.handle == result.publisher; });
+    const auto &origin = owner->view;
+    schema::detail::validate_slot_name(origin, proposal.name);
+    if (proposal.subject_concept == core::builtins::concept_id ||
+        proposal.subject_concept == core::builtins::property_id ||
+        proposal.subject_concept == migration_concept ||
+        proposal.subject_concept == migration_schema_concept ||
+        proposal.subject_concept == migration_binding_concept ||
+        proposal.subject_concept == migration_applied_concept) {
+        invalid();
+    }
+    if (proposal.script) {
+        const auto &script = *proposal.script;
+        check_size(script.source, script_limit);
+        check_size(script.runtime_manifest, metadata_limit);
+        schema::detail::validate_slot_name(origin, script.class_name);
+        if (script.source.empty() || script.runtime_manifest.empty() ||
+            encoding::digest(script.source) != script.source_digest) {
+            invalid();
+        }
+        (void)validate_manifest(script.runtime_manifest);
+        check_storage_payload(origin, Value::string(script.source));
+        check_storage_payload(origin, Value::string(script.runtime_manifest));
+    }
+    for (const auto dependency : proposal.depends_on) {
+        const auto found = origin.instance_origin(dependency);
+        if (!found || found->first != migration_concept) {
+            throw core::ValueError(core::ValueFault::migration_dependency_missing);
+        }
+    }
+    const auto *requested = descriptor(proposal.target_graph, proposal.subject_concept);
+    if (!requested) {
+        invalid();
+    }
+    const auto source = capture_graph(origin, origin.visible_concepts());
+    result.effects = schema_effects(origin, source, *requested);
+    const auto *prior_subject = descriptor(source, requested->concept_id);
+    for (const auto &property : requested->properties) {
+        const auto *previous = binding(prior_subject, property.name);
+        if (!previous || *previous != property) {
+            validate_definition(origin, source, property);
+        }
+    }
+    for (const auto &[_, value] : result.effects.slots) {
+        if (value) {
+            check_storage_payload(origin, *value);
+        }
+    }
+    result.migration = next();
+    result.normalized = std::move(proposal);
+
+    // Build every pinned layer from the same prospective ordinary schema delta.
+    // Report child-specific graph conflicts without changing the publishing view.
+    std::vector<encoding::TopologyEntry> topology;
+    for (auto &item : result.views) {
+        topology.push_back(item.topology);
+        result.pins.emplace_back(item.topology.handle, item.topology.version);
+        auto concepts = item.view.visible_concepts();
+        auto old_graph = capture_graph(item.view, concepts);
+        if (!item.affected && !descriptor(old_graph, result.normalized.subject_concept)) {
+            item.scan = false;
+        }
+        const auto old_bytes = encoding::graph(old_graph);
+        check_size(old_bytes, metadata_limit);
+        if (item.scan) {
+            check_storage_payload(origin, Value::string(old_bytes));
+        }
+        item.source = MigrationSchemaSnapshot{next(), result.normalized.subject_concept,
+                                              item.topology.version, std::move(old_graph),
+                                              encoding::digest(old_bytes)};
+        if (!item.affected) {
+            item.target = item.source;
+            continue;
+        }
+        try {
+            for (const auto definition : result.effects.definitions) {
+                if (item.view.instance_origin(definition)) {
+                    throw core::ValueError(core::ValueFault::migration_conflict);
+                }
+            }
+            CandidateSchema candidate(item.view, result.publisher, result.effects);
+            schema::validate_schema(candidate, concepts,
+                                    schema::ConceptNames::inherited_duplicates);
+            auto graph = capture_graph(candidate, concepts);
+            for (const auto &actual : graph) {
+                const auto *before = descriptor(item.source->graph, actual.concept_id);
+                if (!derives_from(graph, actual.concept_id, result.normalized.subject_concept) &&
+                    (!before || encoding::graph({actual}) != encoding::graph({*before}))) {
+                    throw core::ValueError(core::ValueFault::migration_conflict);
+                }
+                for (const auto &property : actual.properties) {
+                    const auto *previous = binding(before, property.name);
+                    if (!previous || *previous != property) {
+                        validate_definition(item.view, graph, property);
+                    }
+                }
+            }
+            const auto bytes = encoding::graph(graph);
+            check_size(bytes, metadata_limit);
+            check_storage_payload(origin, Value::string(bytes));
+            item.target = MigrationSchemaSnapshot{next(), result.normalized.subject_concept,
+                                                  item.topology.version, std::move(graph),
+                                                  encoding::digest(bytes)};
+        } catch (const core::ValueError &) {
+            if (item.topology.handle == result.publisher) {
+                throw;
+            }
+            item.issues.push_back(report_row(result, item, MigrationOutcome::repair_required,
+                                             "migration_conflict", true, {},
+                                             result.normalized.subject_concept));
+        }
+    }
+    const auto &effective = owner->target->graph;
+    std::set<Uuid> supplied;
+    for (const auto &item : result.normalized.target_graph) {
+        const auto *match = descriptor(effective, item.concept_id);
+        if (!supplied.insert(item.concept_id).second || !match ||
+            encoding::graph({*match}) != encoding::graph({item})) {
+            invalid();
+        }
+    }
+    const auto validate_ids = [](const Graph &graph, const std::vector<Uuid> &ids) {
+        for (const auto id : ids) {
+            if (std::ranges::none_of(graph, [id](const auto &item) {
+                    return std::ranges::find(item.properties, id,
+                                             &PropertyDefinition::definition) !=
+                           item.properties.end();
+                })) {
+                invalid();
+            }
+        }
+    };
+    validate_ids(owner->source->graph, result.normalized.input_definitions);
+    validate_ids(effective, result.normalized.output_definitions);
+    std::ranges::sort(result.normalized.target_graph, {}, &ConceptDescriptor::concept_id);
+    for (auto &item : result.normalized.target_graph) {
+        std::ranges::sort(item.properties, {}, &PropertyDefinition::name);
+    }
+    result.proposal_hash = encoding::digest(encoding::proposal(result.normalized));
+    result.topology_hash = encoding::digest(encoding::topology(std::move(topology)));
+    for (auto &item : result.views) {
+        if (item.affected && item.target) {
+            check_structural_fallback(result, item);
+        }
+    }
+}
+
+inline std::string array(const std::vector<std::string> &entries) {
+    std::string bytes = "[";
+    for (const auto &entry : entries) {
+        if (bytes.size() > 1) {
+            bytes += ',';
+        }
+        bytes += entry;
+    }
+    bytes += ']';
+    return bytes;
+}
+
+inline std::string encoded_uuid(std::optional<Uuid> id) {
+    return id ? encoding::quoted(id->text()) : "null";
+}
+
+struct Observation {
+    std::optional<Value> value;
+    std::string origin = "null";
+};
+
+inline std::string layer_origin(std::optional<Uuid> id) {
+    return id ? array({encoding::quoted("layer"), encoded_uuid(id)}) : "null";
+}
+
+// The detached record evaluator never calls a live endpoint. The only
+// differences on the target side are exact binding projection and its patch.
+template <class View> class Trial {
+  public:
+    using ResolveTarget = std::function<const Slots &(Uuid)>;
+
+    Trial(const Prepared<View> &change, const PinnedView<View> &pin, Uuid record,
+          const ResolveTarget &resolve_target)
+        : change_(change), pin_(pin), record_(record), resolve_target_(resolve_target) {}
+
+    void check_active() const {
+        if (!active) {
+            throw core::StateError(core::StateFault::migration_context_ended);
+        }
+    }
+
+    Uuid actual(Uuid record) const {
+        return pin_.view.concept_of(record);
+    }
+
+    const MigrationSchemaSnapshot &snapshot(bool target) const {
+        return target ? *pin_.target : *pin_.source;
+    }
+
+    const PropertyDefinition *property(Uuid record, bool target, std::string_view name) const {
+        return binding(descriptor(snapshot(target).graph, actual(record)), name);
+    }
+
+    const ConceptDescriptor &schema_read(Uuid record, bool target) {
+        const auto id = actual(record);
+        const auto &schema = snapshot(target);
+        const auto *item = descriptor(schema.graph, id);
+        if (!item) {
+            throw core::StateError(core::StateFault::schema_changed);
+        }
+        evidence(record, target, nullptr, {}, Key::none(), "schema",
+                 array({encoded_uuid(id), encoding::quoted(encoding::hex(schema.digest))}));
+        return *item;
+    }
+
+    void require_reference(Uuid record, bool target) {
+        const auto found = pin_.view.instance_origin(record);
+        evidence(record, target, nullptr, {}, Key::none(), "existence",
+                 found ? array({encoded_uuid(found->first), layer_origin(found->second)})
+                       : "[null,null]");
+        if (!found) {
+            throw core::KeyError(core::KeyFault::unknown_instance);
+        }
+    }
+
+    void follow_reference(Uuid record, bool target) {
+        require_reference(record, target);
+        if (target && derives_from(snapshot(true).graph, actual(record),
+                                   change_.normalized.subject_concept)) {
+            referenced_targets.try_emplace(record, &resolve_target_(record));
+        }
+    }
+
+    void require_declared_input(Uuid record, bool target, std::string_view name,
+                                const Key *key = nullptr) const {
+        const auto *definition = property(record, false, name);
+        const auto &declared = change_.normalized.input_definitions;
+        if (!definition || declared.empty() ||
+            std::ranges::binary_search(declared, definition->definition)) {
+            return;
+        }
+        if (!target ||
+            (copy_compatible(definition, property(record, true, name)) &&
+             (!key || !target_writes(record).contains({record, std::string(name), *key})))) {
+            throw core::ValueError(core::ValueFault::migration_dependency_missing);
+        }
+    }
+
+    Observation raw(Uuid record, bool target, std::string_view name, const Key &key) const {
+        const auto *definition = property(record, target, name);
+        if (!definition) {
+            return {};
+        }
+        if (target) {
+            const auto &outputs = target_writes(record);
+            const auto changed = outputs.find({record, std::string(name), key});
+            if (changed != outputs.end()) {
+                return {changed->second,
+                        array({encoding::quoted("step"), encoded_uuid(change_.migration)})};
+            }
+            if (!copy_compatible(property(record, false, name), definition)) {
+                return {};
+            }
+        }
+        const auto slot = pin_.view.resolve_slot(record, name, key);
+        return {slot.value, layer_origin(slot.layer)};
+    }
+
+    std::optional<Value> read(Uuid record, bool target, std::string_view name, const Key &key) {
+        core::require_property_name(name);
+        const auto *definition = property(record, target, name);
+        const auto slot = raw(record, target, name, key);
+        evidence(record, target, definition, name, key, "slot",
+                 array({definition ? encoding::definition(*definition) : "null",
+                        slot.value ? encoding::value(*slot.value) : "null", slot.origin}));
+        return slot.value;
+    }
+
+    std::vector<Key> keys(Uuid record, bool target, std::string_view name) {
+        core::require_property_name(name);
+        const auto *definition = property(record, target, name);
+        std::set<Key> candidates;
+        if (definition && (!target || copy_compatible(property(record, false, name), definition))) {
+            auto stored = pin_.view.keys(record, name);
+            candidates.insert(stored.begin(), stored.end());
+        }
+        if (target) {
+            const auto &outputs = target_writes(record);
+            auto next = outputs.lower_bound({record, std::string(name), Key::none()});
+            while (next != outputs.end()) {
+                const auto &[instance, property, key] = next->first;
+                if (instance != record || property != name) {
+                    break;
+                }
+                if (!key.is_none()) {
+                    candidates.insert(key);
+                }
+                ++next;
+            }
+        }
+        std::vector<Key> result;
+        std::vector<std::string> entries;
+        for (const auto &key : candidates) {
+            const auto slot = raw(record, target, name, key);
+            if (slot.value) {
+                result.push_back(key);
+                entries.push_back(array({encoding::key(key), slot.origin}));
+            }
+        }
+        evidence(record, target, definition, name, Key::none(), "keys",
+                 array({definition ? encoding::definition(*definition) : "null", array(entries)}));
+        return result;
+    }
+
+    bool allows_output(const PropertyDefinition &definition) const {
+        const auto &declared = change_.normalized.output_definitions;
+        return declared.empty() || std::ranges::binary_search(declared, definition.definition);
+    }
+
+    void assign(std::string_view name, const Key &key, std::optional<Value> value) {
+        const auto *definition = property(record_, true, name);
+        if (!definition || !allows_output(*definition) || !permits_key(*definition, key)) {
+            throw core::ValueError(core::ValueFault::invalid_migration_result);
+        }
+        if (value) {
+            check_storage_payload(pin_.view, *value);
+        }
+        writes.insert_or_assign({record_, std::string(name), key}, std::move(value));
+    }
+
+    // Preserve explicit writes, then mask any old physical slot excluded by
+    // the rebound target. Unbound names have ordinary raw historical reads.
+    std::vector<core::MigrationReportRow> project(bool ran_python) {
+        std::vector<core::MigrationReportRow> issues;
+        const auto id = actual(record_);
+        const auto &target = schema_read(record_, true);
+        for (const auto &definition : target.properties) {
+            if (copy_compatible(property(record_, false, definition.name), &definition)) {
+                continue;
+            }
+            auto stored = pin_.view.keys(record_, definition.name);
+            const auto *old = property(record_, false, definition.name);
+            const auto encoded_definition = old ? encoding::definition(*old) : "null";
+            std::vector<std::string> entries;
+            for (const auto &key : stored) {
+                const auto physical = pin_.view.resolve_slot(record_, definition.name, key);
+                entries.push_back(array({encoding::key(key), layer_origin(physical.layer)}));
+            }
+            evidence(record_, false, old, definition.name, Key::none(), "keys",
+                     array({encoded_definition, array(entries)}));
+            stored.insert(stored.begin(), Key::none());
+            for (const auto &key : stored) {
+                const auto field = SlotAddress{record_, definition.name, key};
+                if (writes.contains(field)) {
+                    continue;
+                }
+                // Projection also reads slot names that no longer have a
+                // source binding. Certify the raw value and layer explicitly.
+                const auto physical = pin_.view.resolve_slot(record_, definition.name, key);
+                evidence(record_, false, old, definition.name, key, "slot",
+                         array({encoded_definition,
+                                physical.value ? encoding::value(*physical.value) : "null",
+                                layer_origin(physical.layer)}));
+                if (!physical.value) {
+                    continue;
+                }
+                if (!ran_python || !allows_output(definition)) {
+                    issues.push_back(report_row(change_, pin_,
+                                                ran_python ? MigrationOutcome::conversion_failed
+                                                           : MigrationOutcome::repair_required,
+                                                ran_python ? "invalid_migration_result"
+                                                           : "migration_conversion_required",
+                                                true, record_, id, &definition, key));
+                    continue;
+                }
+                writes.emplace(field, std::nullopt);
+            }
+        }
+        return issues;
+    }
+
+    std::vector<core::MigrationReportRow> validate() {
+        std::vector<core::MigrationReportRow> issues;
+        const auto id = actual(record_);
+        const auto &target = schema_read(record_, true);
+        for (const auto &definition : target.properties) {
+            auto slots = keys(record_, true, definition.name);
+            slots.insert(slots.begin(), Key::none());
+            for (const auto &key : slots) {
+                const auto value = read(record_, true, definition.name, key);
+                if (!value) {
+                    if (key.is_none() && permits_key(definition, key) &&
+                        definition.required == core::Required::required &&
+                        !definition.default_value) {
+                        issues.push_back(report_row(
+                            change_, pin_, MigrationOutcome::repair_required,
+                            "required_property_missing", true, record_, id, &definition, key));
+                    }
+                    continue;
+                }
+                try {
+                    if (value->is_reference() && !value->is_null_reference()) {
+                        require_reference(*value->as_reference(), true);
+                        if (definition.target_concept) {
+                            (void)schema_read(*value->as_reference(), true);
+                        }
+                    }
+                    validate_value(pin_.view, snapshot(true).graph, definition, key, *value);
+                } catch (const core::ValueError &error) {
+                    const auto assigned = writes.contains({record_, definition.name, key});
+                    const auto retained = !assigned &&
+                                          error.reason() == core::ValueFault::validator_failed &&
+                                          change_.normalized.validator_policy ==
+                                              core::ValidatorRetention::retain_existing;
+                    if (retained) {
+                        (void)read(record_, false, definition.name, key);
+                        retained_rows.push_back(reads.back());
+                    }
+                    const auto reason = error.reason() == core::ValueFault::validator_failed
+                                            ? "validator_failed"
+                                            : "invalid_migration_result";
+                    issues.push_back(report_row(change_, pin_,
+                                                assigned ? MigrationOutcome::conversion_failed
+                                                         : MigrationOutcome::repair_required,
+                                                reason, !retained, record_, id, &definition, key));
+                } catch (const core::KeyError &) {
+                    issues.push_back(report_row(change_, pin_, MigrationOutcome::repair_required,
+                                                "wrong_reference_target", true, record_, id,
+                                                &definition, key));
+                }
+            }
+        }
+        return issues;
+    }
+
+    bool active = false;
+    Slots writes;
+    std::vector<core::MigrationReadEvidence> reads;
+    std::vector<core::MigrationReadEvidence> retained_rows;
+
+  private:
+    const Slots &target_writes(Uuid record) const {
+        if (record == record_) {
+            return writes;
+        }
+        const auto found = referenced_targets.find(record);
+        if (found != referenced_targets.end()) {
+            return *found->second;
+        }
+        static const Slots empty;
+        return empty;
+    }
+
+    void evidence(Uuid record, bool target, const PropertyDefinition *definition,
+                  std::string_view name, const Key &key, std::string_view kind,
+                  const std::string &payload) {
+        reads.push_back({pin_.topology.handle, pin_.topology.version, record,
+                         definition ? std::optional(definition->definition) : std::nullopt,
+                         std::string(name), key, std::string(kind), change_.migration,
+                         target ? "target" : "source",
+                         encoding::digest(encoding::read(kind, payload))});
+    }
+
+    const Prepared<View> &change_;
+    const PinnedView<View> &pin_;
+    Uuid record_;
+    const ResolveTarget &resolve_target_;
+    std::map<Uuid, const Slots *> referenced_targets;
+};
+
+template <class View, class Base = core::MigrationRecordReader> class TrialReader : public Base {
+  public:
+    TrialReader(std::shared_ptr<Trial<View>> trial, Uuid record, bool target)
+        : trial_(std::move(trial)), record_(record), target_(target) {}
+
+    Uuid record_id() const override {
+        trial_->check_active();
+        return record_;
+    }
+
+    Uuid concept_id() const override {
+        trial_->check_active();
+        return trial_->schema_read(record_, target_).concept_id;
+    }
+
+    const MigrationSchemaSnapshot &schema() const override {
+        trial_->check_active();
+        (void)trial_->schema_read(record_, target_);
+        return trial_->snapshot(target_);
+    }
+
+    std::vector<PropertyDefinition> properties() const override {
+        trial_->check_active();
+        return trial_->schema_read(record_, target_).properties;
+    }
+
+    std::optional<Value> try_get(std::string_view name, const Key &key) const override {
+        trial_->check_active();
+        trial_->require_declared_input(record_, target_, name, &key);
+        return trial_->read(record_, target_, name, key);
+    }
+
+    std::vector<Key> keys(std::string_view name) const override {
+        trial_->check_active();
+        trial_->require_declared_input(record_, target_, name);
+        return trial_->keys(record_, target_, name);
+    }
+
+    std::shared_ptr<const core::MigrationRecordReader> reference(Uuid target) const override {
+        trial_->check_active();
+        trial_->follow_reference(target, target_);
+        return std::make_shared<const TrialReader<View>>(trial_, target, target_);
+    }
+
+  protected:
+    std::shared_ptr<Trial<View>> trial_;
+
+  private:
+    Uuid record_;
+    bool target_;
+};
+
+template <class View>
+class TrialTarget final : public TrialReader<View, core::MigrationRecordTarget> {
+  public:
+    TrialTarget(std::shared_ptr<Trial<View>> trial, Uuid record)
+        : TrialReader<View, core::MigrationRecordTarget>(std::move(trial), record, true) {}
+
+    void set(std::string_view name, const Key &key, const Value &value) override {
+        this->trial_->check_active();
+        this->trial_->assign(name, key, value);
+    }
+
+    void remove(std::string_view name, const Key &key) override {
+        this->trial_->check_active();
+        this->trial_->assign(name, key, std::nullopt);
+    }
+};
+
+inline std::string_view callback_reason(core::StateFault reason) {
+    switch (reason) {
+    case core::StateFault::migration_runner_unavailable: {
+        return "migration_runner_unavailable";
+    }
+    case core::StateFault::migration_runtime_mismatch: {
+        return "migration_runtime_mismatch";
+    }
+    case core::StateFault::migration_dependency_changed: {
+        return "migration_dependency_changed";
+    }
+    case core::StateFault::migration_transaction_control: {
+        return "migration_transaction_control";
+    }
+    default: {
+        return "migration_failed";
+    }
+    }
+}
+
+struct TrialResult {
+    std::vector<core::MigrationReportRow> issues;
+    Slots writes;
+};
+
+template <class View>
+TrialResult assess_record(Assessment<View> &assessment, const PinnedView<View> &pin, Uuid record,
+                          std::vector<core::MigrationReadEvidence> &scan_reads,
+                          const typename Trial<View>::ResolveTarget &resolve_target) {
+    const auto &change = *assessment.prepared;
+    const auto trial = std::make_shared<Trial<View>>(change, pin, record, resolve_target);
+    std::vector<core::MigrationReportRow> issues;
+    std::optional<Uuid> actual;
+    const auto &script = change.normalized.script;
+    try {
+        actual = pin.view.concept_of(record);
+        (void)trial->schema_read(record, false);
+        trial->require_reference(record, false);
+        if (script) {
+            if (!change.runner) {
+                throw core::StateError(core::StateFault::migration_runner_unavailable);
+            }
+            const core::MigrationCallbackScope callback;
+            const auto manifest = change.runner->runtime_manifest();
+            if (manifest != script->runtime_manifest) {
+                throw core::StateError(core::StateFault::migration_runtime_mismatch);
+            }
+
+            struct Active {
+                Trial<View> &trial;
+
+                explicit Active(Trial<View> &value) : trial(value) {
+                    trial.active = true;
+                }
+
+                ~Active() {
+                    trial.active = false;
+                }
+            };
+
+            const Active active(*trial);
+            TrialReader<View> old_record(trial, record, false);
+            TrialTarget<View> new_record(trial, record);
+            assessment.runtime = encoding::digest(manifest);
+            change.runner->invoke({change.migration, change.database, pin.topology.handle, record,
+                                   *actual, pin.view.view_identity(), *pin.source, *pin.target,
+                                   *script, core::MigrationMode::assessment, std::nullopt},
+                                  old_record, new_record);
+        }
+        issues = trial->project(script.has_value());
+        auto invalid = trial->validate();
+        std::move(invalid.begin(), invalid.end(), std::back_inserter(issues));
+    } catch (const core::ValueError &error) {
+        const auto selected = error.reason();
+        auto reason = "migration_failed";
+        if (selected == core::ValueFault::invalid_migration_result) {
+            reason = "invalid_migration_result";
+        } else if (selected == core::ValueFault::migration_dependency_missing) {
+            reason = "migration_dependency_missing";
+        } else if (selected == core::ValueFault::value_too_large) {
+            reason = "value_too_large";
+        } else if (selected == core::ValueFault::migration_cycle) {
+            reason = "migration_cycle";
+        }
+        issues.push_back(report_row(change, pin, MigrationOutcome::conversion_failed, reason, true,
+                                    record, actual));
+    } catch (const core::KeyError &) {
+        issues.push_back(report_row(change, pin, MigrationOutcome::conversion_failed,
+                                    "migration_failed", true, record, actual));
+    } catch (const core::StateError &error) {
+        const auto unreadable = error.reason() != core::StateFault::migration_transaction_control;
+        issues.push_back(report_row(change, pin,
+                                    unreadable ? MigrationOutcome::unreadable
+                                               : MigrationOutcome::conversion_failed,
+                                    callback_reason(error.reason()), true, record, actual));
+    } catch (const base::Damaged &) {
+        issues.push_back(report_row(change, pin, MigrationOutcome::unreadable,
+                                    "migration_scan_incomplete", true, record, actual));
+    }
+    std::move(trial->reads.begin(), trial->reads.end(), std::back_inserter(scan_reads));
+    if (issues.empty()) {
+        issues.push_back(report_row(
+            change, pin,
+            script ? MigrationOutcome::passes_after_conversion : MigrationOutcome::passes_unchanged,
+            script ? "passes_after_conversion" : "passes_unchanged", false, record, actual));
+    }
+    if (std::ranges::any_of(issues, &core::MigrationReportRow::blocks_publication)) {
+        trial->writes.clear();
+    }
+    return {std::move(issues), std::move(trial->writes)};
+}
+
+template <class View> class TrialScan {
+  public:
+    TrialScan(Assessment<View> &assessment, const PinnedView<View> &pin,
+              std::vector<core::MigrationReadEvidence> &reads)
+        : assessment_(assessment), pin_(pin), reads_(reads) {}
+
+    const TrialResult &evaluate(Uuid record) {
+        if (const auto cached = completed_.find(record); cached != completed_.end()) {
+            return cached->second;
+        }
+        if (!active_.insert(record).second) {
+            throw core::ValueError(core::ValueFault::migration_cycle);
+        }
+
+        struct Active {
+            std::set<Uuid> &records;
+            Uuid selected;
+
+            ~Active() {
+                records.erase(selected);
+            }
+        };
+
+        const Active active{active_, record};
+        auto result = assess_record(assessment_, pin_, record, reads_, resolve_target_);
+        return completed_.emplace(record, std::move(result)).first->second;
+    }
+
+  private:
+    const Slots &target(Uuid record) {
+        const auto &result = evaluate(record);
+        for (const auto &row : result.issues) {
+            if (row.blocks_publication) {
+                throw core::ValueError(row.reason == "migration_cycle"
+                                           ? core::ValueFault::migration_cycle
+                                           : core::ValueFault::migration_failed);
+            }
+        }
+        return result.writes;
+    }
+
+    Assessment<View> &assessment_;
+    const PinnedView<View> &pin_;
+    std::vector<core::MigrationReadEvidence> &reads_;
+    std::set<Uuid> active_;
+    std::map<Uuid, TrialResult> completed_;
+    typename Trial<View>::ResolveTarget resolve_target_ = [this](Uuid record) -> const Slots & {
+        return target(record);
+    };
+};
+
+template <class View>
+core::MigrationAssessment assess(std::shared_ptr<const Prepared<View>> prepared,
+                                 const core::MigrationReportSink &sink) {
+    auto result = std::make_shared<Assessment<View>>();
+    result->prepared = std::move(prepared);
+    bool stop = false;
+    for (const auto &pin : result->prepared->views) {
+        if (!pin.scan) {
+            continue;
+        }
+        auto summary = counts();
+        const auto prior_blocks = result->blocking;
+        std::vector<core::MigrationReadEvidence> reads;
+        const auto deliver = [&](const core::MigrationReportRow &row) {
+            const auto index = static_cast<std::size_t>(row.outcome);
+            ++result->results.at(index).second;
+            ++summary.at(index).second;
+            if (row.blocks_publication) {
+                ++result->blocking;
+            }
+            if (row.outcome == MigrationOutcome::unreadable) {
+                result->finished = false;
+            }
+            if (sink) {
+                const core::MigrationCallbackScope callback;
+                if (!sink(row)) {
+                    result->finished = false;
+                    stop = true;
+                }
+            }
+        };
+        for (const auto &row : pin.issues) {
+            deliver(row);
+            if (stop) {
+                break;
+            }
+        }
+        if (!stop && pin.affected && pin.target && pin.issues.empty()) {
+            const auto subject = result->prepared->normalized.subject_concept;
+            std::vector<Uuid> instances;
+            bool unreadable = false;
+            try {
+                instances = pin.view.instances_of(subject);
+            } catch (const base::Damaged &) {
+                unreadable = true;
+            } catch (const core::KeyError &) {
+                unreadable = true;
+            } catch (const core::StateError &) {
+                unreadable = true;
+            }
+            if (unreadable) {
+                deliver(report_row(*result->prepared, pin, MigrationOutcome::unreadable,
+                                   "migration_scan_incomplete", true));
+            }
+            std::ranges::sort(instances);
+            instances.erase(std::unique(instances.begin(), instances.end()), instances.end());
+            TrialScan trials(*result, pin, reads);
+            for (const auto record : instances) {
+                for (const auto &row : trials.evaluate(record).issues) {
+                    deliver(row);
+                    if (stop) {
+                        break;
+                    }
+                }
+                if (stop) {
+                    break;
+                }
+            }
+        }
+        const auto digest = encoding::digest(encoding::read_set(reads));
+        std::move(reads.begin(), reads.end(), std::back_inserter(result->reads));
+        if (pin.target) {
+            result->scans.emplace_back(
+                pin.topology.handle,
+                encoding::digest(encoding::scan(pin.topology.handle, pin.topology.version,
+                                                pin.source->digest, pin.target->digest, digest,
+                                                summary, result->blocking - prior_blocks)));
+        }
+        if (stop) {
+            break;
+        }
+    }
+    result->read_hash = encoding::digest(encoding::read_set(result->reads));
+    result->assessment_hash = encoding::digest(encoding::assessment(
+        result->proposal_digest(), result->topology_digest(), result->runtime, result->read_hash,
+        result->scans, result->results, result->blocking, result->finished, result->eligible()));
+    return core::MigrationAssessment(std::move(result));
+}
+} // namespace gyldan::engine::migration

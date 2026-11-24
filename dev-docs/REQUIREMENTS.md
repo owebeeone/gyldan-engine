@@ -20,7 +20,8 @@ between processes. Only the store it is given differs.
 - **Uses:** gyldan-core, gyldan-store, gyldan-generations, gyldan-bplus-tree,
   gyldan-grow-list, gyldan-radix-map, gyldan-object-table,
   [gyldan-query](../../gyldan-query/dev-docs/REQUIREMENTS.md) (for what a condition means and, with
-  indexes, how one is searched), gyldan-key-encoding and gyldan-base.
+  indexes, how one is searched), gyldan-key-encoding and gyldan-base. Uses
+  gyldan-json to validate canonical migration runtime manifests.
 - **Used by:** [gyldan-memory](../../gyldan-memory/dev-docs/REQUIREMENTS.md)
   and [gyldan-shared](../../gyldan-shared/dev-docs/REQUIREMENTS.md). See
   [the repository map](../../dev-docs/repo-map.md).
@@ -312,12 +313,23 @@ own changes. A **view** and its **version** are defined in ENG-131.
   property is defined for the instance's concept or one it extends; the value
   agrees with the property's type; a reference names an instance the handle
   can see (ENG-55).
-- **ENG-51.** *Later.* A change to a concept's definition is compared with the
-  definition before it. If every existing instance already satisfies the new
-  definition, as with a new property that is optional or has a default, the
-  change needs nothing more. If not, as with a new property that is required
-  and has no default, the commit is refused unless it comes with a migration
-  for that concept.
+- **ENG-51.** Migration preparation compares the detached target definition
+  with the captured committed definition of the same concept. Assessment pins
+  the publishing view, effective overlays and relevant copy-on-write states.
+  It inspects inherited and local instances, validates required slots and
+  defaults, and checks whether prospective parent writes could reach a
+  conflicting overlay binding. An optional or valid defaulted addition can
+  pass without a converter. A missing required value blocks unless the trial
+  supplies it. Assessment reports untouched values that fail a tightened
+  validator and honors the proposal's retention policy.
+- **ENG-51a.** Preparation and assessment open no writer and change no model
+  slots, versions or journal. A supplied runner tests the script against a
+  captured immutable source and detached target, with compatible raw slots
+  copied by exact binding. Assigned values, references, complete key sets and
+  obsolete slots at reused names are checked under the prospective definition.
+  Report callbacks run without the metadata mutex. Cancelling the report
+  returns an incomplete assessment and counts the final delivered row.
+  Public Engine mutations refuse while the runner or report is executing.
 - **ENG-52.** *Later.* A record that lacks a migration its reading schema
   lists is given to an evaluator supplied by the caller, and read as the
   evaluator returns it.
@@ -340,7 +352,8 @@ own changes. A **view** and its **version** are defined in ENG-131.
   Resolved decision 4 records this enforcement rule.
 - **ENG-56.** The engine applies neither `default` nor `required` (CORE-8).
   A read returns only what is stored, never a definition's default, and no
-  write or commit is refused because a required property has no value.
+  ordinary write or commit is refused because a required property has no
+  value. Migration assessment validates their effective meaning (ENG-51).
 - **ENG-57.** Engine evaluates a property's value-only `validator` rule
   when assigning a value. Installing or changing a rule checks the tree,
   the declared type and the current default. Assigning a default checks the
@@ -1089,14 +1102,13 @@ undoing what is built first.
   representation now, but the first build supports only roots and children
   with one direct parent. Multiple-parent read, query and merge precedence
   need a later contract; concept multiple inheritance is separate.
-- **Migrations:** ENG-51 and ENG-52. In the first build a change to a
-  concept's definition is not checked against the instances that exist. The
-  read path is designed so that reading an instance through a migration can
-  be added to it. When they are added, a migration never changes a committed
-  value: a conversion is a new entry at a later change, or is evaluated on a
-  read and not stored (ENG-40). What a migration writes, it writes in the
-  transaction that is open when it runs; the engine starts, commits and
-  rolls back none on its account.
+- **Migration publication and reads:** ENG-52. Detached assessment is covered
+  by ENG-51 and ENG-51a. Live conversion and publication follow the
+  [migration contract](../../dev-docs/MIGRATION_CONTRACT.md). A stored conversion
+  appends a new revision (ENG-40). Its writes belong to the caller's
+  transaction, or to the transaction opened by normal live read integration.
+  Converter callbacks cannot manage transaction lifecycle. Historical
+  conversion is transient.
 - **Indexes:** ENG-62 and ENG-63. In the first build every query evaluates
   its condition for each instance of the concept, with gyldan-query's
   evaluation (QRY-15). When they are added, gyldan-query searches them
