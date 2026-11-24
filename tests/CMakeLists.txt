@@ -1,3 +1,4 @@
+gyldan_test_default_check()
 foreach(check journal history schema pending_trie value_codec merge query replay model_view transaction database database_history unit_metadata core_history)
     add_executable(gyldan_engine_${check}_test ${check}_test.cpp)
     target_link_libraries(gyldan_engine_${check}_test PRIVATE gyldan::engine)

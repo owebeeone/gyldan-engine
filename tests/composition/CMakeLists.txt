@@ -10,6 +10,7 @@ if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
     set(GYLDAN_ENGINE_INSTALL OFF CACHE BOOL "" FORCE)
     set(GYLDAN_GROW_LIST_BUILD_EXPERIMENTS OFF CACHE BOOL "" FORCE)
     add_subdirectory("${CMAKE_CURRENT_LIST_DIR}/../.." "${CMAKE_BINARY_DIR}/dependencies/engine")
+    gyldan_test_default_check()
 endif()
 
 add_executable(engine_composition_test composition_test.cpp)

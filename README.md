@@ -24,6 +24,10 @@ cmake --build --preset debug --parallel 2
 ctest --preset debug
 ```
 
+The `release-unchecked` preset runs the same tests with the test-only
+`GYLDAN_TEST_UNCHECKED` option, which selects unchecked default storage
+policies for faster routine runs; see the gyldan-store README.
+
 `release` and non-Windows `sanitize` presets are also provided. Tests include
 real storage composition, model/schema/query/history/merge behavior, transaction
 faults and replay, plus source rules, independent public-header compilation and
