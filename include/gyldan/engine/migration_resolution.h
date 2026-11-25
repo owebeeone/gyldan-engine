@@ -61,13 +61,26 @@ template <class View> std::optional<Uuid> migration_subject(const View &view, Uu
     return selected;
 }
 
-inline DetachedStep receiving_step(const StoredTransition &step, Uuid receiving) {
-    const auto *binding = binding_for(step, receiving);
+template <class Storage>
+DetachedStep receiving_step(const StoredTransition &step, const ModelView<Storage> &view) {
+    const auto *binding = binding_in_ancestry(step, view.version());
     if (binding && binding->role == BindingRole::cow_retained) {
         throw core::ValueError(core::ValueFault::migration_conflict);
     }
-    return {step.id, binding ? binding->source : step.source,
-            binding ? binding->target : step.target, step.script,
+    const auto &source = binding ? binding->source : step.source;
+    const auto &target = binding ? binding->target : step.target;
+    // Every layer below a saved ancestor binding must have been born with
+    // that target already visible in its ordinary parent capture.
+    for (const auto &layer : view.layers()) {
+        if (layer.handle == target.anchor.layers().front().handle) {
+            break;
+        }
+        const auto birth = UnitMetadata<Storage>::require(layer.storage).definition.creation_version;
+        if (birth.empty() || !version_contains(core::Version(birth), target.anchor)) {
+            throw core::ValueError(core::ValueFault::migration_dependency_missing);
+        }
+    }
+    return {step.id, source, target, step.script,
             step.input_definitions, step.output_definitions, step.validator_policy};
 }
 
@@ -103,21 +116,12 @@ bool affects_local_record(const View &view, Uuid actual, Uuid record,
 template <class Storage>
 bool has_local_source(const ModelView<Storage> &layer, Uuid actual, Uuid record,
                       const StoredTransition &transition) {
-    const auto &receiver = layer.layers().front();
-    const auto step = receiving_step(transition, receiver.handle);
-    if (const auto *binding = binding_for(transition, receiver.handle)) {
-        return affects_local_record(pinned_version(layer, binding->source_version), actual,
-                                    record, step);
+    const auto step = receiving_step(transition, layer);
+    if (step.source.anchor.layers().front().handle != layer.layers().front().handle) {
+        // receiving_step proved that this layer was born in the target epoch.
+        return false;
     }
-    const auto birth = UnitMetadata<Storage>::require(receiver.storage).definition.creation_version;
-    // A layer born in the target epoch cannot have an old local assignment.
-    // For an older layer, current slots alone cannot prove their schema epoch.
-    if (birth.empty() || !version_contains(core::Version(birth), transition.target.anchor)) {
-        if (affects_local_record(layer, actual, record, step)) {
-            throw core::ValueError(core::ValueFault::migration_dependency_missing);
-        }
-    }
-    return false;
+    return affects_local_record(pinned_version(layer, step.source.anchor), actual, record, step);
 }
 
 template <class Storage>
@@ -139,7 +143,7 @@ std::size_t applied_prefix(const ModelView<Storage> &view, Uuid actual, Uuid rec
             --inheritable;
         }
         for (auto size = inheritable; size > first; --size) {
-            const auto step = receiving_step(stored[size - 1], at->handle);
+            const auto step = receiving_step(stored[size - 1], layer);
             if (local_receipt(layer, record, step.target.id)) {
                 first = size;
                 break;
@@ -179,16 +183,16 @@ DetachedPath<ModelView<Storage>> resolve_stored_path(const ModelView<Storage> &v
     }
     const auto history = [&](const core::Version &version) { return pinned_version(view, version); };
     const auto stored = visible_path(view, *subject, history);
-    const auto receiver = view.layers().front().handle;
     std::vector<DetachedStep> steps;
     std::optional<std::size_t> exact_end;
     for (const auto &step : stored) {
-        steps.push_back(receiving_step(step, receiver));
-        if (binding_for(step, receiver)) {
-            validate_snapshot_view(steps.back().source, history(steps.back().source.anchor));
-            validate_snapshot_view(steps.back().target, history(steps.back().target.anchor));
+        steps.push_back(receiving_step(step, view));
+        const auto &selected = steps.back();
+        if (selected.source.id != step.source.id || selected.target.id != step.target.id) {
+            validate_snapshot_view(selected.source, history(selected.source.anchor));
+            validate_snapshot_view(selected.target, history(selected.target.anchor));
         }
-        if (ending == steps.back().target.id || ending == step.target.id) {
+        if (ending == selected.target.id || ending == step.target.id) {
             exact_end = steps.size();
         }
     }
@@ -218,8 +222,11 @@ DetachedPath<ModelView<Storage>> resolve_stored_path(const ModelView<Storage> &v
         }
     }
     std::optional<View> earlier_end;
+    std::optional<View> earlier_target;
     if (exact_end && *exact_end < steps.size()) {
         earlier_end = receiving_source(view, requested ? *requested : steps[*exact_end].source);
+        earlier_target =
+            receiving_source(view, requested ? *requested : steps[*exact_end - 1].target);
         steps.erase(steps.begin() + static_cast<std::ptrdiff_t>(*exact_end), steps.end());
     }
 
@@ -236,7 +243,8 @@ DetachedPath<ModelView<Storage>> resolve_stored_path(const ModelView<Storage> &v
     }
     steps.erase(steps.begin(), steps.begin() + static_cast<std::ptrdiff_t>(first));
     if (ending) {
-        return {std::move(source), std::move(steps), std::move(requested)};
+        return {std::move(source), std::move(steps), std::move(requested),
+                std::move(earlier_target)};
     }
     auto graph = capture_graph(view, view.visible_concepts());
     if (!compatible_tail(steps.back().target.graph, graph, actual)) {

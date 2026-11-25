@@ -9,6 +9,7 @@ template <class View> struct DetachedPath {
     View source;
     std::vector<DetachedStep> steps;
     std::optional<MigrationSchemaSnapshot> effective_target;
+    std::optional<View> target_capture{};
 };
 
 struct DetachedConversion {
@@ -65,7 +66,8 @@ template <class View> class ConversionCapture {
     using ResolvePath = std::function<DetachedPath<View>(Uuid, std::optional<Uuid>)>;
 
     struct AcceptedProjection {
-        View physical;
+        View source;
+        View target;
         StepSlots slots;
     };
 
@@ -94,7 +96,7 @@ template <class View> class ConversionCapture {
 
     PriorAssessmentInput<View> projected(Uuid record, std::optional<Uuid> target = {}) {
         const auto &evaluated = materialize(record, target);
-        return {{&evaluated.physical, &evaluated.slots},
+        return {{&evaluated.target_view(), &evaluated.slots},
                 evaluated.conversion.patch ? std::span<const core::MigrationReadEvidence>(
                                                  evaluated.conversion.patch->reads)
                                            : std::span<const core::MigrationReadEvidence>{},
@@ -103,21 +105,24 @@ template <class View> class ConversionCapture {
 
     // An accepted projection belongs to this exact selector. Its values
     // retain their producing step but must never enter a new attachment.
-    void seed_accepted(Uuid record, std::optional<Uuid> target, View physical, StepSlots slots) {
-        require_source(physical, record);
+    void seed_accepted(Uuid record, std::optional<Uuid> target_epoch, View source, View target,
+                       StepSlots slots) {
+        require_source(source, record);
+        require_source(target, record);
         if (std::ranges::any_of(
                 slots, [&](const auto &item) { return std::get<0>(item.first) != record; })) {
             throw core::ValueError(core::ValueFault::migration_conflict);
         }
-        const Selector selector{record, target};
+        const Selector selector{record, target_epoch};
         if (completed_.contains(selector) || accepted_.contains(selector) ||
             failed_.contains(selector) ||
             std::ranges::any_of(active_, [&](const auto &step) { return step.first == record; })) {
             throw core::StateError(core::StateFault::migration_capture_changed);
         }
-        const auto version = physical.version();
+        const auto version = source.version();
         accepted_.emplace(selector, Memo{{{}, {}, {}, version, {}, {}, mode_, true},
-                                         std::move(physical),
+                                         std::move(source),
+                                         std::move(target),
                                          std::move(slots),
                                          {}});
     }
@@ -150,9 +155,14 @@ template <class View> class ConversionCapture {
 
     struct Memo {
         DetachedConversion conversion;
-        View physical;
+        View source;
+        std::optional<View> target;
         StepSlots slots;
         std::vector<Uuid> attachment_dependencies;
+
+        const View &target_view() const {
+            return target ? *target : source;
+        }
     };
 
     struct ActiveStep {
@@ -235,7 +245,7 @@ template <class View> class ConversionCapture {
                                          mode_,
                                          attempt_,
                                          true};
-        const auto reach = [&](Uuid dependency, Uuid epoch) -> ProjectedRecord<View> {
+        const auto reach = [&](Uuid dependency, Uuid epoch, bool target) -> ProjectedRecord<View> {
             const auto &converted = materialize(dependency, epoch);
             const auto remember = [&](std::vector<Uuid> &dependencies) {
                 if (std::ranges::find(dependencies, dependency) == dependencies.end()) {
@@ -248,10 +258,10 @@ template <class View> class ConversionCapture {
             if (converted.conversion.patch) {
                 remember(result.attachment_dependencies);
             }
-            return {&converted.physical, &converted.slots};
+            return {target ? &converted.target_view() : &converted.source, &converted.slots};
         };
         const typename Trial<View>::ResolveRecord resolve_target = [&](Uuid dependency) {
-            return reach(dependency, step.target.id);
+            return reach(dependency, step.target.id, true);
         };
         typename Trial<View>::ResolveRecord resolve_source;
         if (prior.conversion.patch) {
@@ -261,7 +271,7 @@ template <class View> class ConversionCapture {
                     static const StepSlots empty;
                     return ProjectedRecord<View>{&path.source, &empty};
                 }
-                return reach(dependency, prior.conversion.patch->target_schema);
+                return reach(dependency, prior.conversion.patch->target_schema, false);
             };
         }
         auto evaluated =
@@ -318,7 +328,7 @@ template <class View> class ConversionCapture {
     Memo evaluate_path(Uuid record, std::optional<Uuid> target, const DetachedPath<View> &path) {
         const auto actual = require_source(path.source, record);
         const auto source_version = path.source.version();
-        Memo result{{{}, {}, {}, source_version, {}, {}, mode_}, path.source, {}, {}};
+        Memo result{{{}, {}, {}, source_version, {}, {}, mode_}, path.source, {}, {}, {}};
         if (path.effective_target) {
             if (target && path.effective_target->id != *target) {
                 throw core::ValueError(core::ValueFault::migration_conflict);
@@ -327,6 +337,9 @@ template <class View> class ConversionCapture {
         }
         if (path.steps.empty()) {
             return result;
+        }
+        if (path.target_capture) {
+            require_source(*path.target_capture, record);
         }
         if (path.steps.size() > path_limit) {
             throw core::ValueError(core::ValueFault::invalid_migration);
@@ -358,22 +371,23 @@ template <class View> class ConversionCapture {
             require_compatible_tail(path.source, record, actual, *previous, *path.effective_target);
         }
         for (const auto &step : path.steps) {
-            const Selector prefix{record, step.target.id};
-            if (const auto known = completed_.find(prefix); known != completed_.end()) {
+            const StepSelector prefix{record, step.target.id};
+            if (const auto known = prefixes_.find(prefix); known != prefixes_.end()) {
                 if (known->second.conversion.path.size() != result.conversion.path.size() + 1 ||
                     known->second.conversion.path.back() != step.migration ||
                     !std::ranges::equal(result.conversion.path,
                                         known->second.conversion.path |
                                             std::views::take(result.conversion.path.size())) ||
-                    known->second.conversion.source_version != result.conversion.source_version) {
+                    known->second.source.view_identity() != path.source.view_identity()) {
                     throw core::ValueError(core::ValueFault::migration_conflict);
                 }
                 result = known->second;
             } else {
                 result = invoke_step(record, actual, path, step, result);
-                completed_.emplace(prefix, result);
+                prefixes_.emplace(prefix, result);
             }
         }
+        result.target = path.target_capture.value_or(capture_);
         return result;
     }
 
@@ -391,8 +405,8 @@ template <class View> class ConversionCapture {
         try {
             if (resolve_accepted_) {
                 if (auto accepted = resolve_accepted_(record, target)) {
-                    seed_accepted(record, target, std::move(accepted->physical),
-                                  std::move(accepted->slots));
+                    seed_accepted(record, target, std::move(accepted->source),
+                                  std::move(accepted->target), std::move(accepted->slots));
                     return accepted_.at(selector);
                 }
             }
@@ -417,6 +431,7 @@ template <class View> class ConversionCapture {
     std::set<StepSelector> active_;
     std::map<Selector, Memo> accepted_;
     std::map<Selector, Memo> completed_;
+    std::map<StepSelector, Memo> prefixes_;
     std::map<Selector, std::exception_ptr> failed_;
 };
 } // namespace gyldan::engine::migration

@@ -961,6 +961,16 @@ inline const StoredBinding *binding_for(const StoredTransition &step, Uuid handl
     return found == step.bindings.end() ? nullptr : &*found;
 }
 
+inline const StoredBinding *binding_in_ancestry(const StoredTransition &step,
+                                                const core::Version &view) {
+    for (const auto &layer : view.layers()) {
+        if (const auto *binding = binding_for(step, layer.handle)) {
+            return binding;
+        }
+    }
+    return nullptr;
+}
+
 namespace metadata_detail {
 inline bool compatible_descriptor(const ConceptDescriptor &before, const ConceptDescriptor *after) {
     if (!after || before.name != after->name || before.python_name != after->python_name ||
@@ -1200,8 +1210,9 @@ inline core::MigrationDigest patch_digest(Uuid record,
 
 namespace metadata_detail {
 template <class View> void validate_receipt(const View &view, const AppliedReceipt &item) {
+    const auto capture = view.version();
     if (item.id.is_nil() || item.owner.is_nil() || item.record.is_nil() ||
-        item.owner != view.version().layers().front().handle) {
+        item.owner != capture.layers().front().handle) {
         invalid();
     }
     require_kind(view, item.record, item.concept_id);
@@ -1218,7 +1229,7 @@ template <class View> void validate_receipt(const View &view, const AppliedRecei
         !item.source_schema || !item.source_version ||
         item.source_version->layers().front().handle != item.owner || item.path.empty() ||
         item.path.size() > max_conversion_steps ||
-        !version_contains(view.version(), *item.source_version)) {
+        !version_contains(capture, *item.source_version)) {
         invalid();
     }
     auto previous = read_schema(view, *item.source_schema);
@@ -1230,7 +1241,7 @@ template <class View> void validate_receipt(const View &view, const AppliedRecei
             invalid();
         }
         const auto step = read_transition(view, id);
-        const auto *selected = binding_for(step, item.owner);
+        const auto *selected = binding_in_ancestry(step, capture);
         const auto &next_source = selected ? selected->source : step.source;
         const auto &next_target = selected ? selected->target : step.target;
         if ((selected && selected->role == BindingRole::cow_retained) ||
@@ -1249,7 +1260,6 @@ template <class View> void validate_receipt(const View &view, const AppliedRecei
         first = false;
         previous = next_target;
     }
-    const auto capture = view.version();
     const auto valid_read = [&](const auto &row) {
         return row.handle == item.owner && seen.contains(row.step) &&
                version_contains(capture, row.version);

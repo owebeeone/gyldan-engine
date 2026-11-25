@@ -379,6 +379,9 @@ struct IndependentWorld {
         Layout::create(*writer, record_id, subject_id);
         Layout::create(*writer, peer_id, peer_concept);
         Layout::write(*writer, {peer_id, "legacy_score", Key::none()}, number(8));
+        Layout::write(*writer, {peer_id, "title", Key::none()}, Value::string("before"));
+        Layout::write(*writer, {peer_id, "tags", Key::text("old")}, Value::string("old"));
+        Layout::write(*writer, {peer_id, "tags", Key::text("mask")}, Value::string("masked"));
         (void)writer->commit();
     }
 
@@ -406,10 +409,15 @@ struct IndependentWorld {
 
     DetachedStep peer_step() const {
         const ConceptDescriptor owner{subject_id, "Owner", {}, {}, {}};
-        ConceptDescriptor old_peer{
-            peer_concept, "Peer", {}, {prop(55, "legacy_score", PropertyType::number)}, {}};
+        const auto title = prop(58, "title", PropertyType::string);
+        const auto tags = prop(59, "tags", PropertyType::string, "map");
+        ConceptDescriptor old_peer{peer_concept,
+                                   "Peer",
+                                   {},
+                                   {prop(55, "legacy_score", PropertyType::number), title, tags},
+                                   {}};
         ConceptDescriptor new_peer{
-            peer_concept, "Peer", {}, {prop(56, "score", PropertyType::number)}, {}};
+            peer_concept, "Peer", {}, {prop(56, "score", PropertyType::number), title, tags}, {}};
         return step(peer_transition, peer_concept, peer_before, peer_after, {owner, old_peer},
                     {owner, new_peer});
     }
@@ -445,6 +453,7 @@ class IndependentRunner final : public core::MigrationRunner {
             new_record.set(
                 "score", key,
                 number(numeric(old_record.try_get("legacy_score", key)) + external_offset));
+            new_record.remove("tags", Key::text("mask"));
         } else {
             ++owner_calls;
             require(invocation.target_schema.id == epoch_b, "owner lost its exact epoch");
@@ -466,6 +475,9 @@ class IndependentRunner final : public core::MigrationRunner {
             }
             }
             const auto peer = new_record.reference(peer_id);
+            if (observe_peer) {
+                observe_peer(*old_record.reference(peer_id), *peer);
+            }
             new_record.set("total", key, number(numeric(peer->try_get("score", key)) * 2));
         }
     }
@@ -475,6 +487,8 @@ class IndependentRunner final : public core::MigrationRunner {
     int peer_calls = 0;
     OwnerFault owner_fault = OwnerFault::none;
     std::optional<core::ViewIdentity> expected_source;
+    std::function<void(const core::MigrationRecordReader &, const core::MigrationRecordReader &)>
+        observe_peer;
 };
 
 void independent_reference_uses_exact_target_and_reuses_accepted_projection() {
@@ -528,7 +542,7 @@ void independent_reference_uses_exact_target_and_reuses_accepted_projection() {
 
     const auto accepted = evaluated.projected(peer_id, epoch_b).projected;
     auto reused = make_capture(true);
-    reused.seed_accepted(peer_id, epoch_b, *accepted.physical, *accepted.slots);
+    reused.seed_accepted(peer_id, epoch_b, physical, *accepted.physical, *accepted.slots);
     runner->external_offset = 10;
     const auto reused_batch = reused.batch(record_id);
     require(reused_batch.size() == 1 && reused_batch.front()->patch->record == record_id &&
@@ -549,13 +563,92 @@ void independent_reference_uses_exact_target_and_reuses_accepted_projection() {
             }
             require(target == epoch_b, "accepted projection lookup lost the requesting epoch");
             ++accepted_requests;
-            return Capture::AcceptedProjection{*accepted.physical, *accepted.slots};
+            return Capture::AcceptedProjection{physical, *accepted.physical, *accepted.slots};
         });
     const auto lazy_batch = reused_lazily.batch(record_id);
     require(lazy_batch.size() == 1 && lazy_batch.front()->patch->slots.at(0).value == number(22) &&
                 lazy_batch.front()->dependencies == std::vector{peer_id} &&
                 runner->peer_calls == 1 && accepted_requests == 1 && independent_requests == 2,
             "lazy accepted projection missed the exact selector or ran the peer converter");
+}
+
+void target_references_and_prior_floor_use_the_requested_physical_backing() {
+    IndependentWorld world;
+    const auto source = world.pinned();
+    const auto intermediate_change = core::ChangeNumber::first().next();
+    const auto set_target = [&](const std::string &title, const std::string &erase,
+                                const std::string &add) {
+        auto writer = world.storage.begin();
+        Layout::write(*writer, {peer_id, "title", Key::none()}, Value::string(title));
+        Layout::write(*writer, {peer_id, "tags", Key::text(erase)}, std::nullopt);
+        Layout::write(*writer, {peer_id, "tags", Key::text(add)}, Value::string(add));
+        (void)writer->commit();
+    };
+    set_target("intermediate", "old", "between");
+    const auto intermediate = world.pinned(intermediate_change);
+    set_target("terminal", "between", "latest");
+    const auto receiving = world.pinned(intermediate_change.next());
+    const auto owner_step = world.owner_step();
+    const auto peer_step = world.peer_step();
+    auto peer_tail = world.step(second_transition, peer_concept, peer_after, epoch_c,
+                                peer_step.target.graph, peer_step.target.graph);
+    peer_tail.script.reset();
+    const auto runner = std::make_shared<IndependentRunner>();
+
+    const auto expect_reference = [&](const std::string &title, const std::string &tag) {
+        runner->observe_peer = [title, tag](const core::MigrationRecordReader &old_peer,
+                                            const core::MigrationRecordReader &new_peer) {
+            const auto key = Key::text(tag);
+            require(old_peer.try_get("title", Key::none()) == Value::string("before") &&
+                        old_peer.try_get("tags", Key::text("old")) == Value::string("old") &&
+                        new_peer.try_get("title", Key::none()) == Value::string(title) &&
+                        new_peer.keys("tags") == std::vector{key} &&
+                        new_peer.try_get("tags", key) == Value::string(tag) &&
+                        !new_peer.try_get("tags", Key::text("mask")),
+                    "target reference exposed source backing or ignored a projected tombstone");
+        };
+    };
+    const auto capture = [&](std::optional<View> earlier_target) {
+        return ConversionCapture<View>(
+            receiving, database_id, "main", runner, core::MigrationMode::live, attempt_id,
+            [&, earlier_target](Uuid record, std::optional<Uuid> target) {
+                if (record == record_id) {
+                    return DetachedPath<View>{source, {owner_step}, {}};
+                }
+                if (!target && earlier_target) {
+                    return DetachedPath<View>{source, {peer_step, peer_tail}, {}};
+                }
+                const auto exact =
+                    target == epoch_b ? std::optional(owner_step.target) : std::nullopt;
+                return DetachedPath<View>{source, {peer_step}, exact, earlier_target};
+            });
+    };
+
+    expect_reference("terminal", "latest");
+    auto fresh = capture({});
+    const auto fresh_batch = fresh.batch(record_id);
+    const auto projected = fresh.projected(peer_id, epoch_b).projected;
+    const auto &tombstone = projected.slots->at({peer_id, "tags", Key::text("mask")});
+    require(fresh_batch.size() == 2 && projected.physical->version() == receiving.version() &&
+                !tombstone.value && tombstone.step == peer_transition,
+            "target floor lost current physical backing or detached tombstone provenance");
+
+    auto accepted = capture({});
+    accepted.seed_accepted(peer_id, epoch_b, source, *projected.physical, *projected.slots);
+    const auto accepted_batch = accepted.batch(record_id);
+    require(accepted_batch.size() == 1 && runner->peer_calls == 1,
+            "accepted target fallback reran or attached the prior conversion");
+
+    expect_reference("intermediate", "between");
+    auto chained = capture(intermediate);
+    require(chained.evaluate(peer_id).path == std::vector{peer_transition, second_transition},
+            "terminal chain did not memoize the earlier detached prefix");
+    const auto earlier = chained.projected(peer_id, peer_after).projected;
+    const auto chain_batch = chained.batch(record_id);
+    require(earlier.physical->version() == intermediate.version() && chain_batch.size() == 2 &&
+                runner->peer_calls == 2 &&
+                source.try_get(peer_id, "title") == Value::string("before"),
+            "memoized prefix shadowed the exact earlier target or changed history");
 }
 
 void kernel_preserves_structured_failure_and_named_refusal() {
@@ -683,6 +776,7 @@ int main() {
         known_path_runtime_attests_without_execution();
         historical_and_failed_batches_remain_detached();
         independent_reference_uses_exact_target_and_reuses_accepted_projection();
+        target_references_and_prior_floor_use_the_requested_physical_backing();
         kernel_preserves_structured_failure_and_named_refusal();
         assessment_uses_a_prior_lazy_projection_without_a_writer();
     } catch (const std::exception &error) {

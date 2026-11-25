@@ -1548,7 +1548,9 @@ template <class Factory> class BasicDatabase {
                     throw core::StateError(core::StateFault::migration_capture_changed);
                 }
                 return typename migration::ConversionCapture<View>::AcceptedProjection{
-                    std::move(path.source), baseline.slots};
+                    std::move(path.source),
+                    path.target_capture ? std::move(*path.target_capture) : read.capture,
+                    baseline.slots};
             }
 
             void attach_migration_results(MigrationRead &read,
@@ -1804,7 +1806,7 @@ template <class Factory> class BasicDatabase {
                     view, *subject, [&](const core::Version &coordinate) {
                         return migration::pinned_version(view, coordinate);
                     });
-                const auto target = migration::receiving_step(path.back(), unit_->id).target.id;
+                const auto target = migration::receiving_step(path.back(), view).target.id;
                 const InstanceDelta instance{id, concept_id};
                 const migration::AppliedReceipt receipt{
                     session_->next(), unit_->id, id, concept_id, migration::ReceiptKind::created,
@@ -3371,7 +3373,21 @@ template <class Factory> class BasicDatabase {
                         inconsistent();
                     }
                     if (receipt.source_version) {
-                        (void)migration::pinned_version(before, *receipt.source_version);
+                        const auto transition = migration::read_transition(after, receipt.path.front());
+                        const auto first = migration::receiving_step(transition, after);
+                        if (migration::receiving_source(before, first.source).version() !=
+                            *receipt.source_version) {
+                            inconsistent();
+                        }
+                    } else {
+                        const auto subject = migration::migration_subject(after, receipt.concept_id);
+                        const auto head = subject ? migration::migration_head(after, *subject)
+                                                  : std::nullopt;
+                        if (!head ||
+                            migration::receiving_step(migration::read_transition(after, *head), after)
+                                    .target.id != receipt.target_schema) {
+                            inconsistent();
+                        }
                     }
                     receipts.insert(receipt.id);
                 }
