@@ -48,18 +48,6 @@ std::uint64_t count(read_index::EventCount value) {
     return base::NumberAccess::raw(value);
 }
 
-base::Bytes bytes(const std::string &text) {
-    return base::Bytes(text.begin(), text.end());
-}
-
-std::string text(const Uuid &identity) {
-    return identity.text();
-}
-
-base::Bytes slot_key(const core::PropertyRef &slot) {
-    return bytes("slot/" + text(slot.instance) + "/" + slot.property);
-}
-
 core::PropertyRef slot(std::uint16_t instance, std::string property) {
     return {id(instance), std::move(property), core::Key::none()};
 }
@@ -74,13 +62,7 @@ std::string held(const std::optional<SlotState> &state) {
 
 // A handle with a scripted history and a counter of what was asked of it.
 struct Fixture {
-    read_index::ReadIndex index{
-        [](const core::PropertyRef &item) {
-            return read_index::EntryKeys{slot_key(item),
-                                         bytes("list/" + text(item.instance) + "/" + item.property),
-                                         bytes("instance/" + text(item.instance))};
-        },
-        [](const Uuid &instance) { return bytes("instance/" + text(instance)); }};
+    read_index::ReadIndex index;
     Uuid handle = id(100);
     std::map<std::uint64_t, read_index::AbsorbedChange> history;
     read_index::HistoryOutcome outcome = read_index::HistoryOutcome::fetched;
@@ -127,7 +109,7 @@ struct Fixture {
                                   const std::function<void()> &during_fetch = {}) {
         auto *layer = stamp.index_for(handle, change(at));
         require(layer != nullptr, "the stamp does not attest this layer");
-        return layer->read(LayerIndex::slots(), stamp.lineage(), change(at), slot_key(item), [&] {
+        return layer->read(read_index::SlotAt{item}, stamp.lineage(), change(at), [&] {
             ++value_fetches;
             if (during_fetch) {
                 during_fetch();

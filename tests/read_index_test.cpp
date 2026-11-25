@@ -8,6 +8,7 @@
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 #include <gyldan/engine/database.h>
@@ -433,6 +434,226 @@ void an_ordinary_view_is_served() {
     require(after.restarts == warm.restarts, "an ordinary commit restarted the layer index");
     require(!index.statistics().absorbed_changes.is_none(), "the commit was not absorbed");
 }
+// A factory whose storage outlives a database owner, so that a second owner
+// can adopt the same units. It stands in for another process.
+struct SharedFactory {
+    using Storage = Factory::Storage;
+
+    struct State {
+        std::map<Uuid, Storage> units;
+        std::optional<Uuid> root;
+    };
+
+    std::shared_ptr<State> state = std::make_shared<State>();
+
+    Storage make(const engine::UnitDefinition &definition) const {
+        auto storage = Factory{}.make(definition.id);
+        state->units.insert_or_assign(definition.id, storage);
+        if (!definition.parent) {
+            state->root = definition.id;
+        }
+        return storage;
+    }
+
+    Storage open(Uuid id) const {
+        return state->units.at(id);
+    }
+};
+
+struct SharedSource {
+    std::shared_ptr<base::CountingUuidSource> source = std::make_shared<base::CountingUuidSource>();
+
+    Uuid next() {
+        return source->next();
+    }
+};
+
+// One world of several owners over the same storage.
+struct SharedWorld {
+    using Owner = engine::BasicDatabase<SharedFactory>;
+
+    Switch state;
+    SharedFactory factory;
+    SharedSource source;
+    std::vector<std::unique_ptr<Owner>> owners;
+    std::vector<decltype(std::declval<Owner &>().open(SharedSource{}))> sessions;
+    std::map<std::string, Uuid> ids;
+
+    explicit SharedWorld(Switch chosen) : state(chosen) {}
+
+    // The first owner creates the database. A later one adopts its root.
+    core::Handle open() {
+        owners.push_back(std::make_unique<Owner>(database_id, factory));
+        auto &owner = *owners.back();
+        owner.read_index().set(state);
+        if (factory.state->root) {
+            owner.adopt(factory.open(*factory.state->root));
+        }
+        sessions.push_back(owner.open(source));
+        return sessions.back()->get_handle("main");
+    }
+
+    std::vector<Uuid> known() const {
+        std::vector<Uuid> result;
+        for (const auto &[name, identity] : ids) {
+            (void)name;
+            result.push_back(identity);
+        }
+        return result;
+    }
+};
+
+void owners_over_one_storage_agree() {
+    SharedWorld indexed{Switch::on};
+    SharedWorld direct{Switch::off};
+    struct Handles {
+        core::Handle first, peer;
+    };
+    const auto start = [](SharedWorld &world) {
+        auto first = world.open();
+        first.start_transaction();
+        const auto thing = first.create_instance(core::builtins::concept_id, "Thing");
+        world.ids["Thing"] = thing;
+        world.ids["payload"] = define(first, thing, "payload");
+        world.ids["a"] = first.create_instance(thing, "");
+        first.set(world.ids["a"], "payload", Key::none(), integer(1));
+        first.commit();
+        auto peer = world.open();
+        return Handles{std::move(first), std::move(peer)};
+    };
+    auto with_index = start(indexed);
+    auto without = start(direct);
+    const auto agree = [&](const std::string &what) {
+        for (const auto select : {&Handles::first, &Handles::peer}) {
+            const auto expected = observe(without.*select, direct.known());
+            require(observe(with_index.*select, indexed.known()) == expected, what + ": first read");
+            require(observe(with_index.*select, indexed.known()) == expected, what + ": repeat");
+        }
+    };
+    agree("after the peer adopts");
+    // The peer commits. The first owner learns of it only from storage.
+    const auto peer_writes = [](SharedWorld &world, Handles &handles, int value) {
+        handles.peer.start_transaction();
+        handles.peer.set(world.ids["a"], "payload", Key::none(), integer(value));
+        world.ids["made" + std::to_string(value)] =
+            handles.peer.create_instance(world.ids["Thing"], "");
+        handles.peer.commit();
+    };
+    for (const int value : {2, 3}) {
+        peer_writes(indexed, with_index, value);
+        peer_writes(direct, without, value);
+        agree("after the peer commits");
+    }
+    // The first owner changes the schema. The peer learns of it from storage.
+    const auto first_changes_schema = [](SharedWorld &world, Handles &handles) {
+        handles.first.start_transaction();
+        world.ids["extra"] = define(handles.first, world.ids["Thing"], "extra");
+        handles.first.set(world.ids["a"], "extra", Key::none(), Value::string("more"));
+        handles.first.commit();
+    };
+    first_changes_schema(indexed, with_index);
+    first_changes_schema(direct, without);
+    agree("after the first owner changes the schema");
+
+    const auto branch = [](Handles &handles) {
+        return std::pair{handles.first.create_handle(core::HandleMode::cow),
+                         handles.first.version().layers().front().change};
+    };
+    auto [indexed_child, indexed_birth] = branch(with_index);
+    auto [direct_child, direct_birth] = branch(without);
+    peer_writes(indexed, with_index, 4);
+    peer_writes(direct, without, 4);
+    agree("after a child is created and the peer commits again");
+
+    // A third owner opens what the others stored: every one of its layers
+    // comes from hydration.
+    auto reopened = indexed.open();
+    auto reopened_direct = direct.open();
+    require(observe(reopened, indexed.known()) == observe(reopened_direct, direct.known()),
+            "a reopened owner reads differently");
+    const auto children = reopened.children();
+    const auto direct_children = reopened_direct.children();
+    require(children.size() == 1 && direct_children.size() == 1, "the child was not found");
+    require(observe(children.front(), indexed.known()) ==
+                observe(direct_children.front(), direct.known()),
+            "a reopened copy-on-write child reads differently");
+    require(observe(reopened.at(indexed_birth), indexed.known()) ==
+                observe(reopened_direct.at(direct_birth), direct.known()),
+            "a reopened historical view reads differently");
+    (void)observe(children.front());
+    (void)observe(reopened.at(indexed_birth));
+    auto &index = indexed.owners.back()->read_index();
+    require(index.statistics().bypass_no_stamp.is_none(), "a hydrated layer had no stamp");
+    require(!index.statistics(reopened.uuid()).hits.is_none(),
+            "the root layer of a reopened owner was not served");
+    require(observe(indexed_child) == observe(direct_child), "the original child");
+}
+
+// Readers hold fixed views of several versions and read them repeatedly while
+// the writer commits and reads the newest state. Every read must equal what
+// the direct world reads at the same version.
+void concurrent_readers_and_a_writer() {
+    Pair pair;
+    pair.apply(populate);
+    pair.apply(write_values);
+    struct Fixed {
+        core::Handle handle;
+        Observation expected;
+    };
+    std::vector<Fixed> fixed;
+    const auto pin = [&] {
+        const auto at = current(pair.indexed.at("root"));
+        fixed.push_back({pair.indexed.at("root").at(at), observe(pair.direct.at("root").at(at))});
+    };
+    pin();
+    pair.apply(rewrite_and_remove);
+    pin();
+    pair.apply([](World &world) {
+        auto &root = world.at("root");
+        root.start_transaction();
+        world.ids["extra"] = define(root, world.id("Thing"), "extra");
+        root.commit();
+    });
+    pin();
+
+    std::vector<std::string> failures(fixed.size() * 2);
+    std::vector<std::thread> readers;
+    for (std::size_t reader = 0; reader < failures.size(); ++reader) {
+        readers.emplace_back([&, reader] {
+            const auto &view = fixed[reader % fixed.size()];
+            try {
+                for (int repeat = 0; repeat < 40; ++repeat) {
+                    if (!(observe(view.handle) == view.expected)) {
+                        failures[reader] = "a fixed view changed under a concurrent writer";
+                        return;
+                    }
+                }
+            } catch (const std::exception &error) {
+                failures[reader] = error.what();
+            }
+        });
+    }
+    for (int number = 0; number < 25; ++number) {
+        pair.apply([number](World &world) {
+            auto &root = world.at("root");
+            root.start_transaction();
+            root.set(world.id("a"), "payload", Key::none(), integer(1000 + number));
+            if (number % 5 == 0) {
+                world.ids["late" + std::to_string(number)] =
+                    root.create_instance(world.id("Thing"), "");
+            }
+            root.commit();
+        });
+        pair.agree("the newest state under concurrent readers",
+                   [](World &world) { return world.at("root"); });
+    }
+    for (auto &reader : readers) {
+        reader.join();
+    }
+    for (const auto &failure : failures) {
+        require(failure.empty(), failure);
+    }
+}
 } // namespace
 
 int main() {
@@ -444,6 +665,8 @@ int main() {
         {"retained views stay exact", retained_views_stay_exact},
         {"open transactions read their own writes", open_transactions_read_their_own_writes},
         {"an ordinary view is served", an_ordinary_view_is_served},
+        {"owners over one storage agree", owners_over_one_storage_agree},
+        {"concurrent readers and a writer", concurrent_readers_and_a_writer},
     };
     for (const auto &[name, run] : cases) {
         try {

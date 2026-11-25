@@ -547,9 +547,8 @@ template <class Storage> class ModelView {
                                                    : std::nullopt};
         };
         if (auto *index = index_of(layer)) {
-            if (auto kept = index->read(read_index::LayerIndex::instances(), layer.stamp.lineage(),
-                                        layer.change,
-                                        model_detail::pending_instance_key(instance), direct)) {
+            if (auto kept = index->read(read_index::InstanceAt{instance}, layer.stamp.lineage(),
+                                        layer.change, direct)) {
                 return std::move(*kept);
             }
         }
@@ -562,9 +561,8 @@ template <class Storage> class ModelView {
             return read_index::SlotState{found.found, found.tombstone, std::move(found.value)};
         };
         if (auto *index = index_of(layer)) {
-            if (auto kept = index->read(read_index::LayerIndex::slots(), layer.stamp.lineage(),
-                                        layer.change, model_detail::pending_slot_key(slot),
-                                        direct)) {
+            if (auto kept = index->read(read_index::SlotAt{slot}, layer.stamp.lineage(),
+                                        layer.change, direct)) {
                 return std::move(*kept);
             }
         }
@@ -582,10 +580,8 @@ template <class Storage> class ModelView {
             return rows;
         };
         if (auto *index = index_of(layer)) {
-            if (auto kept = index->read(read_index::LayerIndex::listings(), layer.stamp.lineage(),
-                                        layer.change,
-                                        model_detail::pending_slot_prefix(instance, property),
-                                        direct)) {
+            if (auto kept = index->read(read_index::ListingAt{instance, property},
+                                        layer.stamp.lineage(), layer.change, direct)) {
                 return std::move(*kept);
             }
         }
@@ -595,9 +591,8 @@ template <class Storage> class ModelView {
     read_index::MemberListing layer_members(const Layer &layer, core::Uuid concept_id) const {
         const auto direct = [&] { return Layout::instances_of(layer.storage, concept_id); };
         if (auto *index = index_of(layer)) {
-            if (auto kept = index->read(read_index::LayerIndex::members(), layer.stamp.lineage(),
-                                        layer.change,
-                                        model_detail::pending_instance_key(concept_id), direct)) {
+            if (auto kept = index->read(read_index::MembersAt{concept_id}, layer.stamp.lineage(),
+                                        layer.change, direct)) {
                 return std::move(*kept);
             }
         }

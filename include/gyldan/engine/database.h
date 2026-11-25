@@ -135,16 +135,7 @@ template <class Factory> class BasicDatabase {
         std::atomic<bool> rebuilding{false};
         std::thread::id rebuilder;
         std::shared_ptr<read_index::ReadIndex> read_index =
-            std::make_shared<read_index::ReadIndex>(
-                [](const core::PropertyRef &slot) {
-                    return read_index::EntryKeys{
-                        model_detail::pending_slot_key(slot),
-                        model_detail::pending_slot_prefix(slot.instance, slot.property),
-                        model_detail::pending_instance_key(slot.instance)};
-                },
-                [](const core::Uuid &instance) {
-                    return model_detail::pending_instance_key(instance);
-                });
+            std::make_shared<read_index::ReadIndex>();
 
         State(core::Uuid id, Factory supplied) : logical(id), factory(std::move(supplied)) {
             drawn.insert(id);

@@ -24,6 +24,7 @@
 #include <gyldan/base/bytes.h>
 #include <gyldan/base/number.h>
 #include <gyldan/core/identities.h>
+#include <gyldan/core/key.h>
 #include <gyldan/core/numbers.h>
 #include <gyldan/core/definition.h>
 #include <gyldan/core/value.h>
@@ -229,21 +230,6 @@ using HistorySource = std::function<HistoryFetch(const core::Uuid &handle, core:
                                                  core::ChangeNumber through)>;
 
 namespace detail {
-struct TextHash {
-    using is_transparent = void;
-
-    std::size_t operator()(std::string_view text) const noexcept {
-        return std::hash<std::string_view>{}(text);
-    }
-};
-
-template <class Value>
-using Table = std::unordered_map<std::string, VersionedEntry<Value>, TextHash, std::equal_to<>>;
-
-inline std::string_view text_of(base::ByteView bytes) noexcept {
-    return {reinterpret_cast<const char *>(bytes.data()), bytes.size()};
-}
-
 struct Counters {
     Tally hits, fetches, absorbed_changes, restarts, history_fetches, derived_hits,
         derived_computed, bypass_switched_off, bypass_no_stamp, bypass_older_stamp,
@@ -285,57 +271,121 @@ struct Shared {
 };
 } // namespace detail
 
-// Keys of a layer's tables. The encodings are the caller's; the index only
-// compares them.
-struct EntryKeys {
-    base::Bytes slot;
-    base::Bytes listing;
-    base::Bytes instance;
+// A layer's entries, by the identities the model already uses. No lookup
+// builds a key or allocates.
+struct PropertyEntries {
+    VersionedEntry<KeyListing> listing;
+    std::map<core::Key, VersionedEntry<SlotState>> slots;
 };
 
-using KeyOf = std::function<EntryKeys(const core::PropertyRef &)>;
-using InstanceKeyOf = std::function<base::Bytes(const core::Uuid &)>;
+struct InstanceEntries {
+    VersionedEntry<InstanceState> row;
+    std::map<std::string, PropertyEntries, std::less<>> properties;
+};
+
+struct Tables {
+    std::unordered_map<core::Uuid, InstanceEntries> instances;
+    std::unordered_map<core::Uuid, VersionedEntry<MemberListing>> members;
+
+    void clear() noexcept {
+        instances.clear();
+        members.clear();
+    }
+};
+
+// Which entry a lookup wants: `find` without allocating, `make` on the first
+// miss or when a change marks it.
+struct SlotAt {
+    using Value = SlotState;
+    const core::PropertyRef &slot;
+
+    VersionedEntry<Value> *find(Tables &tables) const {
+        const auto instance = tables.instances.find(slot.instance);
+        if (instance == tables.instances.end()) {
+            return nullptr;
+        }
+        const auto property = instance->second.properties.find(slot.property);
+        if (property == instance->second.properties.end()) {
+            return nullptr;
+        }
+        const auto found = property->second.slots.find(slot.key);
+        return found == property->second.slots.end() ? nullptr : &found->second;
+    }
+
+    VersionedEntry<Value> &make(Tables &tables) const {
+        auto &property =
+            tables.instances[slot.instance].properties.try_emplace(slot.property).first->second;
+        return property.slots.try_emplace(slot.key).first->second;
+    }
+};
+
+struct ListingAt {
+    using Value = KeyListing;
+    core::Uuid instance;
+    std::string_view property;
+
+    VersionedEntry<Value> *find(Tables &tables) const {
+        const auto found = tables.instances.find(instance);
+        if (found == tables.instances.end()) {
+            return nullptr;
+        }
+        const auto entries = found->second.properties.find(property);
+        return entries == found->second.properties.end() ? nullptr : &entries->second.listing;
+    }
+
+    VersionedEntry<Value> &make(Tables &tables) const {
+        return tables.instances[instance]
+            .properties.try_emplace(std::string(property))
+            .first->second.listing;
+    }
+};
+
+struct InstanceAt {
+    using Value = InstanceState;
+    core::Uuid instance;
+
+    VersionedEntry<Value> *find(Tables &tables) const {
+        const auto found = tables.instances.find(instance);
+        return found == tables.instances.end() ? nullptr : &found->second.row;
+    }
+
+    VersionedEntry<Value> &make(Tables &tables) const {
+        return tables.instances[instance].row;
+    }
+};
+
+struct MembersAt {
+    using Value = MemberListing;
+    core::Uuid concept_id;
+
+    VersionedEntry<Value> *find(Tables &tables) const {
+        const auto found = tables.members.find(concept_id);
+        return found == tables.members.end() ? nullptr : &found->second;
+    }
+
+    VersionedEntry<Value> &make(Tables &tables) const {
+        return tables.members[concept_id];
+    }
+};
 
 class LayerIndex {
   public:
-    template <class Value> using Table = detail::Table<Value>;
+    LayerIndex(core::Uuid handle, std::shared_ptr<detail::Shared> shared)
+        : handle_(handle), shared_(std::move(shared)) {}
 
-    LayerIndex(core::Uuid handle, std::shared_ptr<detail::Shared> shared, KeyOf slot_keys,
-               InstanceKeyOf instance_key)
-        : handle_(handle), shared_(std::move(shared)), slot_keys_(std::move(slot_keys)),
-          instance_key_(std::move(instance_key)) {}
-
-    static constexpr Table<SlotState> LayerIndex::*slots() noexcept {
-        return &LayerIndex::slots_;
-    }
-
-    static constexpr Table<InstanceState> LayerIndex::*instances() noexcept {
-        return &LayerIndex::instances_;
-    }
-
-    static constexpr Table<KeyListing> LayerIndex::*listings() noexcept {
-        return &LayerIndex::listings_;
-    }
-
-    static constexpr Table<MemberListing> LayerIndex::*members() noexcept {
-        return &LayerIndex::members_;
-    }
-
-    // The entry for `key` as the layer's storage holds it at `change`, read
-    // through `fetch` on first use. Empty when this layer must read its
+    // The entry `at` selects, as the layer's storage holds it at `change`,
+    // read through `fetch` on first use. Empty when this layer must read its
     // storage directly for this call.
-    template <class Value, class Fetch>
-    std::optional<Value> read(Table<Value> LayerIndex::*table, Lineage stamp,
-                              core::ChangeNumber change, base::ByteView key, Fetch &&fetch) {
+    template <class At, class Fetch>
+    std::optional<typename At::Value> read(const At &at, Lineage stamp, core::ChangeNumber change,
+                                           Fetch &&fetch) {
         std::unique_lock lock(mutex_);
         if (const auto refused = admit(lock, stamp, change)) {
             shared_->counters.bypass(*refused);
             return std::nullopt;
         }
-        const auto text = detail::text_of(key);
-        auto &entries = this->*table;
-        if (const auto found = entries.find(text); found != entries.end()) {
-            if (const auto *kept = found->second.find(found->second.segment(change))) {
+        if (const auto *entry = at.find(tables_)) {
+            if (const auto *kept = entry->find(entry->segment(change))) {
                 hits_.add();
                 shared_->counters.hits.add();
                 return *kept;
@@ -343,14 +393,14 @@ class LayerIndex {
         }
         const auto generation = generation_;
         lock.unlock();
-        Value value = fetch();
+        typename At::Value value = fetch();
         lock.lock();
         fetches_.add();
         shared_->counters.fetches.add();
         // A value fetched outside the lock is kept only if the layer did not
         // restart meanwhile and the reader's change is still inside the range.
         if (generation_ == generation && covers(change)) {
-            auto &entry = entries.try_emplace(std::string(text)).first->second;
+            auto &entry = at.make(tables_);
             return entry.keep(entry.segment(change), std::move(value));
         }
         return value;
@@ -546,16 +596,17 @@ class LayerIndex {
 
     void absorb(const AbsorbedChange &item) {
         Unclassified pending{item.change, {}};
+        // A mark is recorded for every entry a change rewrote, read or not: an
+        // entry first read later must still select the right segment.
         for (const auto &slot : item.touched) {
-            const auto keys = slot_keys_(slot);
-            mark(slots_, keys.slot, item.change);
-            mark(listings_, keys.listing, item.change);
-            mark(instances_, keys.instance, item.change);
+            SlotAt{slot}.make(tables_).touch(item.change);
+            ListingAt{slot.instance, slot.property}.make(tables_).touch(item.change);
+            InstanceAt{slot.instance}.make(tables_).touch(item.change);
             pending.instances.push_back(slot.instance);
         }
         for (const auto &created : item.created) {
-            mark(instances_, instance_key_(created.instance), item.change);
-            mark(members_, instance_key_(created.concept_id), item.change);
+            InstanceAt{created.instance}.make(tables_).touch(item.change);
+            MembersAt{created.concept_id}.make(tables_).touch(item.change);
             pending.instances.push_back(created.instance);
         }
         unclassified_.push_back(std::move(pending));
@@ -563,18 +614,10 @@ class LayerIndex {
         shared_->counters.absorbed_changes.add();
     }
 
-    template <class Value>
-    static void mark(Table<Value> &table, const base::Bytes &key, core::ChangeNumber change) {
-        table.try_emplace(std::string(detail::text_of(key))).first->second.touch(change);
-    }
-
     // Drops the entries and marks. With a change, the range restarts there;
     // without one it is left empty for the next eligible layer to seed.
     void restart(std::optional<core::ChangeNumber> change) {
-        slots_.clear();
-        instances_.clear();
-        listings_.clear();
-        members_.clear();
+        tables_.clear();
         unclassified_.clear();
         schema_changes_.clear();
         generation_ = generation_.next();
@@ -585,16 +628,11 @@ class LayerIndex {
 
     core::Uuid handle_;
     std::shared_ptr<detail::Shared> shared_;
-    KeyOf slot_keys_;
-    InstanceKeyOf instance_key_;
     mutable std::mutex mutex_;
     std::optional<Lineage> lineage_;
     std::optional<Range> range_;
     RestartGeneration generation_ = RestartGeneration::first();
-    Table<SlotState> slots_;
-    Table<InstanceState> instances_;
-    Table<KeyListing> listings_;
-    Table<MemberListing> members_;
+    Tables tables_;
     std::vector<Unclassified> unclassified_;
     std::vector<core::ChangeNumber> schema_changes_;
     Tally hits_, fetches_, restarts_;
@@ -646,9 +684,7 @@ class Stamp {
 // long as it is open.
 class ReadIndex {
   public:
-    ReadIndex(KeyOf slot_keys, InstanceKeyOf instance_key)
-        : shared_(std::make_shared<detail::Shared>()), slot_keys_(std::move(slot_keys)),
-          instance_key_(std::move(instance_key)) {}
+    ReadIndex() : shared_(std::make_shared<detail::Shared>()) {}
 
     // Set once, before the first view is captured.
     void history_source(HistorySource source) {
@@ -665,8 +701,7 @@ class ReadIndex {
         const std::lock_guard lock(registry_);
         auto &record = records_[handle];
         if (!record.index) {
-            record.index =
-                std::make_shared<LayerIndex>(handle, shared_, slot_keys_, instance_key_);
+            record.index = std::make_shared<LayerIndex>(handle, shared_);
         }
         return Stamp(record.index, shared_, record.lineage.current(), handle, change);
     }
@@ -736,8 +771,6 @@ class ReadIndex {
     };
 
     std::shared_ptr<detail::Shared> shared_;
-    KeyOf slot_keys_;
-    InstanceKeyOf instance_key_;
     // Never held while the metadata mutex is acquired. Only a layer's own lock
     // is taken under it, when the index is switched off.
     mutable std::mutex registry_;
