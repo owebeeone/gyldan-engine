@@ -150,8 +150,11 @@ map_selection(const View &input, const View &receiving, Uuid record, Uuid actual
     }
     const auto &old = steps.front().source;
     const auto *exact_input = descriptor(old.graph, actual);
-    if (!exact_input || (!compatible_tail({input_definition}, old.graph, actual) &&
-                         !compatible_tail({*exact_input}, {input_definition}, actual))) {
+    if (!exact_input) {
+        missing_dependency();
+    }
+    if (!compatible_tail({input_definition}, old.graph, actual) &&
+        !compatible_tail({*exact_input}, {input_definition}, actual)) {
         conflicting_path();
     }
     const auto exposes_unbound = [&](const ConceptDescriptor &schema,
@@ -179,6 +182,14 @@ map_selection(const View &input, const View &receiving, Uuid record, Uuid actual
             continue;
         }
         const auto input_keys = input.keys(record, definition.name);
+        if (input_keys.empty() && !keys.contains(Key::none()) &&
+            std::ranges::none_of(keys, [&](const auto &key) {
+                return input.resolve_slot(record, definition.name, key).layer.has_value();
+            })) {
+            // A selected stored tombstone can specify an empty collection.
+            // A key with no source slot supplies no input.
+            continue;
+        }
         if (permits_key(definition, Key::none()) &&
             (definition.shape || input_keys.empty() || definition.default_value ||
              definition.required == core::Required::required ||
@@ -343,7 +354,9 @@ prepare_migration_merge(const ModelView<Storage> &source, const ModelView<Storag
     for (auto &[record, intents] : records) {
         const auto actual = source.concept_of(record);
         const auto from = authority(source, subject(source, actual));
-        const auto to = authority(destination, subject(destination, actual));
+        // The same merge can introduce the concept that determines the
+        // receiving subject. Its approved path still comes from the parent.
+        const auto to = authority(destination, subject(receiving, actual));
         const bool creating = !destination.instance_origin(record);
         if (from.empty() && to.empty()) {
             for (const auto *intent : intents) {
