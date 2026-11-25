@@ -524,6 +524,144 @@ void ordinary_schema_commit_refuses_to_move_existing_records_into_a_migration() 
             "replay applied a pre-birth migration to a late overlay's new record");
 }
 
+void ordinary_schema_commit_keeps_empty_concepts_on_one_valid_path() {
+    using Database = engine::BasicDatabase<Factory>;
+    Database database(database_id, {});
+    engine::CaptureJournal journal;
+    auto storage = database.open(base::CountingUuidSource{}, journal);
+    auto root = storage->get_handle("main");
+    root.start_transaction();
+    root.install_migrations();
+    const auto left = root.create_instance(core::builtins::concept_id, "Left");
+    const auto right = root.create_instance(core::builtins::concept_id, "Right");
+    const auto local_left = root.create_instance(core::builtins::concept_id, "LocalLeft");
+    const auto local_right = root.create_instance(core::builtins::concept_id, "LocalRight");
+    const auto competing = root.create_instance(core::builtins::concept_id, "Competing");
+    const auto departing = root.create_instance(core::builtins::concept_id, "Departing");
+    const auto stale = root.create_instance(core::builtins::concept_id, "Stale");
+    const auto populated = root.create_instance(core::builtins::concept_id, "Populated");
+    const auto extend = [&](core::Uuid derived, core::Uuid parent) {
+        root.set(derived, "extends", core::Key::text(parent.text()),
+                 core::Value::reference(parent));
+    };
+    extend(departing, left);
+    extend(stale, left);
+    extend(populated, left);
+    root.commit();
+
+    const auto publish = [&](core::Handle &receiver, core::Uuid subject, std::string name,
+                             std::string field, std::string_view identity) {
+        const auto definition = core::Uuid::parse(identity);
+        const core::ConceptDescriptor target{
+            subject,
+            std::move(name),
+            {},
+            {{definition, std::move(field), core::PropertyType::string, core::Required::optional}}};
+        const auto proposal =
+            receiver.prepare_schema_change({subject,
+                                            "add_note",
+                                            {target},
+                                            {},
+                                            {},
+                                            {},
+                                            {definition},
+                                            core::ValidatorRetention::require_repair});
+        const auto checked = receiver.check_migrations(proposal, {});
+        require(checked.eligible(), "independent guarded identity proposal was ineligible");
+        receiver.start_transaction();
+        receiver.stage_schema_change(receiver.transaction_info()->attempt, proposal, checked);
+        receiver.commit();
+        return *receiver.get(subject, "migration_head").as_reference();
+    };
+    const auto left_head =
+        publish(root, left, "Left", "left_note", "00000000-0000-4000-8000-000000000775");
+    publish(root, right, "Right", "right_note", "00000000-0000-4000-8000-000000000776");
+    const auto left_target = *root.get(left_head, "target_schema").as_reference();
+    const auto note = core::Value::string("owned");
+    root.start_transaction();
+    const auto existing =
+        root.create_instance(populated, "", {{"left_note", core::Key::none(), note}});
+    root.commit();
+    const auto before = root.version();
+
+    root.start_transaction();
+    const auto rejected = root.create_instance(competing, "");
+    extend(competing, left);
+    extend(competing, right);
+    refuses<core::ValueError>(core::ValueFault::migration_conflict, [&] { root.commit(); });
+    refuses<core::KeyError>(core::KeyFault::unknown_instance,
+                            [&] { (void)root.concept_of(rejected); });
+    root.start_transaction();
+    extend(competing, left);
+    extend(competing, right);
+    refuses<core::ValueError>(core::ValueFault::migration_conflict,
+                              [&] { (void)root.create_instance(competing, ""); });
+    refuses<core::ValueError>(core::ValueFault::migration_conflict, [&] { root.commit(); });
+    root.start_transaction();
+    const auto new_concept = root.create_instance(core::builtins::concept_id, "NewCompeting");
+    const auto rejected_new = root.create_instance(new_concept, "");
+    extend(new_concept, left);
+    extend(new_concept, right);
+    refuses<core::ValueError>(core::ValueFault::migration_conflict, [&] { root.commit(); });
+    require(root.version() == before && !root.transaction_info() &&
+                !root.concept_is_a(competing, left) && !root.concept_is_a(competing, right) &&
+                !root.try_find_concept("NewCompeting"),
+            "ordinary commit published competing heads or pending records");
+
+    root.start_transaction();
+    const auto obsolete = root.create_instance(stale, "");
+    root.remove(stale, "extends", core::Key::text(left.text()));
+    refuses<core::StateError>(core::StateFault::schema_changed, [&] { root.commit(); });
+    root.start_transaction();
+    extend(competing, left);
+    const auto obsolete_after_undo = root.create_instance(competing, "");
+    root.remove(competing, "extends", core::Key::text(left.text()));
+    refuses<core::StateError>(core::StateFault::schema_changed, [&] { root.commit(); });
+    root.start_transaction();
+    root.remove(populated, "extends", core::Key::text(left.text()));
+    refuses<core::StateError>(core::StateFault::schema_changed, [&] { root.commit(); });
+    require(root.version() == before && root.concept_is_a(stale, left) &&
+                root.concept_is_a(populated, left) && root.get(existing, "left_note") == note,
+            "refused detachment changed an older record or ancestry");
+
+    root.start_transaction();
+    root.remove(departing, "extends", core::Key::text(left.text()));
+    const auto fresh = root.create_instance(departing, "");
+    root.commit();
+    auto overlay = root.create_handle(core::HandleMode::overlay);
+    publish(overlay, local_left, "LocalLeft", "local_left_note",
+            "00000000-0000-4000-8000-000000000777");
+    publish(overlay, local_right, "LocalRight", "local_right_note",
+            "00000000-0000-4000-8000-000000000778");
+    const auto parent_before = root.version();
+    const auto overlay_before = overlay.version();
+    root.start_transaction();
+    const auto joining = root.create_instance(core::builtins::concept_id, "JoiningLocalHeads");
+    const auto rejected_in_overlay = root.create_instance(joining, "");
+    extend(joining, local_left);
+    extend(joining, local_right);
+    refuses<core::ValueError>(core::ValueFault::migration_conflict, [&] { root.commit(); });
+    require(root.version() == parent_before && overlay.version() == overlay_before &&
+                !root.try_find_concept("JoiningLocalHeads"),
+            "new concept joined conflicting heads visible only in the overlay");
+    auto replayed = engine::replay_changes(
+        typename Database::ReplayReceiver(Database(database_id, {})), journal.snapshot());
+    auto reopened = replayed.open(base::CountingUuidSource{});
+    const auto after = reopened->get_handle("main");
+    require(after.version() == root.version() && after.version() != before &&
+                !after.concept_is_a(departing, left) && after.concept_of(fresh) == departing &&
+                after.get(existing, "left_note") == note && !after.transaction_info(),
+            "valid empty detachment or existing values were lost on replay");
+    for (const auto record :
+         {rejected, rejected_new, obsolete, obsolete_after_undo, rejected_in_overlay}) {
+        refuses<core::KeyError>(core::KeyFault::unknown_instance,
+                                [&] { (void)after.concept_of(record); });
+        require(!after.try_get_store(engine::migration::applied_store_property,
+                                     engine::migration::receipt_key(record, left_target)),
+                "refused ordinary edit left an applied receipt after replay");
+    }
+}
+
 void guarded_publication_uses_one_caller_attempt_and_replays() {
     using Database = engine::BasicDatabase<Factory>;
     Database database(database_id, {});
@@ -2479,6 +2617,7 @@ int main(int argc, char **argv) {
         ordinary_overlay_schema_commit_keeps_its_ancestor_capture();
         guarded_publication_refuses_a_shadowing_overlay_head();
         ordinary_schema_commit_refuses_to_move_existing_records_into_a_migration();
+        ordinary_schema_commit_keeps_empty_concepts_on_one_valid_path();
         guarded_publication_uses_one_caller_attempt_and_replays();
         live_migration_commits_exact_values_and_replays_without_a_runner();
         live_and_replayed_publications_are_byte_identical_and_pool_free();

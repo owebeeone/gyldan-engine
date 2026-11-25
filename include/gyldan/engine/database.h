@@ -2141,9 +2141,36 @@ template <class Factory> class BasicDatabase {
             std::shared_ptr<const void> guard_direct_migration_tail(const Txn &txn) const {
                 const auto pending = txn.view();
                 const auto effects = migration::pending_schema_effects(pending);
-                // Defining a new concept and its own properties cannot alter
-                // a previously visible binding. Ordinary commit validates it.
-                if (std::ranges::all_of(effects.slots, [&](const auto &edit) {
+                if (effects.slots.empty()) {
+                    return {};
+                }
+                if (pending.instance_origin(migration::migration_concept)) {
+                    for (const auto definition : effects.concepts) {
+                        (void)migration::migration_subject(pending, definition);
+                    }
+                    // A created receipt may have been staged before the
+                    // transaction returned a class to its original ancestry.
+                    for (const auto &created : pending.pending()->creation_order()) {
+                        if (created.concept_id != migration::migration_applied_concept) {
+                            continue;
+                        }
+                        try {
+                            (void)migration::read_receipt(pending, created.instance);
+                        } catch (const core::ValueError &error) {
+                            if (error.reason() == core::ValueFault::invalid_migration) {
+                                throw core::StateError(core::StateFault::schema_changed);
+                            }
+                            throw;
+                        }
+                    }
+                }
+                // A new class can join independently migrated parents in a
+                // receiving overlay even when the publisher sees no heads.
+                const bool joins_parents =
+                    std::ranges::any_of(effects.concepts, [&](const auto id) {
+                        return schema::detail::parents(pending, id).size() > 1;
+                    });
+                if (!joins_parents && std::ranges::all_of(effects.slots, [&](const auto &edit) {
                         const auto id = std::get<0>(edit.first);
                         return effects.concepts.contains(id) || effects.definitions.contains(id);
                     })) {

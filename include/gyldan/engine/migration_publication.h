@@ -373,18 +373,31 @@ bool require_direct_tail(Uuid publisher, const View &pending,
             continue;
         }
         const auto &graphs = by_unit.at(pin.topology.handle);
+        for (const auto actual : effects.concepts) {
+            const auto prospective_heads =
+                std::ranges::count_if(graphs.heads, [&](const auto head) {
+                    return derives_from(graphs.after, actual, head);
+                });
+            if (prospective_heads > 1) {
+                throw core::ValueError(core::ValueFault::migration_conflict);
+            }
+            needs_authority = needs_authority || prospective_heads != 0;
+        }
         for (const auto &old : graphs.before) {
             bool previously_protected = false;
-            bool prospectively_protected = false;
+            std::size_t prospective_heads = 0;
             bool changed_heads = false;
             for (const auto head : graphs.heads) {
                 const bool source_has_head = derives_from(graphs.before, old.concept_id, head);
                 const bool target_has_head = derives_from(graphs.after, old.concept_id, head);
                 previously_protected = previously_protected || source_has_head;
-                prospectively_protected = prospectively_protected || target_has_head;
+                prospective_heads += target_has_head;
                 changed_heads = changed_heads || source_has_head != target_has_head;
             }
-            if (!previously_protected && !prospectively_protected) {
+            if (prospective_heads > 1) {
+                throw core::ValueError(core::ValueFault::migration_conflict);
+            }
+            if (!previously_protected && prospective_heads == 0) {
                 continue;
             }
             // Ordinary inheritance cannot move old records into another
@@ -397,7 +410,7 @@ bool require_direct_tail(Uuid publisher, const View &pending,
                 throw core::StateError(core::StateFault::schema_changed);
             }
             const auto &values = pin.topology.handle == publisher ? pending : pin.view;
-            if (previously_protected &&
+            if (previously_protected && !changed_heads &&
                 !proves_compatible_additions(pin.view, values, graphs.after, old)) {
                 throw core::StateError(core::StateFault::schema_changed);
             }
