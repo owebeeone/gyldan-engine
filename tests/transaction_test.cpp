@@ -151,6 +151,74 @@ MixedFixture seed_mixed_fixture(World &world) {
     return fixture;
 }
 
+void migration_materialization_preserves_overlay_ownership_and_logical_revision() {
+    World parent;
+    const auto fields = seed_mixed_fixture(parent);
+    const auto child_id = parent.uuids.next();
+    Storage child{std::make_shared<Provider>()};
+    const auto captured = parent.view(core::ChangeNumber::first());
+    const auto child_view = [&] {
+        return View({{child_id, core::ChangeNumber::before_first(), child.latest()},
+                     captured.layers().front()}, parent.identity);
+    };
+    engine::CaptureJournal capture;
+    const auto attempt = parent.uuids.next();
+    auto recording = capture.begin(child_id, attempt);
+    engine::Transaction<Storage, decltype(recording)> tx(child_view(), attempt,
+                                                         std::move(recording));
+    using Kind = decltype(tx)::MigrationBatchKind;
+    const auto before = tx.view();
+    const std::vector<engine::StoreDelta> receipt{
+        {"migration_test_receipt", core::Key::none(), core::Value::string("accepted")}};
+    const std::vector<engine::SlotDelta> invalid{
+        {fields.a, number(2)},
+        {{fields.a.instance, "undefined", core::Key::none()}, number(3)}};
+    bool refused = false;
+    try {
+        tx.attach_migration_batch({}, invalid, receipt, Kind::materialization);
+    } catch (const core::ValueError &) {
+        refused = true;
+    }
+    require(refused && tx.view().pending()->empty() && tx.materializations() == 0,
+            "failed migration batch attached a slot or receipt");
+    const std::vector<engine::SlotDelta> outputs{{fields.a, number(1)}, {fields.b, std::nullopt}};
+    tx.attach_migration_batch({}, outputs, receipt, Kind::materialization);
+    const auto revised = tx.view();
+    require(revised.view_identity() == before.view_identity() && tx.materializations() == 1,
+            "materialization moved the logical cursor revision");
+    require(revised.resolve_slot(fields.a.instance, fields.a.property, fields.a.key).layer ==
+                child_id &&
+                revised.resolve_slot(fields.b.instance, fields.b.property, fields.b.key).layer ==
+                    child_id,
+            "staged output did not establish local slot ownership");
+    require(before.try_get(fields.b.instance, fields.b.property, fields.b.key) == number(1),
+            "materialization rewrote a pinned view");
+    tx.set_store("application", core::Key::none(), number(7));
+    require(core::NumericCodec::to_external(tx.logical_revision()) == 1,
+            "ordinary edit did not advance the independent logical revision");
+
+    const auto prepared = tx.prepare(core::ChangeNumber::before_first());
+    require(prepared.writes.size() == 2 && prepared.store_writes.size() == 2,
+            "materialization lost an equal inherited output or an explicit tombstone");
+    auto writer = child.begin();
+    decltype(tx)::apply(*writer, prepared);
+    static_cast<void>(writer->commit([&] {
+        require(tx.make_durable(prepared).durability == engine::Durability::confirmed,
+                "materialization journal did not confirm");
+    }));
+    writer = parent.storage.begin();
+    Layout::write(*writer, fields.a, number(8));
+    Layout::write(*writer, fields.b, number(9));
+    const auto latest_parent = writer->commit();
+    const View live({{child_id, core::ChangeNumber::first(), child.latest()},
+                     {parent.handle, core::ChangeNumber::first().next(), latest_parent}},
+                    parent.identity);
+    require(live.try_get(fields.a.instance, fields.a.property, fields.a.key) == number(1) &&
+                !live.try_get(fields.b.instance, fields.b.property, fields.b.key) &&
+                live.try_get_store("migration_test_receipt") == receipt.front().value,
+            "parent assignment replaced materialized output, tombstone or receipt");
+}
+
 // The replay receiver installs only the dispatcher's authoritative effects;
 // it never calls the live setters or decides equality for itself.
 struct MixedReplay {
@@ -582,6 +650,7 @@ void journal_admission_failure_preserves_call_state() {
 int main() {
     try {
         accepted_calls_and_resolved_effects();
+        migration_materialization_preserves_overlay_ownership_and_logical_revision();
         equal_calls_remain_ordered_and_replay_only_final_effects();
         journal_admission_failure_preserves_call_state();
         writes_retain_first_original_and_prepare_never_reads_storage();

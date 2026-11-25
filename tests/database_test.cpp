@@ -9,9 +9,53 @@
 #include <stdexcept>
 #include <string_view>
 #include <thread>
+#include <type_traits>
 #include <utility>
 #include <vector>
 #include <gyldan/engine/database.h>
+
+namespace gyldan::engine::detail {
+struct MigrationFixtureAccess {
+    template <class Engine, class Journal>
+    static void store_conversion(Engine &engine, Journal journal, core::Uuid subject,
+                                 const core::PythonMigrationScript &script) {
+        auto session = engine.make_session(base::CountingUuidSource{}, std::move(journal));
+        auto unit = session->database->root;
+        const auto handle = session->root(unit->label);
+        const auto endpoint = session->endpoint(unit, {});
+        const auto view = session->read(unit, *endpoint);
+        using View = std::remove_cvref_t<decltype(view)>;
+        auto graph = migration::capture_graph(view, view.visible_concepts());
+        const auto prepared = handle.prepare_schema_change(
+            {subject, "increment_payload", {*migration::descriptor(graph, subject)}, script,
+             {}, {}, {}, core::ValidatorRetention::retain_existing});
+        const auto &state = dynamic_cast<const migration::Prepared<View> &>(*prepared.state());
+        const auto &pin = state.views.front();
+        if (pin.topology.handle != unit->id || !pin.source || !pin.target) {
+            throw std::logic_error("fixture did not capture its publishing schema");
+        }
+        auto target = *pin.target;
+        auto coordinates = target.anchor.layers();
+        coordinates.front().change = coordinates.front().change.next();
+        target.anchor = core::Version(std::move(coordinates));
+        const auto digest = core::migration_encoding::digest("fixture assessment");
+        const migration::StoredBinding binding{
+            session->next(), unit->id, *pin.source, target, pin.source->anchor,
+            migration::BindingRole::publisher, false, state.topology_digest(), digest};
+        const migration::StoredTransition step{
+            state.migration, subject, state.proposal().name, *pin.source, target, script,
+            {}, {}, {}, core::ValidatorRetention::retain_existing, {binding}, digest};
+        const auto batch = migration::transition_batch(view, step);
+        session->start(unit, endpoint);
+        auto &transaction = *endpoint->transaction->logical;
+        using Txn = std::remove_reference_t<decltype(transaction)>;
+        transaction.attach_migration_batch(batch.instances, batch.slots, batch.stores,
+                                           Txn::MigrationBatchKind::logical);
+        session->commit(unit, endpoint);
+        session->close_session();
+    }
+};
+} // namespace gyldan::engine::detail
 
 namespace {
 using namespace gyldan;
@@ -261,6 +305,93 @@ void complete_capture_replays_without_historical_source_draws() {
     after.commit();
     require(after.get(fixture.instance, "payload") == integer(3),
             "replayed database cannot continue with explicit source");
+}
+
+void live_migration_commits_exact_values_and_replays_without_a_runner() {
+    using Database = engine::BasicDatabase<Factory>;
+    Database database(database_id, {});
+    engine::CaptureJournal journal;
+    auto storage = database.open(base::CountingUuidSource{}, journal);
+    auto root = storage->get_handle("main");
+    const auto fixture = populate(root);
+    root.start_transaction();
+    root.install_migrations();
+    root.set(fixture.instance, "payload", core::Key::none(), integer(5));
+    const auto peer = root.create_instance(
+        fixture.concept_id, "", {{"payload", core::Key::none(), integer(5)}});
+    root.commit();
+    const auto fixed = root.fixed();
+    class Runner final : public core::MigrationRunner {
+      public:
+        int calls = 0;
+
+        std::string runtime_manifest() const override {
+            return R"({"cache_tag":"test","environment_digest":"0000000000000000000000000000000000000000000000000000000000000000","implementation":"cpython","modules":[],"python_version":"3.13","runner":"gyldan.python_migration.v1"})";
+        }
+
+        void invoke(const core::MigrationInvocation &context,
+                    const core::MigrationRecordReader &old,
+                    core::MigrationRecordTarget &target) override {
+            require(context.mode == core::MigrationMode::live && context.transaction.has_value(),
+                    "converter lost its live attempt");
+            require(old.record_id() == target.record_id() &&
+                        old.try_get("payload", core::Key::none()) == integer(5),
+                    "converter source changed identity or accepted data");
+            target.set("payload", core::Key::none(), integer(5 + ++calls));
+        }
+    };
+    const auto runner = std::make_shared<Runner>();
+    const std::string source = "class Increment:\n    pass\n";
+    engine::detail::MigrationFixtureAccess::store_conversion(
+        database, journal, fixture.concept_id,
+        {source, "Increment", runner->runtime_manifest(), core::migration_encoding::digest(source)});
+    root.set_migration_runner(runner);
+    root.start_transaction();
+    const auto attempt = root.transaction_info();
+    require(root.get(fixture.instance, "payload") == integer(6) &&
+                root.transaction_info()->attempt == attempt->attempt,
+            "live read did not reuse the explicit transaction");
+    require(root.get(peer, "payload") == integer(7) &&
+                root.transaction_info()->attempt == attempt->attempt,
+            "second live read did not share its transaction");
+    root.rollback();
+    require(!root.transaction_info() && fixed.get(fixture.instance, "payload") == integer(5),
+            "rollback changed fixed history or left a transaction active");
+    auto cursor = root.instances_of(fixture.concept_id);
+    const auto visited = cursor.next();
+    require(visited && visited->migration_aware() && root.transaction_info(),
+            "query did not materialize its first candidate");
+    root.rollback();
+    refuses<core::StateError>(core::StateFault::migration_context_ended,
+                              [&] { (void)cursor.next(); });
+    require(root.get(fixture.instance, "payload") == integer(9), "rollback kept the first result");
+    const auto implicit = root.transaction_info();
+    require(implicit && implicit->origin == core::TransactionOrigin::migration_read,
+            "missing implicit read transaction");
+    root.start_transaction();
+    require(root.transaction_info()->attempt == implicit->attempt &&
+                root.transaction_info()->origin == core::TransactionOrigin::explicit_user,
+            "explicit context did not adopt the existing attempt");
+    root.set(fixture.instance, "payload", core::Key::none(), integer(10));
+    root.commit();
+    require(root.get(fixture.instance, "payload") == integer(10) && runner->calls == 4 &&
+                !root.transaction_info(),
+            "committed conversion ran again or lost a subsequent target edit");
+
+    auto recovered = engine::replay_changes(
+        typename Database::ReplayReceiver(Database(database_id, {})), journal.snapshot());
+    auto recovered_storage = recovered.open(base::CountingUuidSource{});
+    const auto recovered_root = recovered_storage->get_handle("main");
+    require(recovered_root.get(fixture.instance, "payload") == integer(10) &&
+                recovered_root.concept_of(fixture.instance) == fixture.concept_id &&
+                !recovered_root.transaction_info(),
+            "replay lost the committed application value, identity or receipt");
+    require(recovered_root.at(fixed.version()).get(fixture.instance, "payload") == integer(5),
+            "fresh replay changed pre-migration history");
+    refuses<core::StateError>(core::StateFault::migration_runner_unavailable,
+                              [&] { (void)recovered_root.get(peer, "payload"); });
+    require(!recovered_root.transaction_info(),
+            "unapplied replay opened a writer while the runner was missing");
 }
 
 // Keeps each unit's storage so a test can read the rows the database wrote.
@@ -1931,6 +2062,7 @@ int main(int argc, char **argv) {
         layered_modes_merge_store_and_history();
         distinct_sessions_and_shared_handle_copies();
         complete_capture_replays_without_historical_source_draws();
+        live_migration_commits_exact_values_and_replays_without_a_runner();
         live_and_replayed_publications_are_byte_identical_and_pool_free();
         overlay_name_collisions_replay_effects_and_rename();
         fixed_readers_enumerate_children_during_writes_and_adoption();

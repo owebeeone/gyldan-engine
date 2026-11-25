@@ -1,0 +1,410 @@
+// Conversion of a pinned effective record through an ordered stored path.
+#pragma once
+
+#include <exception>
+#include <gyldan/engine/migration.h>
+
+namespace gyldan::engine::migration {
+template <class View> struct DetachedPath {
+    View source;
+    std::vector<DetachedStep> steps;
+    std::optional<MigrationSchemaSnapshot> effective_target;
+};
+
+struct DetachedConversion {
+    std::optional<core::MigrationRecordPatch> patch;
+    std::optional<Uuid> source_schema;
+    std::vector<Uuid> path;
+    core::Version source_version;
+    std::optional<core::MigrationDigest> runtime_digest;
+    std::vector<Uuid> dependencies;
+    core::MigrationMode mode;
+
+    bool requires_attachment() const noexcept {
+        return patch.has_value() && mode == core::MigrationMode::live;
+    }
+};
+
+inline void require_success(const TrialResult &result) {
+    const auto found =
+        std::ranges::find_if(result.issues, &core::MigrationReportRow::blocks_publication);
+    if (found == result.issues.end()) {
+        return;
+    }
+    if (found->reason == "migration_runner_unavailable") {
+        throw core::StateError(core::StateFault::migration_runner_unavailable);
+    }
+    if (found->reason == "migration_runtime_mismatch") {
+        throw core::StateError(core::StateFault::migration_runtime_mismatch);
+    }
+    if (found->reason == "migration_dependency_changed") {
+        throw core::StateError(core::StateFault::migration_dependency_changed);
+    }
+    if (found->reason == "migration_cycle") {
+        throw core::ValueError(core::ValueFault::migration_cycle);
+    }
+    if (found->reason == "migration_conflict") {
+        throw core::ValueError(core::ValueFault::migration_conflict);
+    }
+    if (found->reason == "migration_failed") {
+        throw core::ValueError(core::ValueFault::migration_failed);
+    }
+    throw core::ValueError(core::ValueFault::invalid_migration_result);
+}
+
+template <class View> class ConversionCapture {
+  public:
+    // For a requested snapshot outside the record's own path, return the
+    // compatible own path prefix and the exact requested effective target.
+    // A record already valid at that snapshot needs only its pinned source.
+    using ResolvePath = std::function<DetachedPath<View>(Uuid, std::optional<Uuid>)>;
+
+    struct AcceptedProjection {
+        View physical;
+        StepSlots slots;
+    };
+
+    using ResolveAccepted =
+        std::function<std::optional<AcceptedProjection>(Uuid, std::optional<Uuid>)>;
+
+    ConversionCapture(View capture, Uuid database, std::string label,
+                      std::shared_ptr<core::MigrationRunner> runner, core::MigrationMode mode,
+                      std::optional<Uuid> owner_attempt, ResolvePath resolve_path,
+                      ResolveAccepted resolve_accepted = {})
+        : capture_(std::move(capture)), identity_(capture_.view_identity()), database_(database),
+          label_(std::move(label)), runner_(std::move(runner)), mode_(mode),
+          attempt_(owner_attempt), resolve_path_(std::move(resolve_path)),
+          resolve_accepted_(std::move(resolve_accepted)) {
+        if ((mode_ == core::MigrationMode::live) != attempt_.has_value()) {
+            throw core::StateError(core::StateFault::no_transaction);
+        }
+        if (attempt_ && identity_.transaction_uuid && attempt_ != identity_.transaction_uuid) {
+            throw core::StateError(core::StateFault::migration_capture_changed);
+        }
+    }
+
+    const DetachedConversion &evaluate(Uuid record, std::optional<Uuid> target = {}) {
+        return materialize(record, target).conversion;
+    }
+
+    PriorAssessmentInput<View> projected(Uuid record, std::optional<Uuid> target = {}) {
+        const auto &evaluated = materialize(record, target);
+        return {{&evaluated.physical, &evaluated.slots},
+                evaluated.conversion.patch ? std::span<const core::MigrationReadEvidence>(
+                                                 evaluated.conversion.patch->reads)
+                                           : std::span<const core::MigrationReadEvidence>{},
+                evaluated.conversion.runtime_digest};
+    }
+
+    // An accepted projection belongs to this exact selector. Its values
+    // retain their producing step but must never enter a new attachment.
+    void seed_accepted(Uuid record, std::optional<Uuid> target, View physical, StepSlots slots) {
+        require_source(physical, record);
+        if (std::ranges::any_of(
+                slots, [&](const auto &item) { return std::get<0>(item.first) != record; })) {
+            throw core::ValueError(core::ValueFault::migration_conflict);
+        }
+        const Selector selector{record, target};
+        if (completed_.contains(selector) || accepted_.contains(selector) ||
+            failed_.contains(selector) ||
+            std::ranges::any_of(active_, [&](const auto &step) { return step.first == record; })) {
+            throw core::StateError(core::StateFault::migration_capture_changed);
+        }
+        const auto version = physical.version();
+        accepted_.emplace(
+            selector,
+            Memo{{{}, {}, {}, version, {}, {}, mode_}, std::move(physical), std::move(slots)});
+    }
+
+    // Every dependency is completed to the current receiving epoch before
+    // handing anything to the owning transaction. A partial detached prefix
+    // is only a memoized input and never a batch member.
+    std::vector<const DetachedConversion *> batch(Uuid record) {
+        std::vector<const DetachedConversion *> result;
+        std::set<Uuid> seen;
+        const auto collect = [&](const auto &self, Uuid current) -> void {
+            if (!seen.insert(current).second) {
+                return;
+            }
+            const auto &evaluated = evaluate(current);
+            for (const auto dependency : evaluated.dependencies) {
+                self(self, dependency);
+            }
+            if (evaluated.patch) {
+                result.push_back(&evaluated);
+            }
+        };
+        collect(collect, record);
+        return result;
+    }
+
+  private:
+    using Selector = std::pair<Uuid, std::optional<Uuid>>;
+    using StepSelector = std::pair<Uuid, Uuid>;
+    static constexpr std::size_t path_limit = 64;
+
+    struct Memo {
+        DetachedConversion conversion;
+        View physical;
+        StepSlots slots;
+    };
+
+    struct ActiveStep {
+        std::set<StepSelector> &active;
+        StepSelector selector;
+
+        ~ActiveStep() {
+            active.erase(selector);
+        }
+    };
+
+    static void retain_bindings(StepSlots &slots, const ConceptDescriptor *source,
+                                const ConceptDescriptor *target) {
+        std::erase_if(slots, [&](const auto &item) {
+            const auto *selected = binding(target, std::get<1>(item.first));
+            return !selected || selected->definition != item.second.definition ||
+                   !copy_compatible(binding(source, std::get<1>(item.first)), selected);
+        });
+    }
+
+    static void require_graph(const MigrationSchemaSnapshot &snapshot) {
+        if (encoding::digest(encoding::graph(snapshot.graph)) != snapshot.digest) {
+            throw core::ValueError(core::ValueFault::migration_conflict);
+        }
+    }
+
+    static void require_compatible_tail(const View &data, Uuid record, Uuid actual,
+                                        const MigrationSchemaSnapshot &predecessor,
+                                        const MigrationSchemaSnapshot &successor) {
+        if (predecessor.digest == successor.digest) {
+            return;
+        }
+        const auto *before = descriptor(predecessor.graph, actual);
+        const auto *after = descriptor(successor.graph, actual);
+        if (!before || !after || before->name != after->name ||
+            before->python_name != after->python_name || before->extends != after->extends) {
+            throw core::ValueError(core::ValueFault::migration_conflict);
+        }
+        for (const auto &property : before->properties) {
+            const auto *following = binding(after, property.name);
+            if (!following || *following != property) {
+                throw core::ValueError(core::ValueFault::migration_conflict);
+            }
+        }
+        for (const auto &property : after->properties) {
+            if (binding(before, property.name)) {
+                continue;
+            }
+            if ((property.required == core::Required::required && !property.default_value) ||
+                data.resolve_slot(record, property.name, Key::none()).value ||
+                !data.keys(record, property.name).empty()) {
+                throw core::ValueError(core::ValueFault::migration_conflict);
+            }
+            validate_definition(data, successor.graph, property);
+        }
+    }
+
+    Memo invoke_step(Uuid record, Uuid actual, const DetachedPath<View> &path,
+                     const DetachedStep &step, const Memo &prior) {
+        const StepSelector selector{record, step.target.id};
+        if (!active_.insert(selector).second) {
+            throw core::ValueError(core::ValueFault::migration_cycle);
+        }
+        const ActiveStep active{active_, selector};
+        auto result = prior;
+        const TrialContext<View> context{path.source,
+                                         capture_,
+                                         identity_,
+                                         database_,
+                                         label_,
+                                         step.migration,
+                                         step.source,
+                                         step.target,
+                                         step.script,
+                                         nullptr,
+                                         step.input_definitions,
+                                         step.output_definitions,
+                                         step.validator_policy,
+                                         runner_,
+                                         mode_,
+                                         attempt_,
+                                         true};
+        const auto reach = [&](Uuid dependency, Uuid epoch) -> ProjectedRecord<View> {
+            const auto &converted = materialize(dependency, epoch);
+            if (converted.conversion.patch &&
+                std::ranges::find(result.conversion.dependencies, dependency) ==
+                    result.conversion.dependencies.end()) {
+                result.conversion.dependencies.push_back(dependency);
+            }
+            return {&converted.physical, &converted.slots};
+        };
+        const typename Trial<View>::ResolveRecord resolve_target = [&](Uuid dependency) {
+            return reach(dependency, step.target.id);
+        };
+        typename Trial<View>::ResolveRecord resolve_source;
+        if (prior.conversion.patch) {
+            resolve_source = [&](Uuid dependency) {
+                if (!derives_from(step.source.graph, path.source.concept_of(dependency),
+                                  step.source.subject_concept)) {
+                    static const StepSlots empty;
+                    return ProjectedRecord<View>{&path.source, &empty};
+                }
+                return reach(dependency, prior.conversion.patch->target_schema);
+            };
+        }
+        auto evaluated =
+            evaluate_step(context, record, prior.slots, resolve_target, resolve_source);
+        require_success(evaluated);
+        retain_bindings(result.slots, descriptor(step.source.graph, actual),
+                        descriptor(step.target.graph, actual));
+        for (auto &[address, slot] : evaluated.writes) {
+            result.slots.insert_or_assign(address, std::move(slot));
+        }
+        auto &out = result.conversion;
+        if (!out.patch) {
+            out.patch.emplace(
+                core::MigrationRecordPatch{record, actual, step.target.id, {}, {}, {}});
+            out.source_schema = step.source.id;
+        }
+        out.patch->target_schema = step.target.id;
+        std::move(evaluated.reads.begin(), evaluated.reads.end(),
+                  std::back_inserter(out.patch->reads));
+        // Later verification replaces earlier retained status. A repaired
+        // or removed slot cannot remain a final receipt exemption.
+        out.patch->retained = std::move(evaluated.retained);
+        out.path.push_back(step.migration);
+        if (evaluated.runtime) {
+            if (out.runtime_digest && *out.runtime_digest != *evaluated.runtime) {
+                throw core::StateError(core::StateFault::migration_dependency_changed);
+            }
+            out.runtime_digest = evaluated.runtime;
+        }
+        out.patch->slots.clear();
+        for (const auto &[address, slot] : result.slots) {
+            const auto &[instance, name, key] = address;
+            out.patch->slots.push_back({slot.definition,
+                                        {instance, name, key},
+                                        slot.value,
+                                        identity_.version.layers().front().handle});
+        }
+        return result;
+    }
+
+    Uuid require_source(const View &source, Uuid record) const {
+        const auto source_version = source.version();
+        if (source.database_identity() != identity_.database ||
+            source_version.layers().front().handle != identity_.version.layers().front().handle) {
+            throw core::StateError(core::StateFault::migration_capture_changed);
+        }
+        const auto actual = source.concept_of(record);
+        if (capture_.concept_of(record) != actual) {
+            throw core::ValueError(core::ValueFault::migration_conflict);
+        }
+        return actual;
+    }
+
+    Memo evaluate_path(Uuid record, std::optional<Uuid> target, const DetachedPath<View> &path) {
+        const auto actual = require_source(path.source, record);
+        const auto source_version = path.source.version();
+        Memo result{{{}, {}, {}, source_version, {}, {}, mode_}, path.source, {}};
+        if (path.effective_target) {
+            if (target && path.effective_target->id != *target) {
+                throw core::ValueError(core::ValueFault::migration_conflict);
+            }
+            require_graph(*path.effective_target);
+        }
+        if (path.steps.empty()) {
+            return result;
+        }
+        if (path.steps.size() > path_limit) {
+            throw core::ValueError(core::ValueFault::invalid_migration);
+        }
+        if (target && path.steps.back().target.id != *target && !path.effective_target) {
+            throw core::ValueError(core::ValueFault::migration_conflict);
+        }
+        std::set<Uuid> unique_steps, epochs;
+        epochs.insert(path.steps.front().source.id);
+        const MigrationSchemaSnapshot *previous = nullptr;
+        for (const auto &step : path.steps) {
+            if (!unique_steps.insert(step.migration).second ||
+                !epochs.insert(step.target.id).second) {
+                throw core::ValueError(core::ValueFault::migration_cycle);
+            }
+            require_graph(step.source);
+            require_graph(step.target);
+            if (step.source.subject_concept != step.target.subject_concept ||
+                !derives_from(step.source.graph, actual, step.source.subject_concept) ||
+                !derives_from(step.target.graph, actual, step.target.subject_concept)) {
+                throw core::ValueError(core::ValueFault::migration_conflict);
+            }
+            if (previous) {
+                require_compatible_tail(path.source, record, actual, *previous, step.source);
+            }
+            previous = &step.target;
+        }
+        if (path.effective_target) {
+            require_compatible_tail(path.source, record, actual, *previous, *path.effective_target);
+        }
+        for (const auto &step : path.steps) {
+            const Selector prefix{record, step.target.id};
+            if (const auto known = completed_.find(prefix); known != completed_.end()) {
+                if (known->second.conversion.path.size() != result.conversion.path.size() + 1 ||
+                    known->second.conversion.path.back() != step.migration ||
+                    !std::ranges::equal(result.conversion.path,
+                                        known->second.conversion.path |
+                                            std::views::take(result.conversion.path.size())) ||
+                    known->second.conversion.source_version != result.conversion.source_version) {
+                    throw core::ValueError(core::ValueFault::migration_conflict);
+                }
+                result = known->second;
+            } else {
+                result = invoke_step(record, actual, path, step, result);
+                completed_.emplace(prefix, result);
+            }
+        }
+        return result;
+    }
+
+    const Memo &materialize(Uuid record, std::optional<Uuid> target) {
+        const Selector selector{record, target};
+        if (const auto known = accepted_.find(selector); known != accepted_.end()) {
+            return known->second;
+        }
+        if (const auto known = completed_.find(selector); known != completed_.end()) {
+            return known->second;
+        }
+        if (const auto failed = failed_.find(selector); failed != failed_.end()) {
+            std::rethrow_exception(failed->second);
+        }
+        try {
+            if (resolve_accepted_) {
+                if (auto accepted = resolve_accepted_(record, target)) {
+                    seed_accepted(record, target, std::move(accepted->physical),
+                                  std::move(accepted->slots));
+                    return accepted_.at(selector);
+                }
+            }
+            const auto path = resolve_path_(record, target);
+            auto result = evaluate_path(record, target, path);
+            return completed_.try_emplace(selector, std::move(result)).first->second;
+        } catch (...) {
+            failed_.insert_or_assign(selector, std::current_exception());
+            throw;
+        }
+    }
+
+    View capture_;
+    core::ViewIdentity identity_;
+    Uuid database_;
+    std::string label_;
+    std::shared_ptr<core::MigrationRunner> runner_;
+    core::MigrationMode mode_;
+    std::optional<Uuid> attempt_;
+    ResolvePath resolve_path_;
+    ResolveAccepted resolve_accepted_;
+    std::set<StepSelector> active_;
+    std::map<Selector, Memo> accepted_;
+    std::map<Selector, Memo> completed_;
+    std::map<Selector, std::exception_ptr> failed_;
+};
+} // namespace gyldan::engine::migration

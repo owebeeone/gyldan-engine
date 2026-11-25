@@ -7,6 +7,7 @@
 #include <mutex>
 #include <optional>
 #include <set>
+#include <span>
 #include <string_view>
 #include <utility>
 #include <vector>
@@ -206,6 +207,44 @@ template <class Storage> class ModelView {
         return ModelView(layers_, database_);
     }
 
+    ModelView project_slots(std::span<const SlotDelta> changes) const {
+        auto result = *this;
+        auto delta = pending_ ? *pending_ : PendingDelta{};
+        for (const auto &change : changes) {
+            delta = delta.with_slot(change.slot, change.value);
+        }
+        result.pending_ = std::make_shared<const PendingDelta>(std::move(delta));
+        return result;
+    }
+
+    ModelView project_instance(InstanceDelta item) const {
+        auto result = *this;
+        auto delta = pending_ ? *pending_ : PendingDelta{};
+        result.pending_ = std::make_shared<const PendingDelta>(
+            delta.with_instance(item.instance, item.concept_id));
+        return result;
+    }
+
+    ModelView prospective_publication(core::ChangeNumber change,
+                                      std::span<const InstanceDelta> instances,
+                                      std::span<const SlotDelta> slots,
+                                      std::span<const StoreDelta> stores) const {
+        auto layers = layers_;
+        layers.front().change = change;
+        PendingDelta delta;
+        for (const auto &record : instances) {
+            delta = delta.with_instance(record.instance, record.concept_id);
+        }
+        for (const auto &write : slots) {
+            delta = delta.with_slot(write.slot, write.value);
+        }
+        for (const auto &write : stores) {
+            delta = delta.with_store(write.property, write.key, write.value);
+        }
+        return ModelView(std::move(layers), database_,
+                         std::make_shared<const PendingDelta>(std::move(delta)));
+    }
+
     core::Version version() const {
         std::vector<core::LayerChange> result;
         for (const auto &layer : layers_) {
@@ -352,6 +391,19 @@ template <class Storage> class ModelView {
                 }
             });
         }
+    }
+
+    bool has_own_slots(core::Uuid instance, std::string_view property) const {
+        bool found = false;
+        if (pending_) {
+            pending_->slots.for_prefix(model_detail::pending_slot_prefix(instance, property),
+                                       [&](const SlotDelta &) { found = true; });
+        }
+        if (!found) {
+            Layout::for_slots(layers_.front().storage, instance, property,
+                              [&](const auto &, const auto &) { found = true; });
+        }
+        return found;
     }
 
     std::vector<core::Uuid> visible_concepts() const {

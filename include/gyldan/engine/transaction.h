@@ -27,6 +27,8 @@ template <class Storage, class Attempt> class Transaction {
         std::vector<StoreDelta> store_writes;
     };
 
+    enum class MigrationBatchKind { logical, materialization };
+
   private:
     struct Operation {
         core::Record record;
@@ -38,6 +40,7 @@ template <class Storage, class Attempt> class Transaction {
 
     struct Original {
         std::optional<core::Value> value;
+        bool preserve_ownership = false;
     };
 
     struct Concept {
@@ -59,6 +62,8 @@ template <class Storage, class Attempt> class Transaction {
     mutable PendingTrie<std::vector<core::Key>> schema_keys_;
     mutable std::optional<std::vector<core::Uuid>> visible_concepts_;
     std::vector<Operation> operations_;
+    std::uint64_t logical_operations_ = 0;
+    std::uint64_t materializations_ = 0;
     bool open_ = true;
 
     static bool schema_property(core::Uuid kind, std::string_view property) noexcept {
@@ -252,12 +257,16 @@ template <class Storage, class Attempt> class Transaction {
 
     static PendingTrie<Original> remember_original(PendingTrie<Original> originals,
                                                    const core::PropertyRef &slot, bool store,
-                                                   std::optional<core::Value> value) {
+                                                   std::optional<core::Value> value,
+                                                   bool preserve_ownership = false) {
         const auto key = operation_key(slot, store);
-        if (!originals.find(key)) {
-            return originals.with(key, Original{std::move(value)});
+        if (const auto *original = originals.find(key)) {
+            if (preserve_ownership && !original->preserve_ownership) {
+                return originals.with(key, Original{original->value, true});
+            }
+            return originals;
         }
-        return originals;
+        return originals.with(key, Original{std::move(value), preserve_ownership});
     }
 
     core::OperationNumber next_operation() const {
@@ -270,7 +279,7 @@ template <class Storage, class Attempt> class Transaction {
 
     core::Uuid revision() const {
         auto bytes = attempt_.bytes();
-        auto count = static_cast<std::uint64_t>(operations_.size());
+        auto count = logical_operations_;
         for (unsigned i = 0; i < 8; ++i) {
             bytes[bytes.size() - 1 - i] ^= static_cast<std::uint8_t>(count);
             count >>= 8;
@@ -279,10 +288,9 @@ template <class Storage, class Attempt> class Transaction {
     }
 
     View with_pending(std::shared_ptr<const PendingDelta> delta) const {
-        return View(base_.layers(), base_.database_identity(), std::move(delta), revision(),
-                    attempt_,
-                    core::NumericCodec::from_external<core::RevisionNumber>(
-                        static_cast<std::uint64_t>(operations_.size())));
+        const auto logical = logical_operations_ == 0 ? std::nullopt : std::optional(revision());
+        return View(base_.layers(), base_.database_identity(), std::move(delta), logical, attempt_,
+                    logical_revision());
     }
 
     void require_open() const {
@@ -292,7 +300,8 @@ template <class Storage, class Attempt> class Transaction {
     }
 
     void accept(std::shared_ptr<const PendingDelta> delta, PendingTrie<StoreDelta> stores,
-                PendingTrie<Original> originals, std::vector<Operation> batch) {
+                PendingTrie<Original> originals, std::vector<Operation> batch,
+                bool materialization = false) {
         static_assert(std::is_nothrow_move_constructible_v<Operation>);
         auto last = last_;
         std::vector<core::Record> records;
@@ -317,6 +326,11 @@ template <class Storage, class Attempt> class Transaction {
         }
         // Admission of the entire successful call precedes the no-throw install.
         journal_.add_batch(records);
+        if (materialization) {
+            ++materializations_;
+        } else {
+            logical_operations_ += static_cast<std::uint64_t>(batch.size());
+        }
         operations_.insert(operations_.end(), std::make_move_iterator(batch.begin()),
                            std::make_move_iterator(batch.end()));
         last_ = std::move(last);
@@ -367,8 +381,100 @@ template <class Storage, class Attempt> class Transaction {
         return attempt_;
     }
 
+    core::RevisionNumber logical_revision() const {
+        return core::NumericCodec::from_external<core::RevisionNumber>(logical_operations_);
+    }
+
+    std::uint64_t materializations() const noexcept {
+        return materializations_;
+    }
+
     View view() const {
         return with_pending(pending_);
+    }
+
+    void attach_migration_batch(std::span<const InstanceDelta> instances,
+                                std::span<const SlotDelta> writes,
+                                std::span<const StoreDelta> store_writes,
+                                MigrationBatchKind kind) {
+        require_open();
+        if (instances.empty() && writes.empty() && store_writes.empty()) {
+            return;
+        }
+        const bool materialization = kind == MigrationBatchKind::materialization;
+        const auto before = view();
+        auto delta = *pending_;
+        auto originals = originals_;
+        auto stores = stores_;
+        std::vector<Operation> records;
+        std::optional<core::OperationNumber> number;
+        const auto advance = [&] {
+            number = number ? number->next() : next_operation();
+            return *number;
+        };
+        bool schema_edited = false;
+        for (const auto &item : instances) {
+            if (before.instance_origin(item.instance)) {
+                throw core::ValueError(core::ValueFault::conflicting_definition);
+            }
+            delta = delta.with_instance(item.instance, item.concept_id);
+            records.push_back({core::Records::create(item.instance, item.concept_id), std::nullopt,
+                               item.instance, false, advance()});
+            schema_edited = schema_edited || item.concept_id == core::builtins::concept_id;
+        }
+        for (const auto &write : writes) {
+            const auto &slot = write.slot;
+            const auto previous = before.resolve_slot(slot.instance, slot.property, slot.key);
+            // A migrated output creates local ownership even when it equals an
+            // inherited value, or is an explicit absence over an empty slot.
+            const auto own = Layout::slot(base_.layers().front().storage, slot);
+            originals = remember_original(std::move(originals), slot, false, previous.value,
+                                          materialization && !own.found);
+            delta = delta.with_slot(slot, write.value);
+            auto record = write.value ? core::Records::set(slot, *write.value)
+                                      : core::Records::remove(slot);
+            records.push_back({std::move(record), slot, std::nullopt, false, advance()});
+        }
+        auto candidate = std::make_shared<const PendingDelta>(std::move(delta));
+        const SchemaReader selected(*this, candidate);
+        for (const auto &item : instances) {
+            if (selected.concept_of(item.concept_id) != core::builtins::concept_id) {
+                throw core::ValueError(core::ValueFault::wrong_value_kind);
+            }
+        }
+        for (const auto &write : writes) {
+            const auto &slot = write.slot;
+            if (write.value) {
+                schema::validate_slot(selected, slot.instance, slot.property, slot.key,
+                                      *write.value);
+            } else {
+                schema::validate_removal(selected, slot);
+            }
+            schema_edited = schema_edited ||
+                            schema::changes_concept_schema(selected, slot.instance, slot.property);
+        }
+        if (schema_edited) {
+            schema::validate_schema(selected, selected.visible_concepts());
+        }
+        for (const auto &write : store_writes) {
+            if (write.value.is_reference() && write.value.as_reference()) {
+                try {
+                    (void)selected.concept_of(*write.value.as_reference());
+                } catch (const core::KeyError &) {
+                    throw core::ValueError(core::ValueFault::wrong_reference_target);
+                }
+            }
+            const core::PropertyRef slot{core::Uuid{}, write.property, write.key};
+            originals = remember_original(std::move(originals), slot, true,
+                                          try_get_store(write.property, write.key));
+            stores = stores.with(store_key(write.property, write.key), write);
+            candidate = std::make_shared<const PendingDelta>(
+                candidate->with_store(write.property, write.key, write.value));
+            records.push_back({core::Records::set_store(write.property, write.key, write.value),
+                               slot, std::nullopt, true, advance()});
+        }
+        accept(std::move(candidate), std::move(stores), std::move(originals), std::move(records),
+               materialization);
     }
 
     void set(core::PropertyRef slot, core::Value value) {
@@ -541,7 +647,8 @@ template <class Storage, class Attempt> class Transaction {
                                         schema::changes_write_validation(selected, *operation.slot);
                         const auto *final =
                             pending_->slots.find(model_detail::pending_slot_key(*operation.slot));
-                        effective = final && final->value != original->value;
+                        effective = final &&
+                                    (original->preserve_ownership || final->value != original->value);
                         if (effective) {
                             result.writes.push_back(*final);
                         }

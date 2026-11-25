@@ -204,6 +204,7 @@ struct Candidate {
     core::Uuid instance;
     core::Uuid concept_id;
     core::SchemaAvailability schema;
+    bool migration_aware;
 };
 
 template <class Context> class Provider final : public core::CursorProvider {
@@ -217,6 +218,9 @@ template <class Context> class Provider final : public core::CursorProvider {
         metadata_->check();
         while (next_ != candidates_.size()) {
             const auto &candidate = candidates_[next_];
+            if constexpr (requires { context_->matching.materialize(candidate.instance); }) {
+                context_->matching.materialize(candidate.instance);
+            }
             const bool matches =
                 !condition_ ||
                 core::evaluate_condition(*condition_,
@@ -225,7 +229,7 @@ template <class Context> class Provider final : public core::CursorProvider {
             ++next_;
             if (matches) {
                 return core::QueryResult(candidate.instance, candidate.concept_id, candidate.schema,
-                                         metadata_);
+                                         metadata_, candidate.migration_aware);
             }
         }
         return std::nullopt;
@@ -295,7 +299,14 @@ core::InstanceCursor make_query_cursor(Reader reader, SchemaReader schema_reader
                                                               : core::SchemaAvailability::absent;
             found = classes.emplace(actual, availability).first;
         }
-        candidates.push_back({instance, actual, found->second});
+        const auto migration_aware = [&] {
+            if constexpr (requires { context->matching.migration_aware(actual); }) {
+                return context->matching.migration_aware(actual);
+            } else {
+                return false;
+            }
+        }();
+        candidates.push_back({instance, actual, found->second, migration_aware});
     }
     auto metadata_guard =
         std::make_shared<const query_detail::PinnedGuard<Context>>(context, std::move(guard));
@@ -324,6 +335,9 @@ std::vector<core::Uuid> matching_instances(const Reader &reader, core::Uuid conc
     for (const auto instance : reader.instances_of(concept_id)) {
         if (!seen.insert(instance).second) {
             continue;
+        }
+        if constexpr (requires { reader.materialize(instance); }) {
+            reader.materialize(instance);
         }
         if (!condition ||
             core::evaluate_condition(*condition, query_detail::InstanceReader(reader, instance))) {

@@ -1,0 +1,540 @@
+#include <iostream>
+#include <stdexcept>
+#include <gyldan/engine/migration_read.h>
+#include <gyldan/engine/storage.h>
+
+namespace {
+using namespace gyldan;
+using namespace gyldan::engine::migration;
+using Storage = engine::UnitStorage<generations::GenerationStore<>>;
+using View = engine::ModelView<Storage>;
+using Layout = engine::ModelLayout<Storage>;
+using core::PropertyType;
+using core::Required;
+using namespace std::string_view_literals;
+
+const auto runtime_text =
+    R"({"cache_tag":"fixture","environment_digest":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","implementation":"cpython","modules":[],"python_version":"3.13.5","runner":"gyldan.python_migration.v1"})"sv;
+
+Uuid fixture_id(int value) {
+    const auto digits = std::to_string(value);
+    return Uuid::parse("00000000-0000-4000-8000-" + std::string(12 - digits.size(), '0') + digits);
+}
+
+const auto root_id = fixture_id(1), overlay_id = fixture_id(2), database_id = fixture_id(3),
+           subject_id = fixture_id(4), record_id = fixture_id(5), peer_id = fixture_id(6),
+           attempt_id = fixture_id(7);
+const auto first_transition = fixture_id(20), second_transition = fixture_id(21),
+           third_transition = fixture_id(22);
+const auto epoch_a = fixture_id(30), epoch_b = fixture_id(31), epoch_c = fixture_id(32),
+           epoch_d = fixture_id(33);
+
+Value number(std::int64_t value) {
+    return Value::integer(core::NumericCodec::integer(value));
+}
+
+std::int64_t numeric(const std::optional<Value> &value) {
+    return core::NumericCodec::to_external(value.value().as_integer());
+}
+
+void require(bool condition, const char *message) {
+    if (!condition) {
+        throw std::runtime_error(message);
+    }
+}
+
+PropertyDefinition prop(int definition, std::string_view name, PropertyType type,
+                        std::optional<std::string> shape = {}) {
+    return {fixture_id(definition), std::string(name), type, Required::optional, {}, {}, {},
+            std::move(shape)};
+}
+
+struct World {
+    Storage parent{std::make_shared<generations::GenerationStore<>>()};
+    Storage child{std::make_shared<generations::GenerationStore<>>()};
+    core::DatabaseIdentity identity = core::DatabaseIdentity::create();
+
+    World() {
+        auto writer = parent.begin();
+        Layout::create(*writer, subject_id, core::builtins::concept_id);
+        Layout::create(*writer, record_id, subject_id);
+        Layout::create(*writer, peer_id, subject_id);
+        Layout::write(*writer, {record_id, "duration", Key::none()}, number(125));
+        Layout::write(*writer, {peer_id, "duration", Key::none()}, number(75));
+        Layout::write(*writer, {record_id, "control", Key::none()}, Value::string("inherited"));
+        Layout::write(*writer, {record_id, "parts", Key::text("legacy")}, Value::string("75"));
+        (void)writer->commit();
+        auto local = child.begin();
+        Layout::write(*local, {record_id, "duration", Key::none()}, number(190));
+        (void)local->commit();
+    }
+
+    View pinned() const {
+        return View({{overlay_id, core::ChangeNumber::first(), child.latest()},
+                     {root_id, core::ChangeNumber::first(), parent.latest()}},
+                    identity);
+    }
+
+    std::vector<DetachedStep> steps() const {
+        const auto control = prop(40, "control", PropertyType::string);
+        const auto duration = prop(41, "duration", PropertyType::number);
+        const auto old_parts = prop(42, "parts", PropertyType::string, "map");
+        const auto hours = prop(43, "hours", PropertyType::number);
+        const auto minutes = prop(44, "minutes", PropertyType::number);
+        const auto scratch = prop(45, "scratch", PropertyType::number);
+        const auto summary = prop(46, "summary", PropertyType::string);
+        const auto parts = prop(47, "parts", PropertyType::number, "map");
+        const auto label = prop(48, "label", PropertyType::string);
+        const auto snapshot = [&](Uuid schema, std::vector<PropertyDefinition> properties) {
+            Graph graph{{subject_id, "Duration", {}, std::move(properties), {}}};
+            const auto digest = encoding::digest(encoding::graph(graph));
+            return MigrationSchemaSnapshot{schema, subject_id, pinned().version(), std::move(graph),
+                                           digest};
+        };
+        const auto old = snapshot(epoch_a, {control, duration, old_parts});
+        const auto split = snapshot(epoch_b, {control, hours, minutes, scratch});
+        const auto formatted = snapshot(epoch_c, {control, minutes, summary, parts});
+        const auto final = snapshot(epoch_d, {control, minutes, parts, label});
+        const std::string source = "class Convert: pass\n";
+        const core::PythonMigrationScript script{source, "Convert", std::string(runtime_text),
+                                                 encoding::digest(source)};
+        return {{first_transition,
+                 old,
+                 split,
+                 script,
+                 {},
+                 {},
+                 core::ValidatorRetention::retain_existing},
+                {second_transition,
+                 split,
+                 formatted,
+                 script,
+                 {},
+                 {},
+                 core::ValidatorRetention::retain_existing},
+                {third_transition,
+                 formatted,
+                 final,
+                 script,
+                 {},
+                 {},
+                 core::ValidatorRetention::retain_existing}};
+    }
+};
+
+class ChainRunner final : public core::MigrationRunner {
+  public:
+    std::string runtime_manifest() const override {
+        return std::string(runtime_text);
+    }
+
+    void invoke(const core::MigrationInvocation &invocation,
+                const core::MigrationRecordReader &old_record,
+                core::MigrationRecordTarget &new_record) override {
+        ++calls[{invocation.record, invocation.migration}];
+        require(
+            invocation.handle == overlay_id && invocation.record == old_record.record_id() &&
+                invocation.record == new_record.record_id() &&
+                invocation.actual_concept == subject_id && invocation.mode == mode &&
+                invocation.transaction ==
+                    (mode == core::MigrationMode::live ? std::optional(attempt_id) : std::nullopt),
+            "converter lost its exact capture or caller attempt");
+        const auto key = Key::none();
+        if (invocation.migration == first_transition) {
+            const auto duration = numeric(old_record.try_get("duration", key));
+            if (invocation.record == record_id) {
+                if (missing_reference) {
+                    (void)old_record.reference(fixture_id(99));
+                }
+                require(duration == 190 &&
+                            numeric(old_record.reference(peer_id)->try_get("duration", key)) == 75,
+                        "source record or reference ignored its effective old view");
+                if (cycle) {
+                    (void)new_record.reference(record_id);
+                }
+                require(numeric(new_record.reference(peer_id)->try_get("minutes", key)) == 15,
+                        "target reference did not resolve the same detached target epoch");
+            }
+            new_record.set("hours", key, number(duration / 60));
+            new_record.set("minutes", key, number(duration % 60));
+            new_record.set("scratch", key, number(60));
+        } else if (invocation.migration == second_transition) {
+            require(!old_record.try_get("duration", key) && !old_record.try_get("parts", key),
+                    "earlier storage name escaped its obsolete binding");
+            const auto hours = numeric(old_record.try_get("hours", key));
+            const auto minutes = numeric(old_record.try_get("minutes", key));
+            if (invocation.record == record_id) {
+                require(hours == 3 && minutes == 10 &&
+                            numeric(old_record.reference(peer_id)->try_get("hours", key)) == 1,
+                        "second step did not see the detached first result and its references");
+                require(new_record.keys("parts").empty(), "rebound map exposed the old key");
+                new_record.set("parts", Key::text("fresh"), number(42));
+            }
+            new_record.set("summary", key,
+                           Value::string(std::to_string(hours) + ":" + std::to_string(minutes)));
+        } else {
+            if (fail_last && invocation.record == record_id) {
+                throw core::ValueError(core::ValueFault::migration_failed);
+            }
+            new_record.set("label", key, old_record.try_get("summary", key).value());
+        }
+    }
+
+    core::MigrationMode mode = core::MigrationMode::live;
+    bool fail_last = false;
+    bool cycle = false;
+    bool missing_reference = false;
+    std::map<std::pair<Uuid, Uuid>, int> calls;
+};
+
+ConversionCapture<View> chain(const World &world, const std::shared_ptr<ChainRunner> &runner) {
+    const auto captured = world.pinned();
+    return ConversionCapture<View>(
+        captured, database_id, "main.1", runner, runner->mode,
+        runner->mode == core::MigrationMode::live ? std::optional(attempt_id) : std::nullopt,
+        [captured, steps = world.steps()](Uuid, std::optional<Uuid> target) {
+            auto end = steps.end();
+            if (target) {
+                const auto found = std::ranges::find_if(
+                    steps, [&](const auto &step) { return step.target.id == *target; });
+                if (found == steps.end()) {
+                    throw core::ValueError(core::ValueFault::migration_conflict);
+                }
+                end = found + 1;
+            }
+            return DetachedPath<View>{captured, {steps.begin(), end}, {}};
+        });
+}
+
+void composes_exact_steps_and_completes_one_dependency_batch() {
+    const World world;
+    const auto runner = std::make_shared<ChainRunner>();
+    auto reader = chain(world, runner);
+    const auto &converted = reader.evaluate(record_id);
+    require(converted.requires_attachment() &&
+                converted.path ==
+                    std::vector{first_transition, second_transition, third_transition} &&
+                converted.source_schema == epoch_a && converted.patch->target_schema == epoch_d &&
+                converted.patch->actual_concept == subject_id &&
+                converted.source_version == world.pinned().version() &&
+                converted.dependencies == std::vector{peer_id} &&
+                converted.runtime_digest == encoding::digest(runtime_text),
+            "final patch lost exact path, runtime or dependency");
+    require(converted.patch->slots.size() == 4, "intermediate or inherited data entered the patch");
+    std::map<SlotAddress, std::optional<Value>> actual;
+    for (const auto &slot : converted.patch->slots) {
+        require(slot.output_owner == overlay_id, "conversion wrote into an ancestor's layer");
+        actual.emplace(SlotAddress{slot.slot.instance, slot.slot.property, slot.slot.key},
+                       slot.value);
+    }
+    require(actual.at({record_id, "label", Key::none()}) == Value::string("3:10") &&
+                actual.at({record_id, "minutes", Key::none()}) == number(10) &&
+                actual.at({record_id, "parts", Key::text("fresh")}) == number(42) &&
+                !actual.at({record_id, "parts", Key::text("legacy")}),
+            "final values or obsolete physical key mask were lost");
+    const auto produced = encoding::digest(encoding::read(
+        "slot", array({encoding::definition(prop(43, "hours", PropertyType::number)),
+                       encoding::value(number(3)),
+                       array({encoding::quoted("step"), encoded_uuid(first_transition)})})));
+    require(std::ranges::any_of(converted.patch->reads,
+                                [&](const auto &read) {
+                                    return read.side == "source" &&
+                                           read.step == second_transition &&
+                                           read.property == "hours" && read.record == record_id &&
+                                           read.digest == produced;
+                                }),
+            "source observation lost its producing detached step");
+    const auto batch = reader.batch(record_id);
+    require(
+        batch.size() == 2 && batch.front()->patch->record == peer_id &&
+            batch.front()->path ==
+                std::vector{first_transition, second_transition, third_transition} &&
+            batch.back() == &converted && runner->calls.size() == 6 &&
+            std::ranges::all_of(runner->calls, [](const auto &entry) { return entry.second == 1; }),
+        "dependency batch lost a complete path or re-ran a cached prefix");
+    require(world.pinned().try_get(record_id, "duration") == number(190) &&
+                world.pinned().keys(record_id, "parts") == std::vector{Key::text("legacy")},
+            "evaluator wrote through its captured input");
+}
+
+void historical_and_failed_batches_remain_detached() {
+    const World world;
+    const auto runner = std::make_shared<ChainRunner>();
+    runner->mode = core::MigrationMode::historical;
+    const auto current = world.pinned();
+    ConversionCapture<View> up_to_date(
+        current, database_id, "main.1", {}, runner->mode, {},
+        [current](Uuid, std::optional<Uuid>) { return DetachedPath<View>{current, {}, {}}; });
+    require(!up_to_date.evaluate(record_id).patch && up_to_date.batch(record_id).empty(),
+            "a current record asked for detached conversion");
+    auto historical = chain(world, runner);
+    const auto &transient = historical.evaluate(record_id);
+    require(transient.patch && !transient.requires_attachment(),
+            "historical evaluation asked for attachment");
+
+    runner->fail_last = true;
+    auto failed = chain(world, runner);
+    for (int retry = 0; retry != 2; ++retry) {
+        try {
+            (void)failed.batch(record_id);
+            throw std::runtime_error("late failure returned a partial attachment");
+        } catch (const core::ValueError &error) {
+            require(error.reason() == core::ValueFault::migration_failed, "wrong late refusal");
+        }
+    }
+    require(runner->calls.at({record_id, third_transition}) == 2 &&
+                !world.pinned().try_get(record_id, "label"),
+            "failed path re-executed or modified its capture");
+
+    runner->cycle = true;
+    auto cyclic = chain(world, runner);
+    try {
+        (void)cyclic.batch(record_id);
+        throw std::runtime_error("same-record target dependency produced a cyclic batch");
+    } catch (const core::ValueError &error) {
+        require(error.reason() == core::ValueFault::migration_cycle, "wrong cyclic path refusal");
+    }
+
+    runner->missing_reference = true;
+    auto missing = chain(world, runner);
+    try {
+        (void)missing.evaluate(record_id);
+        throw std::runtime_error("missing converter reference produced a detached patch");
+    } catch (const core::ValueError &error) {
+        require(error.reason() == core::ValueFault::migration_failed,
+                "a callback lookup failure could be mistaken for an absent ordinary value");
+    }
+}
+
+const auto peer_concept = fixture_id(51), peer_transition = fixture_id(52),
+           peer_before = fixture_id(53), peer_after = fixture_id(54);
+
+struct IndependentWorld {
+    Storage storage{std::make_shared<generations::GenerationStore<>>()};
+    core::DatabaseIdentity identity = core::DatabaseIdentity::create();
+
+    IndependentWorld() {
+        auto writer = storage.begin();
+        Layout::create(*writer, subject_id, core::builtins::concept_id);
+        Layout::create(*writer, peer_concept, core::builtins::concept_id);
+        Layout::create(*writer, record_id, subject_id);
+        Layout::create(*writer, peer_id, peer_concept);
+        Layout::write(*writer, {peer_id, "legacy_score", Key::none()}, number(8));
+        (void)writer->commit();
+    }
+
+    View pinned() const {
+        return View({{overlay_id, core::ChangeNumber::first(), storage.latest()}}, identity);
+    }
+
+    DetachedStep step(Uuid migration, Uuid subject, Uuid from, Uuid to, Graph old_graph,
+                      Graph new_graph) const {
+        const auto version = pinned().version();
+        const auto snapshot = [&](Uuid epoch, Graph graph) {
+            const auto digest = encoding::digest(encoding::graph(graph));
+            return MigrationSchemaSnapshot{epoch, subject, version, std::move(graph), digest};
+        };
+        const std::string source = "class Convert: pass\n";
+        return {migration,
+                snapshot(from, std::move(old_graph)),
+                snapshot(to, std::move(new_graph)),
+                core::PythonMigrationScript{source, "Convert", std::string(runtime_text),
+                                            encoding::digest(source)},
+                {},
+                {},
+                core::ValidatorRetention::retain_existing};
+    }
+
+    DetachedStep peer_step() const {
+        const ConceptDescriptor owner{subject_id, "Owner", {}, {}, {}};
+        ConceptDescriptor old_peer{
+            peer_concept, "Peer", {}, {prop(55, "legacy_score", PropertyType::number)}, {}};
+        ConceptDescriptor new_peer{
+            peer_concept, "Peer", {}, {prop(56, "score", PropertyType::number)}, {}};
+        return step(peer_transition, peer_concept, peer_before, peer_after, {owner, old_peer},
+                    {owner, new_peer});
+    }
+
+    DetachedStep owner_step() const {
+        auto before = peer_step().target.graph;
+        auto after = before;
+        after.front().properties.push_back(prop(57, "total", PropertyType::number));
+        return step(first_transition, subject_id, epoch_a, epoch_b, std::move(before),
+                    std::move(after));
+    }
+};
+
+class IndependentRunner final : public core::MigrationRunner {
+  public:
+    std::string runtime_manifest() const override {
+        return std::string(runtime_text);
+    }
+
+    void invoke(const core::MigrationInvocation &invocation,
+                const core::MigrationRecordReader &old_record,
+                core::MigrationRecordTarget &new_record) override {
+        const auto key = Key::none();
+        if (invocation.record == peer_id) {
+            ++peer_calls;
+            require(invocation.target_schema.id == peer_after, "peer lost its own exact epoch");
+            new_record.set(
+                "score", key,
+                number(numeric(old_record.try_get("legacy_score", key)) + external_offset));
+        } else {
+            ++owner_calls;
+            require(invocation.target_schema.id == epoch_b, "owner lost its exact epoch");
+            const auto peer = new_record.reference(peer_id);
+            new_record.set("total", key, number(numeric(peer->try_get("score", key)) * 2));
+        }
+    }
+
+    int external_offset = 3;
+    int owner_calls = 0;
+    int peer_calls = 0;
+};
+
+void independent_reference_uses_exact_target_and_reuses_accepted_projection() {
+    const IndependentWorld world;
+    const auto runner = std::make_shared<IndependentRunner>();
+    const auto physical = world.pinned();
+    const auto owner_step = world.owner_step();
+    const auto peer_step = world.peer_step();
+    int independent_requests = 0;
+    using Capture = ConversionCapture<View>;
+    const auto make_capture = [&](bool approve_cross_subject, Capture::ResolveAccepted reuse = {}) {
+        return ConversionCapture<View>(
+            physical, database_id, "main.1", runner, core::MigrationMode::live, attempt_id,
+            [&, approve_cross_subject](Uuid record, std::optional<Uuid> target) {
+                if (record == peer_id) {
+                    std::optional<MigrationSchemaSnapshot> effective_target;
+                    if (target) {
+                        require(target == epoch_b, "peer did not receive owner's exact request");
+                        ++independent_requests;
+                        if (approve_cross_subject) {
+                            effective_target = owner_step.target;
+                        }
+                    }
+                    return DetachedPath<View>{physical, {peer_step}, effective_target};
+                }
+                return DetachedPath<View>{physical, {owner_step}, {}};
+            },
+            std::move(reuse));
+    };
+
+    auto evaluated = make_capture(true);
+    const auto batch = evaluated.batch(record_id);
+    require(batch.size() == 2 && batch.front()->patch->record == peer_id &&
+                batch.front()->patch->target_schema == peer_after &&
+                batch.front()->path == std::vector{peer_transition} &&
+                batch.back()->patch->record == record_id &&
+                batch.back()->patch->target_schema == epoch_b &&
+                batch.back()->patch->slots.at(0).value == number(22) && runner->owner_calls == 1 &&
+                runner->peer_calls == 1 && independent_requests == 1,
+            "independent conversion lost an exact epoch, failed to attach, or executed twice");
+
+    auto refused = make_capture(false);
+    try {
+        (void)refused.batch(record_id);
+        throw std::runtime_error("unapproved cross-subject target returned a batch");
+    } catch (const core::ValueError &error) {
+        require(error.reason() == core::ValueFault::migration_conflict,
+                "unapproved cross-subject target lost its refusal reason");
+    }
+    require(runner->peer_calls == 1, "unapproved target ran the peer converter");
+
+    const auto accepted = evaluated.projected(peer_id, epoch_b).projected;
+    auto reused = make_capture(true);
+    reused.seed_accepted(peer_id, epoch_b, *accepted.physical, *accepted.slots);
+    runner->external_offset = 10;
+    const auto reused_batch = reused.batch(record_id);
+    require(reused_batch.size() == 1 && reused_batch.front()->patch->record == record_id &&
+                reused_batch.front()->patch->slots.at(0).value == number(22) &&
+                reused_batch.front()->dependencies.empty() && runner->owner_calls == 3 &&
+                runner->peer_calls == 1 && independent_requests == 2 &&
+                !physical.try_get(record_id, "total") && !physical.try_get(peer_id, "score"),
+            "reuse reran, attached or changed the already accepted peer projection");
+
+    int accepted_requests = 0;
+    auto reused_lazily = make_capture(
+        true,
+        [&](Uuid record, std::optional<Uuid> target) -> std::optional<Capture::AcceptedProjection> {
+            if (record != peer_id) {
+                return {};
+            }
+            require(target == epoch_b, "accepted projection lookup lost the requesting epoch");
+            ++accepted_requests;
+            return Capture::AcceptedProjection{*accepted.physical, *accepted.slots};
+        });
+    const auto lazy_batch = reused_lazily.batch(record_id);
+    require(lazy_batch.size() == 1 && lazy_batch.front()->patch->slots.at(0).value == number(22) &&
+                runner->peer_calls == 1 && accepted_requests == 1 && independent_requests == 2,
+            "lazy accepted projection missed the exact selector or ran the peer converter");
+}
+
+void assessment_uses_a_prior_lazy_projection_without_a_writer() {
+    const World world;
+    auto runner = std::make_shared<ChainRunner>();
+    runner->mode = core::MigrationMode::assessment;
+    const auto captured = world.pinned();
+    const auto steps = world.steps();
+    const auto &proposed = steps.at(1);
+    auto prepared = std::make_shared<Prepared<View>>(world.identity);
+    prepared->publisher = overlay_id;
+    prepared->database = database_id;
+    prepared->migration = second_transition;
+    prepared->runner = runner;
+    prepared->normalized = {subject_id,
+                            "format_duration",
+                            proposed.target.graph,
+                            proposed.script,
+                            {},
+                            {},
+                            {},
+                            core::ValidatorRetention::retain_existing};
+    prepared->script_manifest = validate_manifest(proposed.script->runtime_manifest);
+    prepared->proposal_hash = encoding::digest(encoding::proposal(prepared->normalized));
+    prepared->views.push_back({{overlay_id, root_id, "overlay", false, captured.version()},
+                               "main.1",
+                               captured,
+                               true,
+                               true,
+                               proposed.source,
+                               proposed.target,
+                               {}});
+    prepared->pins.emplace_back(overlay_id, captured.version());
+    prepared->topology_hash =
+        encoding::digest(encoding::topology({prepared->views.front().topology}));
+    const auto prior = std::make_shared<ConversionCapture<View>>(chain(world, runner));
+    const PriorAssessmentFactory<View> make_prior = [&](const PinnedView<View> &) {
+        return [prior](Uuid instance) { return prior->projected(instance, epoch_b); };
+    };
+    const auto assessed = assess<View>(std::move(prepared), {}, make_prior);
+    const auto state = std::dynamic_pointer_cast<const Assessment<View>>(assessed.state());
+    require(
+        assessed.eligible() && assessed.counts().at(1).second == 2 && runner->calls.size() == 4 &&
+            std::ranges::all_of(runner->calls, [](const auto &entry) { return entry.second == 1; }),
+        "assessment did not reuse the prior detached prefix for both instances");
+    require(state && std::ranges::any_of(state->reads,
+                                         [](const auto &read) {
+                                             return read.step == first_transition &&
+                                                    read.property == "duration";
+                                         }),
+            "assessment did not retain prior source evidence");
+    require(captured.try_get(record_id, "duration") == number(190) &&
+                !captured.try_get(record_id, "hours") &&
+                world.pinned().version() == captured.version(),
+            "assessment staged a prior conversion");
+}
+} // namespace
+
+int main() {
+    try {
+        composes_exact_steps_and_completes_one_dependency_batch();
+        historical_and_failed_batches_remain_detached();
+        independent_reference_uses_exact_target_and_reuses_accepted_projection();
+        assessment_uses_a_prior_lazy_projection_without_a_writer();
+    } catch (const std::exception &error) {
+        std::cerr << error.what() << '\n';
+        return 1;
+    }
+}
