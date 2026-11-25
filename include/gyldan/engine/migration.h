@@ -799,7 +799,7 @@ template <class View> class Trial {
     }
 
     Uuid actual(Uuid record, bool target = false) const {
-        return (target ? context_.receiving : context_.data).concept_of(record);
+        return reference_view(record, target).concept_of(record);
     }
 
     const MigrationSchemaSnapshot &snapshot(bool target) const {
@@ -807,7 +807,7 @@ template <class View> class Trial {
     }
 
     const PropertyDefinition *property(Uuid record, bool target, std::string_view name) const {
-        const auto visible = (target ? context_.receiving : context_.data).instance_origin(record);
+        const auto visible = reference_view(record, target).instance_origin(record);
         return visible ? binding(descriptor(snapshot(target).graph, visible->first), name)
                        : nullptr;
     }
@@ -825,19 +825,29 @@ template <class View> class Trial {
     }
 
     void require_reference(Uuid record, bool target) {
-        const auto found = (target ? context_.receiving : context_.data).instance_origin(record);
+        const auto found = reference_view(record, target).instance_origin(record);
         record_existence(record, target, found);
         if (!found) {
+            if (target && context_.resolve_independent_targets &&
+                referenced_targets.contains(record)) {
+                throw core::ValueError(core::ValueFault::migration_dependency_missing);
+            }
             throw core::KeyError(core::KeyFault::unknown_instance);
         }
     }
 
     void follow_reference(Uuid record, bool target) {
+        if (target && context_.resolve_independent_targets) {
+            if (!referenced_targets.contains(record)) {
+                referenced_targets.emplace(record, resolve_target_(record));
+            }
+            require_reference(record, true);
+            return;
+        }
         require_reference(record, target);
         if (target && !referenced_targets.contains(record) &&
-            (context_.resolve_independent_targets ||
-             derives_from(snapshot(true).graph, actual(record, true),
-                          context_.target.subject_concept))) {
+            derives_from(snapshot(true).graph, actual(record, true),
+                         context_.target.subject_concept)) {
             referenced_targets.emplace(record, resolve_target_(record));
         } else if (!target && record != record_ && resolve_source_ &&
                    !referenced_sources.contains(record)) {
@@ -1151,6 +1161,16 @@ template <class View> class Trial {
     }
 
   private:
+    const View &reference_view(Uuid record, bool target) const {
+        if (target && context_.resolve_independent_targets) {
+            if (const auto selected = referenced_targets.find(record);
+                selected != referenced_targets.end()) {
+                return *selected->second.physical;
+            }
+        }
+        return target ? context_.receiving : context_.data;
+    }
+
     static Observation step_observation(const StepSlot &slot) {
         return {slot.value, array({encoding::quoted("step"), encoded_uuid(slot.step)})};
     }

@@ -10,6 +10,7 @@ template <class View> struct DetachedPath {
     std::vector<DetachedStep> steps;
     std::optional<MigrationSchemaSnapshot> effective_target;
     std::optional<View> target_capture{};
+    std::map<Uuid, View> step_target_captures{};
 };
 
 struct DetachedConversion {
@@ -48,6 +49,9 @@ inline void require_success(const TrialResult &result) {
     if (found->reason == "migration_conflict") {
         throw core::ValueError(core::ValueFault::migration_conflict);
     }
+    if (found->reason == "migration_dependency_missing") {
+        throw core::ValueError(core::ValueFault::migration_dependency_missing);
+    }
     const auto fault = found->reason == "migration_failed"
                            ? core::ValueFault::migration_failed
                            : core::ValueFault::invalid_migration_result;
@@ -73,6 +77,12 @@ template <class View> class ConversionCapture {
 
     using ResolveAccepted =
         std::function<std::optional<AcceptedProjection>(Uuid, std::optional<Uuid>)>;
+
+    struct CompletedPrefix {
+        const DetachedConversion *conversion;
+        const View *source;
+        const StepSlots *slots;
+    };
 
     ConversionCapture(View capture, Uuid database, std::string label,
                       std::shared_ptr<core::MigrationRunner> runner, core::MigrationMode mode,
@@ -107,8 +117,11 @@ template <class View> class ConversionCapture {
     // retain their producing step but must never enter a new attachment.
     void seed_accepted(Uuid record, std::optional<Uuid> target_epoch, View source, View target,
                        StepSlots slots) {
-        require_source(source, record);
-        require_source(target, record);
+        require_backing(source);
+        require_backing(target);
+        if (source.concept_of(record) != target.concept_of(record)) {
+            throw core::ValueError(core::ValueFault::migration_conflict);
+        }
         if (std::ranges::any_of(
                 slots, [&](const auto &item) { return std::get<0>(item.first) != record; })) {
             throw core::ValueError(core::ValueFault::migration_conflict);
@@ -125,6 +138,31 @@ template <class View> class ConversionCapture {
                                          std::move(target),
                                          std::move(slots),
                                          {}});
+    }
+
+    // Only proper prefixes of the completed latest conversion can be accepted
+    // with its final attachment. This inspection never resolves another path.
+    std::vector<CompletedPrefix> completed_prefixes(Uuid record) const {
+        const auto completed = completed_.find({record, {}});
+        if (completed == completed_.end() || !completed->second.conversion.patch) {
+            return {};
+        }
+        const auto &final = completed->second;
+        const auto source_identity = final.source.view_identity();
+        std::vector<CompletedPrefix> result;
+        auto next = prefixes_.lower_bound({record, Uuid{}});
+        for (; next != prefixes_.end() && next->first.first == record; ++next) {
+            const auto &prefix = next->second;
+            const auto &path = prefix.conversion.path;
+            if (prefix.conversion.patch && path.size() < final.conversion.path.size() &&
+                prefix.source.view_identity() == source_identity &&
+                std::ranges::equal(path, final.conversion.path | std::views::take(path.size()))) {
+                result.push_back({&prefix.conversion, &prefix.source, &prefix.slots});
+            }
+        }
+        std::ranges::sort(result, {},
+                          [](const auto &prefix) { return prefix.conversion->path.size(); });
+        return result;
     }
 
     // Complete newly converted dependencies to the current receiving epoch.
@@ -159,6 +197,7 @@ template <class View> class ConversionCapture {
         std::optional<View> target;
         StepSlots slots;
         std::vector<Uuid> attachment_dependencies;
+        std::optional<core::ViewIdentity> step_target_identity{};
 
         const View &target_view() const {
             return target ? *target : source;
@@ -221,7 +260,7 @@ template <class View> class ConversionCapture {
     }
 
     Memo invoke_step(Uuid record, Uuid actual, const DetachedPath<View> &path,
-                     const DetachedStep &step, const Memo &prior) {
+                     const DetachedStep &step, const View &step_target, const Memo &prior) {
         const StepSelector selector{record, step.target.id};
         if (!active_.insert(selector).second) {
             throw core::ValueError(core::ValueFault::migration_cycle);
@@ -229,7 +268,7 @@ template <class View> class ConversionCapture {
         const ActiveStep active{active_, selector};
         auto result = prior;
         const TrialContext<View> context{path.source,
-                                         capture_,
+                                         step_target,
                                          identity_,
                                          database_,
                                          label_,
@@ -312,21 +351,15 @@ template <class View> class ConversionCapture {
         return result;
     }
 
-    Uuid require_source(const View &source, Uuid record) const {
-        const auto source_version = source.version();
-        if (source.database_identity() != identity_.database ||
-            source_version.layers().front().handle != identity_.version.layers().front().handle) {
+    void require_backing(const View &view) const {
+        if (view.database_identity() != identity_.database ||
+            view.version().layers().front().handle != identity_.version.layers().front().handle) {
             throw core::StateError(core::StateFault::migration_capture_changed);
         }
-        const auto actual = source.concept_of(record);
-        if (capture_.concept_of(record) != actual) {
-            throw core::ValueError(core::ValueFault::migration_conflict);
-        }
-        return actual;
     }
 
     Memo evaluate_path(Uuid record, std::optional<Uuid> target, const DetachedPath<View> &path) {
-        const auto actual = require_source(path.source, record);
+        require_backing(path.source);
         const auto source_version = path.source.version();
         Memo result{{{}, {}, {}, source_version, {}, {}, mode_}, path.source, {}, {}, {}};
         if (path.effective_target) {
@@ -338,8 +371,11 @@ template <class View> class ConversionCapture {
         if (path.steps.empty()) {
             return result;
         }
-        if (path.target_capture) {
-            require_source(*path.target_capture, record);
+        const auto &target_view = path.target_capture ? *path.target_capture : capture_;
+        require_backing(target_view);
+        const auto actual = path.source.concept_of(record);
+        if (target_view.concept_of(record) != actual) {
+            throw core::ValueError(core::ValueFault::migration_conflict);
         }
         if (path.steps.size() > path_limit) {
             throw core::ValueError(core::ValueFault::invalid_migration);
@@ -371,6 +407,11 @@ template <class View> class ConversionCapture {
             require_compatible_tail(path.source, record, actual, *previous, *path.effective_target);
         }
         for (const auto &step : path.steps) {
+            const auto captured = path.step_target_captures.find(step.target.id);
+            const auto &step_target =
+                captured == path.step_target_captures.end() ? capture_ : captured->second;
+            require_backing(step_target);
+            const auto target_identity = step_target.view_identity();
             const StepSelector prefix{record, step.target.id};
             if (const auto known = prefixes_.find(prefix); known != prefixes_.end()) {
                 if (known->second.conversion.path.size() != result.conversion.path.size() + 1 ||
@@ -378,16 +419,18 @@ template <class View> class ConversionCapture {
                     !std::ranges::equal(result.conversion.path,
                                         known->second.conversion.path |
                                             std::views::take(result.conversion.path.size())) ||
-                    known->second.source.view_identity() != path.source.view_identity()) {
+                    known->second.source.view_identity() != path.source.view_identity() ||
+                    known->second.step_target_identity != target_identity) {
                     throw core::ValueError(core::ValueFault::migration_conflict);
                 }
                 result = known->second;
             } else {
-                result = invoke_step(record, actual, path, step, result);
+                result = invoke_step(record, actual, path, step, step_target, result);
+                result.step_target_identity = target_identity;
                 prefixes_.emplace(prefix, result);
             }
         }
-        result.target = path.target_capture.value_or(capture_);
+        result.target = target_view;
         return result;
     }
 

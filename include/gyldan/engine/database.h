@@ -483,12 +483,21 @@ template <class Factory> class BasicDatabase {
         using Attempt = decltype(std::declval<Journal &>().begin(core::Uuid{}, core::Uuid{}));
         using Txn = Transaction<Storage, Attempt>;
 
+        struct AcceptedPrefix {
+            View causal_source;
+            core::MigrationRecordPatch patch;
+            migration::StepSlots slots;
+            std::set<core::Uuid> dependencies;
+            std::vector<core::Uuid> path;
+        };
+
         struct MaterializedRecord {
             View source;
             core::MigrationRecordPatch patch;
             migration::StepSlots slots;
             std::set<core::Uuid> dependencies;
             core::Uuid receipt;
+            std::map<core::Uuid, AcceptedPrefix> prefixes;
         };
 
         struct Open {
@@ -1493,28 +1502,36 @@ template <class Factory> class BasicDatabase {
                 });
             }
 
-            static bool baseline_matches(const Open &open, const View &capture,
-                                         const MaterializedRecord &baseline) {
-                std::set<core::Uuid> seen;
-                std::vector<const MaterializedRecord *> pending{&baseline};
+            static bool baseline_matches(const Open &open, const View &capture, const View &source,
+                                         const core::MigrationRecordPatch &patch,
+                                         const std::set<core::Uuid> &dependencies) {
+                if (!same_observations(source, capture, patch, open)) {
+                    return false;
+                }
+                std::set<core::Uuid> seen{patch.record};
+                std::vector<core::Uuid> pending(dependencies.begin(), dependencies.end());
                 while (!pending.empty()) {
-                    const auto &record = *pending.back();
+                    const auto id = pending.back();
                     pending.pop_back();
-                    if (!seen.insert(record.patch.record).second) {
+                    const auto found = open.materialized.find(id);
+                    if (!seen.insert(id).second || found == open.materialized.end() ||
+                        captured_application(capture, id, open)) {
                         continue;
                     }
+                    const auto &record = found->second;
                     if (!same_observations(record.source, capture, record.patch, open)) {
                         return false;
                     }
-                    for (const auto id : record.dependencies) {
-                        if (const auto dependency = open.materialized.find(id);
-                            dependency != open.materialized.end() &&
-                            !captured_application(capture, id, open)) {
-                            pending.push_back(&dependency->second);
-                        }
-                    }
+                    pending.insert(pending.end(), record.dependencies.begin(),
+                                   record.dependencies.end());
                 }
                 return true;
+            }
+
+            static bool baseline_matches(const Open &open, const View &capture,
+                                         const MaterializedRecord &baseline) {
+                return baseline_matches(open, capture, baseline.source, baseline.patch,
+                                        baseline.dependencies);
             }
 
             static std::vector<SlotDelta> owned_slots(const core::MigrationRecordPatch &patch) {
@@ -1524,6 +1541,21 @@ template <class Factory> class BasicDatabase {
                     slots.push_back({change.slot, change.value});
                 }
                 return slots;
+            }
+
+            static std::set<core::Uuid> observed_dependencies(
+                const migration::DetachedConversion &conversion, const View &capture,
+                const Open &open) {
+                const auto &patch = *conversion.patch;
+                std::set<core::Uuid> result(conversion.dependencies.begin(),
+                                             conversion.dependencies.end());
+                for (const auto &row : patch.reads) {
+                    if (row.side == "target" && row.record != patch.record &&
+                        captured_application(capture, row.record, open)) {
+                        result.insert(row.record);
+                    }
+                }
+                return result;
             }
 
             static std::optional<typename migration::ConversionCapture<View>::AcceptedProjection>
@@ -1541,16 +1573,34 @@ template <class Factory> class BasicDatabase {
                 }
                 const auto &baseline = found->second;
                 auto path = migration::resolve_stored_path(read.capture, record, ending);
-                if (path.steps.empty() || path.steps.back().target.id != baseline.patch.target_schema) {
+                if (path.steps.empty()) {
                     return {};
                 }
-                if (!baseline_matches(open, read.capture, baseline)) {
-                    throw core::StateError(core::StateFault::migration_capture_changed);
+                const auto epoch = path.steps.back().target.id;
+                const auto *slots = &baseline.slots;
+                if (epoch == baseline.patch.target_schema) {
+                    if (!baseline_matches(open, read.capture, baseline)) {
+                        throw core::StateError(core::StateFault::migration_capture_changed);
+                    }
+                } else {
+                    const auto found_prefix = baseline.prefixes.find(epoch);
+                    if (found_prefix == baseline.prefixes.end()) {
+                        return {};
+                    }
+                    const auto &prefix = found_prefix->second;
+                    if (prefix.causal_source.view_identity() != path.source.view_identity() ||
+                        !std::ranges::equal(path.steps, prefix.path, std::ranges::equal_to{},
+                                            &migration::DetachedStep::migration) ||
+                        !baseline_matches(open, read.capture, baseline.source, prefix.patch,
+                                          prefix.dependencies)) {
+                        throw core::StateError(core::StateFault::migration_capture_changed);
+                    }
+                    slots = &prefix.slots;
                 }
                 return typename migration::ConversionCapture<View>::AcceptedProjection{
                     std::move(path.source),
                     path.target_capture ? std::move(*path.target_capture) : read.capture,
-                    baseline.slots};
+                    *slots};
             }
 
             void attach_migration_results(MigrationRead &read,
@@ -1610,17 +1660,22 @@ template <class Factory> class BasicDatabase {
                                         std::make_move_iterator(metadata.stores.end()));
                     projection.insert(projection.end(), slots.begin(), slots.end());
                     const auto projected = read.converter->projected(patch.record).projected;
-                    std::set<core::Uuid> dependencies(result->dependencies.begin(),
-                                                       result->dependencies.end());
-                    for (const auto &row : patch.reads) {
-                        if (row.side == "target" && row.record != patch.record &&
-                            captured_application(read.capture, row.record, *open)) {
-                            dependencies.insert(row.record);
-                        }
+                    std::map<core::Uuid, AcceptedPrefix> prefixes;
+                    for (const auto &earlier : read.converter->completed_prefixes(patch.record)) {
+                        const auto &converted = *earlier.conversion;
+                        const auto &earlier_patch = *converted.patch;
+                        prefixes.emplace(earlier_patch.target_schema,
+                                         AcceptedPrefix{*earlier.source, earlier_patch,
+                                                        *earlier.slots,
+                                                        observed_dependencies(converted, read.capture,
+                                                                              *open),
+                                                        converted.path});
                     }
                     baselines.emplace(patch.record,
                                       MaterializedRecord{read.capture, patch, *projected.slots,
-                                                         std::move(dependencies), receipt.id});
+                                                         observed_dependencies(*result, read.capture,
+                                                                               *open),
+                                                         receipt.id, std::move(prefixes)});
                 }
                 auto projected = read.projected.project_slots(projection);
                 if (open && !baselines.empty()) {

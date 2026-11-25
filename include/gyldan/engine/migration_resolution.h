@@ -98,6 +98,39 @@ ModelView<Storage> receiving_source(const ModelView<Storage> &frontier,
     return ModelView<Storage>(std::move(layers), frontier.database_identity(), frontier.pending());
 }
 
+template <class Storage>
+ModelView<Storage> receiving_target(const ModelView<Storage> &frontier,
+                                    const MigrationSchemaSnapshot &target) {
+    auto layers = frontier.version().layers();
+    const auto &ancestry = target.anchor.layers();
+    if (!version_contains(frontier.version(), target.anchor)) {
+        throw core::ValueError(core::ValueFault::migration_dependency_missing);
+    }
+    const auto boundary = layers.end() - static_cast<std::ptrdiff_t>(ancestry.size());
+    // A descendant born after this exact target has no local data at that
+    // cutoff. Keep its identity for projection without borrowing later writes.
+    for (auto layer = layers.begin(); layer != boundary; ++layer) {
+        layer->change = core::ChangeNumber::before_first();
+    }
+    std::ranges::copy(ancestry, boundary);
+    return pinned_version(frontier, core::Version(std::move(layers)));
+}
+
+template <class Storage>
+std::optional<ModelView<Storage>>
+historical_target(const ModelView<Storage> &view, const MigrationSchemaSnapshot &requested) {
+    const auto head = migration_head(view, requested.subject_concept);
+    if (!head) {
+        throw core::ValueError(core::ValueFault::migration_dependency_missing);
+    }
+    const auto step = read_transition(view, *head);
+    const auto receiving = receiving_step(step, view);
+    if (receiving.target.id == requested.id || step.target.id == requested.id) {
+        return std::nullopt;
+    }
+    return receiving_target(view, requested);
+}
+
 template <class View>
 bool affects_local_record(const View &view, Uuid actual, Uuid record,
                           const DetachedStep &step) {
@@ -125,12 +158,72 @@ bool has_local_source(const ModelView<Storage> &layer, Uuid actual, Uuid record,
 }
 
 template <class Storage>
+bool observes_local_source(const ModelView<Storage> &receiving,
+                           const ModelView<Storage> &ancestor,
+                           const AppliedReceipt &receipt,
+                           const std::vector<StoredTransition> &stored) {
+    using View = ModelView<Storage>;
+    struct Cutover {
+        View view;
+        Graph local;
+        Graph inherited;
+    };
+    std::map<Uuid, std::optional<Cutover>> cutovers;
+    const auto receiver = receiving.layers().front().handle;
+    for (const auto &row : receipt.read_set) {
+        if (row.side != "source") {
+            continue;
+        }
+        auto [position, new_step] = cutovers.try_emplace(row.step);
+        auto &cutover = position->second;
+        if (new_step) {
+            const auto edge = std::ranges::find(stored, row.step, &StoredTransition::id);
+            if (edge == stored.end()) {
+                throw core::ValueError(core::ValueFault::migration_dependency_missing);
+            }
+            auto local = receiving_step(*edge, receiving);
+            if (local.source.anchor.layers().front().handle == receiver) {
+                auto parent = receiving_step(*edge, ancestor);
+                cutover.emplace(Cutover{pinned_version(receiving, local.source.anchor),
+                                         std::move(local.source.graph),
+                                         std::move(parent.source.graph)});
+            }
+        }
+        if (!cutover) {
+            continue;
+        }
+        if (row.kind == "slot" &&
+            cutover->view.resolve_slot(row.record, row.property, row.key).layer == receiver) {
+            return true;
+        }
+        if (row.kind == "keys" && cutover->view.has_own_slots(row.record, row.property)) {
+            return true;
+        }
+        if (row.kind == "existence" || row.kind == "schema") {
+            const auto origin = cutover->view.instance_origin(row.record);
+            if (origin && origin->second == receiver) {
+                return true;
+            }
+            if (origin && row.kind == "schema") {
+                const auto *local = descriptor(cutover->local, origin->first);
+                const auto *parent = descriptor(cutover->inherited, origin->first);
+                if (!local || !parent || encoding::graph({*local}) != encoding::graph({*parent})) {
+                    return true;
+                }
+            }
+        }
+    }
+    return false;
+}
+
+template <class Storage>
 std::size_t applied_prefix(const ModelView<Storage> &view, Uuid actual, Uuid record,
                            Uuid owner, const std::vector<StoredTransition> &stored,
                            std::size_t limit) {
     using View = ModelView<Storage>;
     std::size_t first = 0;
     auto inheritable = limit;
+    std::vector<View> intervening;
     for (auto at = view.layers().begin(); at != view.layers().end(); ++at) {
         const auto layer =
             at == view.layers().begin()
@@ -144,7 +237,10 @@ std::size_t applied_prefix(const ModelView<Storage> &view, Uuid actual, Uuid rec
         }
         for (auto size = inheritable; size > first; --size) {
             const auto step = receiving_step(stored[size - 1], layer);
-            if (local_receipt(layer, record, step.target.id)) {
+            const auto receipt = local_receipt(layer, record, step.target.id);
+            if (receipt && std::ranges::none_of(intervening, [&](const auto &receiver) {
+                    return observes_local_source(receiver, layer, *receipt, stored);
+                })) {
                 first = size;
                 break;
             }
@@ -163,6 +259,7 @@ std::size_t applied_prefix(const ModelView<Storage> &view, Uuid actual, Uuid rec
         if (first == inheritable) {
             break;
         }
+        intervening.push_back(layer);
     }
     return first;
 }
@@ -172,14 +269,22 @@ DetachedPath<ModelView<Storage>> resolve_stored_path(const ModelView<Storage> &v
                                                      Uuid record,
                                                      std::optional<Uuid> ending = {}) {
     using View = ModelView<Storage>;
-    const auto origin = view.instance_origin(record);
+    const auto ending_schema = ending ? std::optional(read_schema(view, *ending)) : std::nullopt;
+    auto target_capture = ending_schema ? historical_target(view, *ending_schema) : std::nullopt;
+    const auto selected_view = [&]() -> const View & {
+        return target_capture ? *target_capture : view;
+    };
+    const auto origin = selected_view().instance_origin(record);
     if (!origin) {
+        if (ending) {
+            return {selected_view(), {}, {}};
+        }
         throw core::KeyError(core::KeyFault::unknown_instance);
     }
     const auto [actual, owner] = *origin;
     const auto subject = migration_subject(view, actual);
     if (!subject) {
-        return {view, {}, {}};
+        return {selected_view(), {}, {}};
     }
     const auto history = [&](const core::Version &version) { return pinned_version(view, version); };
     const auto stored = visible_path(view, *subject, history);
@@ -201,7 +306,7 @@ DetachedPath<ModelView<Storage>> resolve_stored_path(const ModelView<Storage> &v
     }
     std::optional<MigrationSchemaSnapshot> requested;
     if (ending && !exact_end) {
-        requested = read_schema(view, *ending);
+        requested = ending_schema;
         const auto compatible = [&](const MigrationSchemaSnapshot &candidate) {
             const auto *definition = descriptor(candidate.graph, actual);
             return definition && compatible_tail({*definition}, requested->graph);
@@ -218,33 +323,41 @@ DetachedPath<ModelView<Storage>> resolve_stored_path(const ModelView<Storage> &v
                 !compatible(steps.front().source)) {
                 throw core::ValueError(core::ValueFault::migration_dependency_missing);
             }
-            return {receiving_source(view, *requested), {}, {}};
+            return {target_capture ? *target_capture : receiving_target(view, *requested), {}, {}};
         }
     }
-    std::optional<View> earlier_end;
-    std::optional<View> earlier_target;
     if (exact_end && *exact_end < steps.size()) {
-        earlier_end = receiving_source(view, requested ? *requested : steps[*exact_end].source);
-        earlier_target =
-            receiving_source(view, requested ? *requested : steps[*exact_end - 1].target);
+        if (!target_capture) {
+            target_capture =
+                receiving_target(view, requested ? *requested : steps[*exact_end - 1].target);
+        }
         steps.erase(steps.begin() + static_cast<std::ptrdiff_t>(*exact_end), steps.end());
     }
 
-    auto first = applied_prefix(view, actual, record, owner, stored, steps.size());
-    if (first == steps.size()) {
-        return {earlier_end.value_or(view), {}, {}};
+    if (!selected_view().instance_origin(record)) {
+        return {selected_view(), {}, {}};
     }
-    auto source = receiving_source(view, steps[first].source);
+    auto first = applied_prefix(selected_view(), actual, record, owner, stored, steps.size());
+    if (first == steps.size()) {
+        return {selected_view(), {}, {}};
+    }
+    auto source = receiving_source(selected_view(), steps[first].source);
     while (!source.instance_origin(record)) {
         if (++first == steps.size()) {
-            return {view, {}, {}};
+            return {selected_view(), {}, {}};
         }
-        source = receiving_source(view, steps[first].source);
+        source = receiving_source(selected_view(), steps[first].source);
     }
     steps.erase(steps.begin(), steps.begin() + static_cast<std::ptrdiff_t>(first));
+    std::map<Uuid, View> step_target_captures;
+    for (auto step = steps.begin(); step != steps.end(); ++step) {
+        if (std::next(step) != steps.end() || target_capture) {
+            step_target_captures.emplace(step->target.id, receiving_target(view, step->target));
+        }
+    }
     if (ending) {
         return {std::move(source), std::move(steps), std::move(requested),
-                std::move(earlier_target)};
+                std::move(target_capture), std::move(step_target_captures)};
     }
     auto graph = capture_graph(view, view.visible_concepts());
     if (!compatible_tail(steps.back().target.graph, graph, actual)) {
@@ -253,6 +366,7 @@ DetachedPath<ModelView<Storage>> resolve_stored_path(const ModelView<Storage> &v
     auto effective = MigrationSchemaSnapshot{steps.back().target.id, *subject, view.version(),
                                              std::move(graph), {}};
     effective.digest = encoding::digest(encoding::graph(effective.graph));
-    return {std::move(source), std::move(steps), std::move(effective)};
+    return {std::move(source), std::move(steps), std::move(effective), {},
+            std::move(step_target_captures)};
 }
 } // namespace gyldan::engine::migration
