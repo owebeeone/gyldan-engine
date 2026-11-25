@@ -3,9 +3,11 @@
 #include <iostream>
 #include <memory>
 #include <optional>
+#include <set>
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <tuple>
 #include <utility>
 #include <vector>
 #include <gyldan/engine/database.h>
@@ -168,11 +170,16 @@ void detached_split_with_overlay_and_cancellation() {
 
     auto runner = std::make_shared<SplitRunner>();
     root.set_migration_runner(runner);
+    const Database untouched(world.definitions.next(), {});
+    engine::CaptureJournal untouched_journal;
+    const auto unopened = untouched.open(base::CountingUuidSource{}, untouched_journal);
     runner->during = [&] {
         refuses<core::StateError>(core::StateFault::migration_transaction_control,
                                   [&] { cow.set(record, "duration", Key::none(), integer(27)); });
         refuses<core::StateError>(core::StateFault::migration_transaction_control,
                                   [&] { cow.commit(); });
+        refuses<core::StateError>(core::StateFault::migration_transaction_control,
+                                  [&] { static_cast<void>(unopened->get_handle("main")); });
     };
     const auto fields = std::vector<core::PropertyDefinition>{
         *root.property_definition(subject, "control"),
@@ -223,7 +230,7 @@ void detached_split_with_overlay_and_cancellation() {
                 world.journal.snapshot().size() == journal_size &&
                 root.get(record, "duration") == integer(95) &&
                 !root.property_definition(subject, "hours") &&
-                cow.get(record, "duration") == integer(96),
+                cow.get(record, "duration") == integer(96) && untouched_journal.snapshot().empty(),
             "detached preflight wrote schema, values, journal or another endpoint's transaction");
     refuses<core::StateError>(core::StateFault::migration_context_ended,
                               [&] { runner->expired->concept_id(); });
@@ -437,6 +444,254 @@ void trial_references_share_one_detached_dependency_result() {
     refuses<core::ValueError>(core::ValueFault::invalid_migration,
                               [&] { root.prepare_schema_change(proposal); });
 }
+
+void preflight_requires_its_live_publisher_to_be_idle() {
+    World world;
+    auto &root = world.root;
+    root.start_transaction();
+    const auto subject = root.create_instance(core::builtins::concept_id, "Sample");
+    world.field(subject, "value", PropertyType::number);
+    const auto record = root.create_instance(subject, "");
+    root.set(record, "value", Key::none(), integer(-5));
+    root.commit();
+    auto overlay = root.create_handle(core::HandleMode::overlay);
+    auto fixed = overlay.fixed();
+    auto property = *overlay.property_definition(subject, "value");
+    property.validator =
+        R"({"op":"ge","left":{"kind":"$self"},"right":{"kind":"literal","type":"integer","data":"0"}})";
+    auto proposal = world.change(subject, {property});
+    proposal.validator_policy = core::ValidatorRetention::require_repair;
+    const auto prepared = overlay.prepare_schema_change(proposal);
+    const auto captured = overlay.version();
+    overlay.start_transaction();
+    root.start_transaction();
+    root.set(record, "value", Key::none(), integer(5));
+    root.commit();
+    refuses<core::StateError>(core::StateFault::transaction_open,
+                              [&] { overlay.prepare_schema_change(proposal); });
+    refuses<core::StateError>(core::StateFault::transaction_open,
+                              [&] { overlay.check_migrations(prepared); });
+    require(!fixed.check_migrations(fixed.prepare_schema_change(proposal)).eligible(),
+            "an independent fixed endpoint did not assess its older captured value");
+    overlay.rollback();
+    const auto old_scan = overlay.check_migrations(prepared, [&](const auto &row) {
+        require(row.version == captured && row.record == record && row.reason == "validator_failed",
+                "an idle prepared scan retargeted to a later parent commit");
+        return true;
+    });
+    require(old_scan.complete() && !old_scan.eligible() &&
+                overlay.check_migrations(overlay.prepare_schema_change(proposal)).eligible(),
+            "scan pin or live idle boundary was lost across parent advance");
+}
+
+class ImmediateValidatorRunner final : public core::MigrationRunner {
+  public:
+    enum class Response { propagate, correct, fail_separately };
+
+    std::string runtime_manifest() const override {
+        return std::string(runtime);
+    }
+
+    void invoke(const core::MigrationInvocation &, const core::MigrationRecordReader &,
+                core::MigrationRecordTarget &target) override {
+        if (response != Response::propagate) {
+            refuses<core::ValueError>(core::ValueFault::validator_failed,
+                                      [&] { target.set("value", Key::none(), integer(-2)); });
+            require(target.try_get("value", Key::none()) == integer(-5),
+                    "a rejected assignment modified the detached target");
+        } else {
+            target.set("value", Key::none(), integer(-5));
+            throw std::runtime_error("same legacy-invalid assignment was accepted");
+        }
+        if (response == Response::fail_separately) {
+            throw core::ValueError(core::ValueFault::migration_failed);
+        }
+        target.set("value", Key::none(), integer(2));
+    }
+
+    Response response = Response::propagate;
+};
+
+void rejected_assignments_are_named_and_do_not_enter_the_target() {
+    World world;
+    auto &root = world.root;
+    root.start_transaction();
+    const auto subject = root.create_instance(core::builtins::concept_id, "Sample");
+    const auto definition = world.field(subject, "value", PropertyType::number);
+    const auto record = root.create_instance(subject, "");
+    root.set(record, "value", Key::none(), integer(-5));
+    root.commit();
+    auto property = *root.property_definition(subject, "value");
+    property.validator =
+        R"({"op":"ge","left":{"kind":"$self"},"right":{"kind":"literal","type":"integer","data":"0"}})";
+    const std::string source = "class Correct: pass\n";
+    auto proposal = world.change(
+        subject, {property},
+        {{source, "Correct", std::string(runtime), core::migration_encoding::digest(source)}});
+    auto runner = std::make_shared<ImmediateValidatorRunner>();
+    root.set_migration_runner(runner);
+    for (const auto policy :
+         {core::ValidatorRetention::retain_existing, core::ValidatorRetention::require_repair}) {
+        proposal.validator_policy = policy;
+        const auto prepared = root.prepare_schema_change(proposal);
+        runner->response = ImmediateValidatorRunner::Response::propagate;
+        const auto refused = root.check_migrations(prepared, [&](const auto &row) {
+            require(row.outcome == MigrationOutcome::conversion_failed && row.blocks_publication &&
+                        row.record == record && row.definition == definition &&
+                        row.property == "value" && row.key == Key::none() &&
+                        row.reason == "validator_failed",
+                    "the rejected assignment lost its property, key, or validator reason");
+            return true;
+        });
+        require(refused.complete() && !refused.eligible() && refused.blocking_count() == 1,
+                "an uncaught invalid same-value assignment passed");
+        runner->response = ImmediateValidatorRunner::Response::correct;
+        require(root.check_migrations(prepared).eligible(),
+                "a caught assignment refusal prevented a valid replacement");
+        runner->response = ImmediateValidatorRunner::Response::fail_separately;
+        const auto unrelated = root.check_migrations(prepared, [&](const auto &row) {
+            require(row.outcome == MigrationOutcome::conversion_failed && row.blocks_publication &&
+                        row.reason == "migration_failed" && row.property.empty() && !row.key,
+                    "an unrelated converter failure was blamed on a caught assignment");
+            return true;
+        });
+        require(!unrelated.eligible() && unrelated.blocking_count() == 1,
+                "an unrelated converter error after a caught assignment was lost");
+    }
+    require(root.get(record, "value") == integer(-5) &&
+                root.in_transaction() == core::InTransaction::none,
+            "trial assignment touched the live engine");
+}
+
+class ReboundEvidenceRunner final : public core::MigrationRunner {
+  public:
+    std::string runtime_manifest() const override {
+        return std::string(runtime);
+    }
+
+    void invoke(const core::MigrationInvocation &, const core::MigrationRecordReader &source,
+                core::MigrationRecordTarget &target) override {
+        require(source.keys("parts") == std::vector{Key::flag(false), Key::text("a")} &&
+                    target.keys("parts").empty(),
+                "trial did not separate old keys from the rebound binding");
+        target.set("parts", Key::text("new"), integer(9));
+        require(target.try_get("parts", Key::text("new")) == integer(9),
+                "detached target assignment was not observable");
+    }
+};
+
+void actual_evidence_for_scalar_and_keyed_copy() {
+    World world;
+    auto &root = world.root;
+    root.start_transaction();
+    const auto subject = root.create_instance(core::builtins::concept_id, "Sample");
+    world.field(subject, "value", PropertyType::number);
+    world.field(subject, "parts", PropertyType::string, "map");
+    const auto record = root.create_instance(subject, "");
+    root.set(record, "value", Key::none(), integer(7));
+    root.set(record, "parts", Key::text("a"), Value::string("entry"));
+    root.set(record, "parts", Key::flag(false), Value::string("false"));
+    root.commit();
+    const auto cow = root.create_handle(core::HandleMode::cow);
+    auto properties = root.all_property_definitions(subject);
+    properties.push_back({Uuid::parse("00000000-0000-4000-8000-000000000100"),
+                          "group_name",
+                          PropertyType::string,
+                          Required::required,
+                          Value::string("A"),
+                          {}});
+
+    struct ExpectedEvidence {
+        Uuid step;
+        std::vector<Key> target_keys;
+        std::string_view proposal;
+        std::string_view read_set;
+        std::string_view assessment;
+    };
+
+    const auto verify = [&](const core::MigrationAssessment &assessment,
+                            const ExpectedEvidence &expected) {
+        const auto implementation =
+            std::dynamic_pointer_cast<const engine::migration::Assessment<Database::View>>(
+                assessment.state());
+        require(assessment.eligible() && implementation && implementation->scans.size() == 2 &&
+                    implementation->scans.front().first == cow.uuid() &&
+                    implementation->scans.back().first == root.uuid() &&
+                    core::migration_encoding::hex(implementation->scans.front().second) ==
+                        "cc54a2d9ca725e8d462b770b0b42b58b2f6face73b259c6d10bbd10406bb9352",
+                "real scan evidence omitted the retained COW binding");
+        using Selector = std::tuple<std::string, std::string, std::string, Key>;
+        std::set<Selector> observed, required;
+        for (const auto &row : implementation->reads) {
+            require(row.handle == root.uuid() && row.record == record &&
+                        row.step == expected.step && row.version == root.version(),
+                    "real observation did not use the expected pinned coordinate");
+            observed.emplace(row.side, row.kind, row.property, row.key);
+        }
+        for (const auto side : {"source", "target"}) {
+            for (const auto kind : {"schema", "existence"}) {
+                required.emplace(side, kind, "", Key::none());
+            }
+            for (const auto property : {"group_name", "parts", "value"}) {
+                required.emplace(side, "keys", property, Key::none());
+                required.emplace(side, "slot", property, Key::none());
+            }
+        }
+        for (const auto &key : {Key::flag(false), Key::text("a")}) {
+            required.emplace("source", "slot", "parts", key);
+        }
+        for (const auto &key : expected.target_keys) {
+            required.emplace("target", "slot", "parts", key);
+        }
+        require(observed == required, "actual trial did not observe both sides and full key sets");
+        require(core::migration_encoding::hex(assessment.proposal_digest()) == expected.proposal &&
+                    core::migration_encoding::hex(assessment.topology_digest()) ==
+                        "64331fdbe92b55c6957aaad66fde1453f48f0ad9cb7ee3af948c7638a3733c35" &&
+                    core::migration_encoding::hex(assessment.read_set_digest()) ==
+                        expected.read_set &&
+                    core::migration_encoding::hex(implementation->assessment_hash) ==
+                        expected.assessment,
+                "canonical evidence from the real assessment changed across providers");
+    };
+    verify(root.check_migrations(root.prepare_schema_change(world.change(subject, properties))),
+           {Uuid::parse("00000000-0000-4000-8000-000000000009"),
+            {Key::flag(false), Key::text("a")},
+            "46c960124e359d1a5f9e3af62622b3442613906b4a27b2022bd7a6f6fa51c5e3",
+            "b7ac3a5d696fdc9075b5e9168630d8959881c89646dc4cb9fe8f7cabe7b7392d",
+            "310f60907993eb01e5cd3203f86cef734e79fdc84467d566ba0ca7156f465488"});
+
+    root.set_migration_runner(std::make_shared<ReboundEvidenceRunner>());
+    auto changed_value = *root.property_definition(subject, "value");
+    changed_value.validator =
+        R"({"left":{"kind":"$self"},"op":"gt","right":{"data":"7","kind":"literal","type":"integer"}})";
+    std::vector<core::PropertyDefinition> rebound{
+        changed_value,
+        properties.back(),
+        {Uuid::parse("00000000-0000-4000-8000-000000000101"),
+         "parts",
+         PropertyType::number,
+         Required::optional,
+         {},
+         {},
+         {},
+         "map"}};
+    const std::string source = "class Rebind:\n    pass\n";
+    const auto rebind = root.prepare_schema_change(world.change(
+        subject, std::move(rebound),
+        {{source, "Rebind", std::string(runtime), core::migration_encoding::digest(source)}}));
+    const auto converted = root.check_migrations(rebind, [&](const auto &row) {
+        require(row.outcome == MigrationOutcome::repair_required && !row.blocks_publication &&
+                    row.record == record && row.reason == "validator_failed" &&
+                    row.property == "value",
+                "rebound observation did not retain the unchanged invalid value");
+        return true;
+    });
+    verify(converted, {Uuid::parse("00000000-0000-4000-8000-00000000000d"),
+                       {Key::text("new")},
+                       "13f6c1856fff0cd9c09d0ffc624ec57a60760b3ae9f3d1edb2f0a7fe471b0af3",
+                       "5bb9b58bfbd9a6c24d7c632a35e0edd075f6c9471b388497ab5f24f4eb99afe9",
+                       "283fd69d73d7d8343ea13ba50e35d2416d72bd34ba6062007d1443daaaa19dc0"});
+}
 } // namespace
 
 int main() {
@@ -446,6 +701,9 @@ int main() {
         empty_overlay_fallback_is_a_structural_conflict();
         a_publishing_overlay_checks_its_live_ancestors();
         trial_references_share_one_detached_dependency_result();
+        preflight_requires_its_live_publisher_to_be_idle();
+        rejected_assignments_are_named_and_do_not_enter_the_target();
+        actual_evidence_for_scalar_and_keyed_copy();
     } catch (const std::exception &error) {
         std::cerr << error.what() << '\n';
         return 1;

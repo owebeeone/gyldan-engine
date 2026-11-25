@@ -118,9 +118,12 @@ inline bool derives_from(const Graph &graph, Uuid actual, Uuid target) {
     return false;
 }
 
+using InstanceOrigin = std::optional<std::pair<Uuid, Uuid>>;
+using ObserveReference = std::function<void(Uuid, const InstanceOrigin &)>;
+
 template <class View>
 void validate_value(const View &view, const Graph &graph, const PropertyDefinition &definition,
-                    const Key &key, const Value &value) {
+                    const Key &key, const Value &value, const ObserveReference &observe = {}) {
     if (!permits_key(definition, key)) {
         throw core::ValueError(core::ValueFault::wrong_key_kind);
     }
@@ -128,14 +131,18 @@ void validate_value(const View &view, const Graph &graph, const PropertyDefiniti
     if (type != core::PropertyType::unknown && value.type() != type) {
         throw core::ValueError(core::ValueFault::wrong_value_kind);
     }
-    schema::detail::validate_definition_value(definition, value);
     if (value.is_reference() && !value.is_null_reference()) {
-        const auto found = view.instance_origin(*value.as_reference());
+        const auto reference = *value.as_reference();
+        const auto found = view.instance_origin(reference);
+        if (observe) {
+            observe(reference, found);
+        }
         if (!found || (definition.target_concept &&
                        !derives_from(graph, found->first, *definition.target_concept))) {
             throw core::ValueError(core::ValueFault::wrong_reference_target);
         }
     }
+    schema::detail::validate_definition_value(definition, value);
 }
 
 template <class View>
@@ -713,6 +720,13 @@ struct Observation {
     std::string origin = "null";
 };
 
+struct AssignmentRefusal {
+    core::ValueFault fault;
+    std::string name;
+    Key key;
+    std::string reason;
+};
+
 inline std::string layer_origin(std::optional<Uuid> id) {
     return id ? array({encoding::quoted("layer"), encoded_uuid(id)}) : "null";
 }
@@ -759,9 +773,7 @@ template <class View> class Trial {
 
     void require_reference(Uuid record, bool target) {
         const auto found = pin_.view.instance_origin(record);
-        evidence(record, target, nullptr, {}, Key::none(), "existence",
-                 found ? array({encoded_uuid(found->first), layer_origin(found->second)})
-                       : "[null,null]");
+        record_existence(record, target, found);
         if (!found) {
             throw core::KeyError(core::KeyFault::unknown_instance);
         }
@@ -803,6 +815,10 @@ template <class View> class Trial {
                         array({encoding::quoted("step"), encoded_uuid(change_.migration)})};
             }
             if (!copy_compatible(property(record, false, name), definition)) {
+                const auto physical = pin_.view.resolve_slot(record, name, key);
+                if (!physical.value && physical.layer) {
+                    return {std::nullopt, layer_origin(physical.layer)};
+                }
                 return {};
             }
         }
@@ -862,24 +878,75 @@ template <class View> class Trial {
     }
 
     void assign(std::string_view name, const Key &key, std::optional<Value> value) {
-        const auto *definition = property(record_, true, name);
-        if (!definition || !allows_output(*definition) || !permits_key(*definition, key)) {
-            throw core::ValueError(core::ValueFault::invalid_migration_result);
-        }
-        if (value) {
-            check_storage_payload(pin_.view, *value);
+        rejected_assignment.reset();
+        try {
+            const auto *definition = property(record_, true, name);
+            if (!definition || !allows_output(*definition)) {
+                throw core::ValueError(core::ValueFault::invalid_migration_result);
+            }
+            if (!permits_key(*definition, key)) {
+                throw core::ValueError(core::ValueFault::wrong_key_kind);
+            }
+            if (value) {
+                check_storage_payload(pin_.view, *value);
+                validate_observed_value(*definition, key, *value);
+            }
+        } catch (const core::ValueError &error) {
+            rejected_assignment = AssignmentRefusal{error.reason(), std::string(name), key,
+                                                    assignment_reason(error.reason(), value)};
+            throw;
         }
         writes.insert_or_assign({record_, std::string(name), key}, std::move(value));
     }
 
-    // Preserve explicit writes, then mask any old physical slot excluded by
-    // the rebound target. Unbound names have ordinary raw historical reads.
-    std::vector<core::MigrationReportRow> project(bool ran_python) {
-        std::vector<core::MigrationReportRow> issues;
-        const auto id = actual(record_);
+    std::string assignment_reason(core::ValueFault fault, const std::optional<Value> &value) const {
+        switch (fault) {
+        case core::ValueFault::wrong_reference_target: {
+            return value && value->is_reference() && !value->is_null_reference() &&
+                           !pin_.view.instance_origin(*value->as_reference())
+                       ? "invisible_reference"
+                       : "reference_target_mismatch";
+        }
+        case core::ValueFault::validator_failed: {
+            return "validator_failed";
+        }
+        case core::ValueFault::wrong_value_kind: {
+            return "property_type_mismatch";
+        }
+        case core::ValueFault::wrong_key_kind: {
+            return "wrong_key_kind";
+        }
+        case core::ValueFault::value_too_large: {
+            return "value_too_large";
+        }
+        default: {
+            return "invalid_migration_result";
+        }
+        }
+    }
+
+    void validate_observed_value(const PropertyDefinition &definition, const Key &key,
+                                 const Value &value) {
+        validate_value(pin_.view, snapshot(true).graph, definition, key, value,
+                       [&](Uuid reference, const InstanceOrigin &found) {
+                           record_existence(reference, true, found);
+                           if (found && definition.target_concept) {
+                               (void)schema_read(reference, true);
+                           }
+                       });
+    }
+
+    // Observe the compatible source baseline and every raw slot used to
+    // determine which values a rebound target has to mask.
+    void observe_source() {
         const auto &target = schema_read(record_, true);
         for (const auto &definition : target.properties) {
             if (copy_compatible(property(record_, false, definition.name), &definition)) {
+                const auto stored = keys(record_, false, definition.name);
+                (void)read(record_, false, definition.name, Key::none());
+                for (const auto &key : stored) {
+                    (void)read(record_, false, definition.name, key);
+                }
                 continue;
             }
             auto stored = pin_.view.keys(record_, definition.name);
@@ -894,10 +961,6 @@ template <class View> class Trial {
                      array({encoded_definition, array(entries)}));
             stored.insert(stored.begin(), Key::none());
             for (const auto &key : stored) {
-                const auto field = SlotAddress{record_, definition.name, key};
-                if (writes.contains(field)) {
-                    continue;
-                }
                 // Projection also reads slot names that no longer have a
                 // source binding. Certify the raw value and layer explicitly.
                 const auto physical = pin_.view.resolve_slot(record_, definition.name, key);
@@ -905,16 +968,32 @@ template <class View> class Trial {
                          array({encoded_definition,
                                 physical.value ? encoding::value(*physical.value) : "null",
                                 layer_origin(physical.layer)}));
-                if (!physical.value) {
+                if (physical.value) {
+                    obsolete[definition.name].push_back(key);
+                }
+            }
+        }
+    }
+
+    // Preserve explicit writes, then mask any old physical slot excluded by
+    // the rebound target. Unbound names have ordinary raw historical reads.
+    std::vector<core::MigrationReportRow> project(bool ran_python) {
+        std::vector<core::MigrationReportRow> issues;
+        const auto id = actual(record_);
+        for (const auto &[name, keys] : obsolete) {
+            const auto *definition = property(record_, true, name);
+            for (const auto &key : keys) {
+                const auto field = SlotAddress{record_, name, key};
+                if (writes.contains(field)) {
                     continue;
                 }
-                if (!ran_python || !allows_output(definition)) {
+                if (!ran_python || !allows_output(*definition)) {
                     issues.push_back(report_row(change_, pin_,
                                                 ran_python ? MigrationOutcome::conversion_failed
                                                            : MigrationOutcome::repair_required,
                                                 ran_python ? "invalid_migration_result"
                                                            : "migration_conversion_required",
-                                                true, record_, id, &definition, key));
+                                                true, record_, id, definition, key));
                     continue;
                 }
                 writes.emplace(field, std::nullopt);
@@ -931,28 +1010,29 @@ template <class View> class Trial {
             auto slots = keys(record_, true, definition.name);
             slots.insert(slots.begin(), Key::none());
             for (const auto &key : slots) {
-                const auto value = read(record_, true, definition.name, key);
+                auto value = read(record_, true, definition.name, key);
+                const auto stored = value.has_value();
+                const auto assigned = writes.contains({record_, definition.name, key});
                 if (!value) {
-                    if (key.is_none() && permits_key(definition, key) &&
-                        definition.required == core::Required::required &&
-                        !definition.default_value) {
-                        issues.push_back(report_row(
-                            change_, pin_, MigrationOutcome::repair_required,
-                            "required_property_missing", true, record_, id, &definition, key));
+                    if (key.is_none() && permits_key(definition, key)) {
+                        value = definition.default_value;
                     }
-                    continue;
+                    if (!value && key.is_none() && permits_key(definition, key) &&
+                        definition.required == core::Required::required) {
+                        issues.push_back(report_row(change_, pin_,
+                                                    assigned ? MigrationOutcome::conversion_failed
+                                                             : MigrationOutcome::repair_required,
+                                                    "required_property_missing", true, record_, id,
+                                                    &definition, key));
+                    }
+                    if (!value) {
+                        continue;
+                    }
                 }
                 try {
-                    if (value->is_reference() && !value->is_null_reference()) {
-                        require_reference(*value->as_reference(), true);
-                        if (definition.target_concept) {
-                            (void)schema_read(*value->as_reference(), true);
-                        }
-                    }
-                    validate_value(pin_.view, snapshot(true).graph, definition, key, *value);
+                    validate_observed_value(definition, key, *value);
                 } catch (const core::ValueError &error) {
-                    const auto assigned = writes.contains({record_, definition.name, key});
-                    const auto retained = !assigned &&
+                    const auto retained = stored && !assigned &&
                                           error.reason() == core::ValueFault::validator_failed &&
                                           change_.normalized.validator_policy ==
                                               core::ValidatorRetention::retain_existing;
@@ -960,17 +1040,11 @@ template <class View> class Trial {
                         (void)read(record_, false, definition.name, key);
                         retained_rows.push_back(reads.back());
                     }
-                    const auto reason = error.reason() == core::ValueFault::validator_failed
-                                            ? "validator_failed"
-                                            : "invalid_migration_result";
                     issues.push_back(report_row(change_, pin_,
                                                 assigned ? MigrationOutcome::conversion_failed
                                                          : MigrationOutcome::repair_required,
-                                                reason, !retained, record_, id, &definition, key));
-                } catch (const core::KeyError &) {
-                    issues.push_back(report_row(change_, pin_, MigrationOutcome::repair_required,
-                                                "wrong_reference_target", true, record_, id,
-                                                &definition, key));
+                                                assignment_reason(error.reason(), value), !retained,
+                                                record_, id, &definition, key));
                 }
             }
         }
@@ -981,8 +1055,15 @@ template <class View> class Trial {
     Slots writes;
     std::vector<core::MigrationReadEvidence> reads;
     std::vector<core::MigrationReadEvidence> retained_rows;
+    std::optional<AssignmentRefusal> rejected_assignment;
 
   private:
+    void record_existence(Uuid record, bool target, const InstanceOrigin &found) {
+        evidence(record, target, nullptr, {}, Key::none(), "existence",
+                 found ? array({encoded_uuid(found->first), layer_origin(found->second)})
+                       : "[null,null]");
+    }
+
     const Slots &target_writes(Uuid record) const {
         if (record == record_) {
             return writes;
@@ -1010,6 +1091,7 @@ template <class View> class Trial {
     Uuid record_;
     const ResolveTarget &resolve_target_;
     std::map<Uuid, const Slots *> referenced_targets;
+    std::map<std::string, std::vector<Key>, std::less<>> obsolete;
 };
 
 template <class View, class Base = core::MigrationRecordReader> class TrialReader : public Base {
@@ -1019,12 +1101,14 @@ template <class View, class Base = core::MigrationRecordReader> class TrialReade
 
     Uuid record_id() const override {
         trial_->check_active();
+        trial_->require_reference(record_, target_);
         return record_;
     }
 
     Uuid concept_id() const override {
         trial_->check_active();
-        return trial_->schema_read(record_, target_).concept_id;
+        trial_->require_reference(record_, target_);
+        return trial_->actual(record_);
     }
 
     const MigrationSchemaSnapshot &schema() const override {
@@ -1118,7 +1202,10 @@ TrialResult assess_record(Assessment<View> &assessment, const PinnedView<View> &
     try {
         actual = pin.view.concept_of(record);
         (void)trial->schema_read(record, false);
+        (void)trial->schema_read(record, true);
         trial->require_reference(record, false);
+        trial->require_reference(record, true);
+        trial->observe_source();
         if (script) {
             if (!change.runner) {
                 throw core::StateError(core::StateFault::migration_runner_unavailable);
@@ -1165,8 +1252,17 @@ TrialResult assess_record(Assessment<View> &assessment, const PinnedView<View> &
         } else if (selected == core::ValueFault::migration_cycle) {
             reason = "migration_cycle";
         }
-        issues.push_back(report_row(change, pin, MigrationOutcome::conversion_failed, reason, true,
-                                    record, actual));
+        if (const auto &refused = trial->rejected_assignment;
+            refused && refused->fault == selected) {
+            auto row = report_row(change, pin, MigrationOutcome::conversion_failed, refused->reason,
+                                  true, record, actual,
+                                  trial->property(record, true, refused->name), refused->key);
+            row.property = refused->name;
+            issues.push_back(std::move(row));
+        } else {
+            issues.push_back(report_row(change, pin, MigrationOutcome::conversion_failed, reason,
+                                        true, record, actual));
+        }
     } catch (const core::KeyError &) {
         issues.push_back(report_row(change, pin, MigrationOutcome::conversion_failed,
                                     "migration_failed", true, record, actual));
