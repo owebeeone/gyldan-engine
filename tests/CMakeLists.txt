@@ -15,12 +15,24 @@ foreach(check ${engine_checks})
         target_compile_options(gyldan_engine_${check}_test PRIVATE -Wall -Wextra -Wpedantic
             -Wconversion -Wsign-conversion -Werror)
     endif()
-    add_test(NAME engine.${check} COMMAND gyldan_engine_${check}_test)
+    if(NOT check STREQUAL "read_index")
+        # The read index's differential cases are registered one by one below.
+        add_test(NAME engine.${check} COMMAND gyldan_engine_${check}_test)
+    endif()
 endforeach()
 find_package(Threads REQUIRED)
 target_link_libraries(gyldan_engine_database_test PRIVATE Threads::Threads)
 if(GYLDAN_ENGINE_READ_INDEX)
     target_link_libraries(gyldan_engine_read_index_test PRIVATE Threads::Threads)
+endif()
+if(GYLDAN_ENGINE_READ_INDEX)
+    # The differential cases each compare an indexed and a direct database, and the direct
+    # one is slow in a checked debug build. They run as separate tests so that they share
+    # the available cores.
+    foreach(case ordinary bootstrap children schema retained transactions served owners
+            concurrent)
+        add_test(NAME engine.read_index.${case} COMMAND gyldan_engine_read_index_test ${case})
+    endforeach()
 endif()
 add_test(NAME engine.commit_preparation COMMAND gyldan_engine_database_test commit-preparation)
 add_test(NAME engine.commit_schema COMMAND gyldan_engine_database_test commit-schema)

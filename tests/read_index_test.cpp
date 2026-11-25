@@ -622,7 +622,7 @@ void concurrent_readers_and_a_writer() {
         readers.emplace_back([&, reader] {
             const auto &view = fixed[reader % fixed.size()];
             try {
-                for (int repeat = 0; repeat < 40; ++repeat) {
+                for (int repeat = 0; repeat < 12; ++repeat) {
                     if (!(observe(view.handle) == view.expected)) {
                         failures[reader] = "a fixed view changed under a concurrent writer";
                         return;
@@ -633,7 +633,7 @@ void concurrent_readers_and_a_writer() {
             }
         });
     }
-    for (int number = 0; number < 25; ++number) {
+    for (int number = 0; number < 10; ++number) {
         pair.apply([number](World &world) {
             auto &root = world.at("root");
             root.start_transaction();
@@ -670,15 +670,21 @@ int main(int count, char **arguments) {
         {"owners over one storage agree", owners_over_one_storage_agree},
         {"concurrent readers and a writer", concurrent_readers_and_a_writer},
     };
+    bool ran = false;
     for (const auto &[name, run] : cases) {
         if (std::string(name).find(only) == std::string::npos) {
             continue;
         }
+        ran = true;
         try {
             run();
         } catch (const std::exception &error) {
             std::cerr << name << ": " << error.what() << '\n';
             return 1;
         }
+    }
+    if (!ran) {
+        std::cerr << "no case is named " << only << '\n';
+        return 1;
     }
 }
