@@ -3,6 +3,7 @@
 #pragma once
 #include <algorithm>
 #include <atomic>
+#include <cstddef>
 #include <exception>
 #include <functional>
 #include <map>
@@ -1645,8 +1646,9 @@ template <class Factory> class BasicDatabase {
                     *slots};
             }
 
-            void attach_migration_results(MigrationRead &read,
-                                          const std::vector<const migration::DetachedConversion *> &results) const {
+            std::size_t attach_migration_results(
+                MigrationRead &read,
+                const std::vector<const migration::DetachedConversion *> &results) const {
                 session_->check();
                 std::map<core::Uuid, MaterializedRecord> baselines;
                 migration::MetadataBatch batch;
@@ -1720,7 +1722,8 @@ template <class Factory> class BasicDatabase {
                                                          receipt.id, std::move(prefixes)});
                 }
                 auto projected = read.projected.project_slots(projection);
-                if (open && !baselines.empty()) {
+                const auto attached = baselines.size();
+                if (open && attached != 0) {
                     mutate_in(*open->logical, read.owner, [&](Txn &txn) {
                         txn.attach_migration_batch(batch.instances, batch.slots, batch.stores,
                                                    Txn::MigrationBatchKind::materialization);
@@ -1729,6 +1732,30 @@ template <class Factory> class BasicDatabase {
                 }
                 read.projected = std::move(projected);
                 read.complete = std::move(completed);
+                return attached;
+            }
+
+            migration::ConversionCapture<View> &migration_converter(MigrationRead &read) const {
+                if (!read.converter) {
+                    const auto mode =
+                        read.owner ? core::MigrationMode::live : core::MigrationMode::historical;
+                    read.converter = std::make_unique<migration::ConversionCapture<View>>(
+                        read.capture, session_->database->logical, unit_->label, read.runner, mode,
+                        read.owner ? read.attempt : std::nullopt,
+                        [&read](core::Uuid selected, std::optional<core::Uuid> ending) {
+                            if (!ending) {
+                                if (const auto found = read.planned.find(selected);
+                                    found != read.planned.end()) {
+                                    return found->second;
+                                }
+                            }
+                            return migration::resolve_stored_path(read.capture, selected, ending);
+                        },
+                        [&read](core::Uuid selected, std::optional<core::Uuid> ending) {
+                            return accepted_projection(read, selected, ending);
+                        });
+                }
+                return *read.converter;
             }
 
             bool materialize(MigrationRead &read, core::Uuid record) const {
@@ -1766,26 +1793,7 @@ template <class Factory> class BasicDatabase {
                         }
                     }
                     read.planned.emplace(record, std::move(path));
-                    if (!read.converter) {
-                        const auto mode = read.owner ? core::MigrationMode::live
-                                                     : core::MigrationMode::historical;
-                        read.converter = std::make_unique<migration::ConversionCapture<View>>(
-                            read.capture, session_->database->logical, unit_->label, read.runner,
-                            mode, read.owner ? read.attempt : std::nullopt,
-                            [&read](core::Uuid selected, std::optional<core::Uuid> ending) {
-                                if (!ending) {
-                                    if (const auto found = read.planned.find(selected);
-                                        found != read.planned.end()) {
-                                        return found->second;
-                                    }
-                                }
-                                return migration::resolve_stored_path(read.capture, selected, ending);
-                            },
-                            [&read](core::Uuid selected, std::optional<core::Uuid> ending) {
-                                return accepted_projection(read, selected, ending);
-                            });
-                    }
-                    const auto results = read.converter->batch(record);
+                    const auto results = migration_converter(read).batch(record);
                     attach_migration_results(read, results);
                     return read.owner && !results.empty();
                 } catch (...) {
@@ -2664,6 +2672,28 @@ template <class Factory> class BasicDatabase {
                 (void)transaction();
                 auto read = effective_capture();
                 return materialize(*read, instance);
+            }
+
+            std::size_t run_migrations(const core::Uuid &concept_id) override {
+                const auto attempt = transaction().attempt_id();
+                auto read = migration_read(listing(), true);
+                if (!read->owner || read->attempt != attempt) {
+                    throw core::StateError(core::StateFault::migration_context_ended);
+                }
+                check_migration_admission(*read);
+                const auto records = read->capture.instances_of(concept_id);
+                if (records.empty() ||
+                    !read->capture.instance_origin(migration::migration_concept)) {
+                    return 0;
+                }
+
+                auto &converter = migration_converter(*read);
+                std::vector<const migration::DetachedConversion *> results;
+                for (const auto record : records) {
+                    const auto batch = converter.batch(record);
+                    results.insert(results.end(), batch.begin(), batch.end());
+                }
+                return attach_migration_results(*read, results);
             }
 
             core::PreparedMigration
