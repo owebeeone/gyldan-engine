@@ -2,6 +2,7 @@
 #pragma once
 
 #include <algorithm>
+#include <exception>
 #include <functional>
 #include <iterator>
 #include <map>
@@ -1068,8 +1069,9 @@ template <class View> class Trial {
         return issues;
     }
 
-    std::vector<core::MigrationReportRow> validate() {
+    std::vector<core::MigrationReportRow> validate(std::exception_ptr &first_blocking_cause) {
         std::vector<core::MigrationReportRow> issues;
+        bool blocked = false;
         const auto id = actual(record_);
         const auto &target = schema_read(record_, true);
         for (const auto &definition : target.properties) {
@@ -1093,6 +1095,7 @@ template <class View> class Trial {
                                                       : MigrationOutcome::repair_required,
                                              "required_property_missing", true, record_, id,
                                              &definition, key));
+                        blocked = true;
                     }
                     if (!value) {
                         continue;
@@ -1108,6 +1111,9 @@ template <class View> class Trial {
                     if (retained) {
                         (void)read(record_, false, definition.name, key);
                         retained_rows.push_back(reads.back());
+                    } else if (!blocked) {
+                        first_blocking_cause = std::current_exception();
+                        blocked = true;
                     }
                     issues.push_back(row(assigned ? MigrationOutcome::conversion_failed
                                                   : MigrationOutcome::repair_required,
@@ -1379,12 +1385,37 @@ inline core::MigrationDigest attest_runtime(const ValidatedManifest &prepared,
     throw core::StateError(core::StateFault::migration_runtime_mismatch);
 }
 
+inline std::optional<core::MigrationDigest>
+attest_path_runtime(const std::shared_ptr<core::MigrationRunner> &runner,
+                    std::span<const DetachedStep> steps) {
+    const core::MigrationCallbackScope callback;
+    std::optional<std::string> supplied;
+    std::optional<core::MigrationDigest> attestation;
+    for (const auto &step : steps) {
+        if (!step.script) {
+            continue;
+        }
+        if (!runner) {
+            throw core::StateError(core::StateFault::migration_runner_unavailable);
+        }
+        const auto &expected = step.script->runtime_manifest;
+        const auto saved = validate_manifest(expected);
+        if (!supplied) {
+            supplied = runner->runtime_manifest();
+        }
+        attestation = attest_runtime(saved, expected, *supplied);
+    }
+    return attestation;
+}
+
 struct TrialResult {
     std::vector<core::MigrationReportRow> issues;
     StepSlots writes;
     std::vector<core::MigrationReadEvidence> reads;
     std::vector<core::MigrationReadEvidence> retained;
     std::optional<core::MigrationDigest> runtime;
+    core::MigrationFailurePhase blocking_phase = core::MigrationFailurePhase::validate;
+    std::exception_ptr blocking_cause;
 };
 
 template <class View>
@@ -1397,6 +1428,19 @@ TrialResult evaluate_step(const TrialContext<View> &context, Uuid record, const 
     std::optional<core::MigrationDigest> runner_attestation;
     std::optional<Uuid> actual;
     const auto &script = context.script;
+    using Phase = core::MigrationFailurePhase;
+    auto phase = Phase::copy;
+    std::optional<Phase> first_blocking_phase;
+    std::exception_ptr first_blocking_cause;
+    const auto failure = [&](core::ValueFault fault, std::string_view reason,
+                             std::string property = {}, std::optional<Key> key = {},
+                             std::exception_ptr cause = std::current_exception()) {
+        return core::MigrationFailure(
+            fault,
+            {context.migration, context.capture.version.layers().front().handle, record, phase,
+             std::move(property), std::move(key), std::string(reason)},
+            std::move(cause));
+    };
     try {
         actual = context.data.concept_of(record);
         (void)trial->schema_read(record, false);
@@ -1405,6 +1449,7 @@ TrialResult evaluate_step(const TrialContext<View> &context, Uuid record, const 
         trial->require_reference(record, true);
         trial->observe_source();
         if (script) {
+            phase = Phase::load;
             if (!context.runner) {
                 throw core::StateError(core::StateFault::migration_runner_unavailable);
             }
@@ -1433,28 +1478,63 @@ TrialResult evaluate_step(const TrialContext<View> &context, Uuid record, const 
             const Active active(*trial);
             TrialReader<View> old_record(trial, record, false);
             TrialTarget<View> new_record(trial, record);
+            phase = Phase::execute;
             context.runner->invoke({context.migration, context.database,
                                     context.capture.version.layers().front().handle, record,
-                                    *actual, context.capture, context.source, context.target,
-                                    *script, context.mode, context.attempt},
+                                    *actual, context.data.view_identity(), context.source,
+                                    context.target, *script, context.mode, context.attempt},
                                    old_record, new_record);
         }
+        phase = Phase::copy;
         issues = trial->project(script.has_value());
-        auto invalid = trial->validate();
+        if (std::ranges::any_of(issues, &core::MigrationReportRow::blocks_publication)) {
+            first_blocking_phase = phase;
+        }
+        phase = Phase::validate;
+        std::exception_ptr validation_cause;
+        auto invalid = trial->validate(validation_cause);
+        if (!first_blocking_phase) {
+            first_blocking_cause = std::move(validation_cause);
+        }
         std::move(invalid.begin(), invalid.end(), std::back_inserter(issues));
     } catch (const core::MigrationAssignmentError &error) {
-        if (context.mode != core::MigrationMode::assessment) {
-            throw;
-        }
         const auto &slot = error.slot();
+        if (context.mode != core::MigrationMode::assessment) {
+            throw failure(error.reason(), error.report_reason(), slot.property, slot.key,
+                          error.cause() ? error.cause() : std::current_exception());
+        }
         auto row = trial->row(MigrationOutcome::conversion_failed, error.report_reason(), true,
                               slot.instance, actual, nullptr, slot.key);
         row.definition = error.definition();
         row.property = slot.property;
         issues.push_back(std::move(row));
-    } catch (const core::ValueError &error) {
+    } catch (const core::MigrationFailure &error) {
         if (context.mode != core::MigrationMode::assessment) {
             throw;
+        }
+        const auto &detail = error.detail();
+        auto row = trial->row(MigrationOutcome::conversion_failed, detail.reason, true,
+                              detail.record.value_or(record), actual, nullptr, detail.key);
+        row.property = detail.property;
+        row.migration = detail.migration;
+        row.step = detail.migration;
+        issues.push_back(std::move(row));
+        first_blocking_phase = detail.phase;
+        first_blocking_cause = error.cause();
+    } catch (const core::ValueError &error) {
+        if (context.mode != core::MigrationMode::assessment) {
+            switch (error.reason()) {
+            case core::ValueFault::invalid_migration:
+            case core::ValueFault::migration_cycle:
+            case core::ValueFault::migration_conflict:
+            case core::ValueFault::migration_dependency_missing:
+            case core::ValueFault::migration_vocabulary_conflict: {
+                throw;
+            }
+            default: {
+                throw failure(error.reason(), callback_reason(error.reason()));
+            }
+            }
         }
         issues.push_back(trial->row(MigrationOutcome::conversion_failed,
                                     callback_reason(error.reason()), true, record, actual));
@@ -1463,7 +1543,7 @@ TrialResult evaluate_step(const TrialContext<View> &context, Uuid record, const 
             // A callback's failed lookup is a conversion failure. Outer
             // graph readers may legitimately treat a missing ordinary key
             // as an absent value, which must not hide this failure.
-            throw core::ValueError(core::ValueFault::migration_failed);
+            throw failure(core::ValueFault::migration_failed, "migration_failed");
         }
         issues.push_back(trial->row(MigrationOutcome::conversion_failed, "migration_failed", true,
                                     record, actual));
@@ -1490,8 +1570,13 @@ TrialResult evaluate_step(const TrialContext<View> &context, Uuid record, const 
     if (std::ranges::any_of(issues, &core::MigrationReportRow::blocks_publication)) {
         trial->writes.clear();
     }
-    return {std::move(issues), std::move(trial->writes), std::move(trial->reads),
-            std::move(trial->retained_rows), runner_attestation};
+    return {std::move(issues),
+            std::move(trial->writes),
+            std::move(trial->reads),
+            std::move(trial->retained_rows),
+            runner_attestation,
+            first_blocking_phase.value_or(phase),
+            std::move(first_blocking_cause)};
 }
 
 template <class View> class TrialScan {

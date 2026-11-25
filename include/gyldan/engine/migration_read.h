@@ -19,6 +19,7 @@ struct DetachedConversion {
     std::optional<core::MigrationDigest> runtime_digest;
     std::vector<Uuid> dependencies;
     core::MigrationMode mode;
+    bool prior_attachment = false;
 
     bool requires_attachment() const noexcept {
         return patch.has_value() && mode == core::MigrationMode::live;
@@ -46,10 +47,14 @@ inline void require_success(const TrialResult &result) {
     if (found->reason == "migration_conflict") {
         throw core::ValueError(core::ValueFault::migration_conflict);
     }
-    if (found->reason == "migration_failed") {
-        throw core::ValueError(core::ValueFault::migration_failed);
-    }
-    throw core::ValueError(core::ValueFault::invalid_migration_result);
+    const auto fault = found->reason == "migration_failed"
+                           ? core::ValueFault::migration_failed
+                           : core::ValueFault::invalid_migration_result;
+    throw core::MigrationFailure(fault,
+                                 {found->migration.value(), found->handle, found->record,
+                                  result.blocking_phase, found->property, found->key,
+                                  found->reason},
+                                 result.blocking_cause);
 }
 
 template <class View> class ConversionCapture {
@@ -111,14 +116,14 @@ template <class View> class ConversionCapture {
             throw core::StateError(core::StateFault::migration_capture_changed);
         }
         const auto version = physical.version();
-        accepted_.emplace(
-            selector,
-            Memo{{{}, {}, {}, version, {}, {}, mode_}, std::move(physical), std::move(slots)});
+        accepted_.emplace(selector, Memo{{{}, {}, {}, version, {}, {}, mode_, true},
+                                         std::move(physical),
+                                         std::move(slots),
+                                         {}});
     }
 
-    // Every dependency is completed to the current receiving epoch before
-    // handing anything to the owning transaction. A partial detached prefix
-    // is only a memoized input and never a batch member.
+    // Complete newly converted dependencies to the current receiving epoch.
+    // Previously attached projections remain evidence without re-evaluation.
     std::vector<const DetachedConversion *> batch(Uuid record) {
         std::vector<const DetachedConversion *> result;
         std::set<Uuid> seen;
@@ -126,12 +131,12 @@ template <class View> class ConversionCapture {
             if (!seen.insert(current).second) {
                 return;
             }
-            const auto &evaluated = evaluate(current);
-            for (const auto dependency : evaluated.dependencies) {
+            const auto &evaluated = materialize(current, {});
+            for (const auto dependency : evaluated.attachment_dependencies) {
                 self(self, dependency);
             }
-            if (evaluated.patch) {
-                result.push_back(&evaluated);
+            if (evaluated.conversion.patch) {
+                result.push_back(&evaluated.conversion);
             }
         };
         collect(collect, record);
@@ -147,6 +152,7 @@ template <class View> class ConversionCapture {
         DetachedConversion conversion;
         View physical;
         StepSlots slots;
+        std::vector<Uuid> attachment_dependencies;
     };
 
     struct ActiveStep {
@@ -231,10 +237,16 @@ template <class View> class ConversionCapture {
                                          true};
         const auto reach = [&](Uuid dependency, Uuid epoch) -> ProjectedRecord<View> {
             const auto &converted = materialize(dependency, epoch);
-            if (converted.conversion.patch &&
-                std::ranges::find(result.conversion.dependencies, dependency) ==
-                    result.conversion.dependencies.end()) {
-                result.conversion.dependencies.push_back(dependency);
+            const auto remember = [&](std::vector<Uuid> &dependencies) {
+                if (std::ranges::find(dependencies, dependency) == dependencies.end()) {
+                    dependencies.push_back(dependency);
+                }
+            };
+            if (converted.conversion.patch || converted.conversion.prior_attachment) {
+                remember(result.conversion.dependencies);
+            }
+            if (converted.conversion.patch) {
+                remember(result.attachment_dependencies);
             }
             return {&converted.physical, &converted.slots};
         };
@@ -306,7 +318,7 @@ template <class View> class ConversionCapture {
     Memo evaluate_path(Uuid record, std::optional<Uuid> target, const DetachedPath<View> &path) {
         const auto actual = require_source(path.source, record);
         const auto source_version = path.source.version();
-        Memo result{{{}, {}, {}, source_version, {}, {}, mode_}, path.source, {}};
+        Memo result{{{}, {}, {}, source_version, {}, {}, mode_}, path.source, {}, {}};
         if (path.effective_target) {
             if (target && path.effective_target->id != *target) {
                 throw core::ValueError(core::ValueFault::migration_conflict);

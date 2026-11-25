@@ -69,9 +69,9 @@ struct World {
         (void)local->commit();
     }
 
-    View pinned() const {
+    View pinned(core::ChangeNumber ancestor = core::ChangeNumber::first()) const {
         return View({{overlay_id, core::ChangeNumber::first(), child.latest()},
-                     {root_id, core::ChangeNumber::first(), parent.latest()}},
+                     {root_id, ancestor, parent.latest()}},
                     identity);
     }
 
@@ -125,7 +125,9 @@ struct World {
 class ChainRunner final : public core::MigrationRunner {
   public:
     std::string runtime_manifest() const override {
-        return std::string(runtime_text);
+        require(core::in_migration_callback(), "runtime manifest ran outside callback guard");
+        ++manifest_calls;
+        return manifest;
     }
 
     void invoke(const core::MigrationInvocation &invocation,
@@ -139,6 +141,8 @@ class ChainRunner final : public core::MigrationRunner {
                 invocation.transaction ==
                     (mode == core::MigrationMode::live ? std::optional(attempt_id) : std::nullopt),
             "converter lost its exact capture or caller attempt");
+        require(!expected_source || invocation.source_capture == expected_source,
+                "invocation reported the receiving pin as the source");
         const auto key = Key::none();
         if (invocation.migration == first_transition) {
             const auto duration = numeric(old_record.try_get("duration", key));
@@ -184,13 +188,17 @@ class ChainRunner final : public core::MigrationRunner {
     bool fail_last = false;
     bool cycle = false;
     bool missing_reference = false;
+    std::optional<core::ViewIdentity> expected_source;
+    mutable int manifest_calls = 0;
+    std::string manifest{runtime_text};
     std::map<std::pair<Uuid, Uuid>, int> calls;
 };
 
-ConversionCapture<View> chain(const World &world, const std::shared_ptr<ChainRunner> &runner) {
-    const auto captured = world.pinned();
+ConversionCapture<View> chain(const World &world, const std::shared_ptr<ChainRunner> &runner,
+                              std::optional<View> source = {}, std::optional<View> receiving = {}) {
+    const auto captured = source.value_or(world.pinned());
     return ConversionCapture<View>(
-        captured, database_id, "main.1", runner, runner->mode,
+        receiving.value_or(captured), database_id, "main.1", runner, runner->mode,
         runner->mode == core::MigrationMode::live ? std::optional(attempt_id) : std::nullopt,
         [captured, steps = world.steps()](Uuid, std::optional<Uuid> target) {
             auto end = steps.end();
@@ -255,6 +263,57 @@ void composes_exact_steps_and_completes_one_dependency_batch() {
     require(world.pinned().try_get(record_id, "duration") == number(190) &&
                 world.pinned().keys(record_id, "parts") == std::vector{Key::text("legacy")},
             "evaluator wrote through its captured input");
+}
+
+void invocation_uses_old_overlay_layers_and_receiving_evidence() {
+    World world;
+    const auto source = world.pinned();
+    const auto runner = std::make_shared<ChainRunner>();
+    runner->expected_source = source.view_identity();
+    auto parent_update = world.parent.begin();
+    Layout::write(*parent_update, {peer_id, "duration", Key::none()}, number(135));
+    (void)parent_update->commit();
+    const auto receiving = world.pinned(core::ChangeNumber::first().next());
+    auto reader = chain(world, runner, source, receiving);
+    const auto &converted = reader.evaluate(record_id);
+    require(converted.source_version == source.version() &&
+                source.version() != receiving.version() &&
+                std::ranges::all_of(converted.patch->reads,
+                                    [&](const auto &read) {
+                                        return read.handle == overlay_id &&
+                                               read.version == receiving.version();
+                                    }),
+            "detached source ancestry replaced receiving evidence identity");
+}
+
+void known_path_runtime_attests_without_execution() {
+    const World world;
+    const auto runner = std::make_shared<ChainRunner>();
+    auto steps = world.steps();
+    require(attest_path_runtime(runner, steps) == encoding::digest(runtime_text) &&
+                runner->manifest_calls == 1 && runner->calls.empty() &&
+                !core::in_migration_callback(),
+            "known steps did not share one guarded dry attestation");
+    const auto require_refusal = [&](core::StateFault fault) {
+        try {
+            (void)attest_path_runtime(runner, steps);
+            throw std::runtime_error("invalid runtime was attested");
+        } catch (const core::StateError &error) {
+            require(error.reason() == fault && runner->calls.empty() &&
+                        !core::in_migration_callback(),
+                    "dry attestation lost its fault or callback isolation");
+        }
+    };
+    const auto environment = std::string(64, 'a');
+    runner->manifest.replace(runner->manifest.find(environment), environment.size(), 64, 'b');
+    require_refusal(core::StateFault::migration_dependency_changed);
+    runner->manifest = "{}";
+    require_refusal(core::StateFault::migration_runtime_mismatch);
+    for (auto &step : steps) {
+        step.script.reset();
+    }
+    require(!attest_path_runtime(runner, steps) && runner->manifest_calls == 3,
+            "scriptless path invoked the runtime hook");
 }
 
 void historical_and_failed_batches_remain_detached() {
@@ -323,8 +382,8 @@ struct IndependentWorld {
         (void)writer->commit();
     }
 
-    View pinned() const {
-        return View({{overlay_id, core::ChangeNumber::first(), storage.latest()}}, identity);
+    View pinned(core::ChangeNumber change = core::ChangeNumber::first()) const {
+        return View({{root_id, change, storage.latest()}}, identity);
     }
 
     DetachedStep step(Uuid migration, Uuid subject, Uuid from, Uuid to, Graph old_graph,
@@ -358,7 +417,11 @@ struct IndependentWorld {
     DetachedStep owner_step() const {
         auto before = peer_step().target.graph;
         auto after = before;
-        after.front().properties.push_back(prop(57, "total", PropertyType::number));
+        auto total = prop(57, "total", PropertyType::number);
+        total.required = Required::required;
+        total.validator =
+            R"({"op":"ge","left":{"kind":"$self"},"right":{"kind":"literal","type":"integer","data":"0"}})";
+        after.front().properties.push_back(std::move(total));
         return step(first_transition, subject_id, epoch_a, epoch_b, std::move(before),
                     std::move(after));
     }
@@ -366,6 +429,8 @@ struct IndependentWorld {
 
 class IndependentRunner final : public core::MigrationRunner {
   public:
+    enum class OwnerFault { none, missing, assignment, refused };
+
     std::string runtime_manifest() const override {
         return std::string(runtime_text);
     }
@@ -383,6 +448,23 @@ class IndependentRunner final : public core::MigrationRunner {
         } else {
             ++owner_calls;
             require(invocation.target_schema.id == epoch_b, "owner lost its exact epoch");
+            require(!expected_source || invocation.source_capture == expected_source,
+                    "root invocation reported the receiving version as the source");
+            switch (owner_fault) {
+            case OwnerFault::missing: {
+                return;
+            }
+            case OwnerFault::assignment: {
+                new_record.set("total", key, number(-1));
+                throw std::runtime_error("invalid converter assignment succeeded");
+            }
+            case OwnerFault::refused: {
+                throw core::ValueError(core::ValueFault::invalid_migration);
+            }
+            case OwnerFault::none: {
+                break;
+            }
+            }
             const auto peer = new_record.reference(peer_id);
             new_record.set("total", key, number(numeric(peer->try_get("score", key)) * 2));
         }
@@ -391,6 +473,8 @@ class IndependentRunner final : public core::MigrationRunner {
     int external_offset = 3;
     int owner_calls = 0;
     int peer_calls = 0;
+    OwnerFault owner_fault = OwnerFault::none;
+    std::optional<core::ViewIdentity> expected_source;
 };
 
 void independent_reference_uses_exact_target_and_reuses_accepted_projection() {
@@ -449,8 +533,10 @@ void independent_reference_uses_exact_target_and_reuses_accepted_projection() {
     const auto reused_batch = reused.batch(record_id);
     require(reused_batch.size() == 1 && reused_batch.front()->patch->record == record_id &&
                 reused_batch.front()->patch->slots.at(0).value == number(22) &&
-                reused_batch.front()->dependencies.empty() && runner->owner_calls == 3 &&
-                runner->peer_calls == 1 && independent_requests == 2 &&
+                reused_batch.front()->dependencies == std::vector{peer_id} &&
+                reused.evaluate(peer_id, epoch_b).prior_attachment &&
+                !reused.evaluate(peer_id, epoch_b).requires_attachment() &&
+                runner->owner_calls == 3 && runner->peer_calls == 1 && independent_requests == 2 &&
                 !physical.try_get(record_id, "total") && !physical.try_get(peer_id, "score"),
             "reuse reran, attached or changed the already accepted peer projection");
 
@@ -467,8 +553,71 @@ void independent_reference_uses_exact_target_and_reuses_accepted_projection() {
         });
     const auto lazy_batch = reused_lazily.batch(record_id);
     require(lazy_batch.size() == 1 && lazy_batch.front()->patch->slots.at(0).value == number(22) &&
+                lazy_batch.front()->dependencies == std::vector{peer_id} &&
                 runner->peer_calls == 1 && accepted_requests == 1 && independent_requests == 2,
             "lazy accepted projection missed the exact selector or ran the peer converter");
+}
+
+void kernel_preserves_structured_failure_and_named_refusal() {
+    IndependentWorld world;
+    const auto source = world.pinned();
+    const auto step = world.owner_step();
+    auto root_update = world.storage.begin();
+    Layout::write(*root_update, {peer_id, "legacy_score", Key::none()}, number(20));
+    (void)root_update->commit();
+    const auto receiving = world.pinned(core::ChangeNumber::first().next());
+    const auto runner = std::make_shared<IndependentRunner>();
+    runner->expected_source = source.view_identity();
+    const auto make_capture = [&] {
+        return ConversionCapture<View>(
+            receiving, database_id, "main", runner, core::MigrationMode::live, attempt_id,
+            [&](Uuid, std::optional<Uuid>) { return DetachedPath<View>{source, {step}, {}}; });
+    };
+    const auto require_failure = [&](IndependentRunner::OwnerFault behavior, core::ValueFault fault,
+                                     core::MigrationFailurePhase phase, std::string_view reason) {
+        runner->owner_fault = behavior;
+        auto conversion_capture = make_capture();
+        try {
+            (void)conversion_capture.batch(record_id);
+            throw std::runtime_error("invalid target returned an attachment batch");
+        } catch (const core::MigrationFailure &error) {
+            const auto &detail = error.detail();
+            require(error.reason() == fault && detail.migration == first_transition &&
+                        detail.handle == root_id && detail.record == record_id &&
+                        detail.phase == phase && detail.property == "total" &&
+                        detail.key == Key::none() && detail.reason == reason,
+                    "structured failure lost its migration, endpoint, phase, slot or reason");
+            return error.cause();
+        }
+    };
+    require(!require_failure(IndependentRunner::OwnerFault::missing,
+                             core::ValueFault::invalid_migration_result,
+                             core::MigrationFailurePhase::validate, "required_property_missing"),
+            "missing required property fabricated an original cause");
+    const auto cause = require_failure(IndependentRunner::OwnerFault::assignment,
+                                       core::ValueFault::validator_failed,
+                                       core::MigrationFailurePhase::execute, "validator_failed");
+    require(cause != nullptr, "validator assignment discarded its original cause");
+    try {
+        std::rethrow_exception(cause);
+    } catch (const core::MigrationAssignmentError &error) {
+        require(error.slot().instance == record_id && error.slot().property == "total",
+                "validator assignment changed the original cause");
+    }
+    runner->owner_fault = IndependentRunner::OwnerFault::refused;
+    auto refused = make_capture();
+    try {
+        (void)refused.batch(record_id);
+        throw std::runtime_error("named refusal returned an attachment batch");
+    } catch (const core::MigrationFailure &) {
+        throw std::runtime_error("named refusal was translated into a structured generic failure");
+    } catch (const core::ValueError &error) {
+        require(error.reason() == core::ValueFault::invalid_migration,
+                "named refusal was changed to a different ValueFault");
+    }
+    require(!receiving.try_get(record_id, "total") && runner->owner_calls == 3 &&
+                runner->peer_calls == 0,
+            "failed evaluation changed physical data or attached a dependency");
 }
 
 void assessment_uses_a_prior_lazy_projection_without_a_writer() {
@@ -530,8 +679,11 @@ void assessment_uses_a_prior_lazy_projection_without_a_writer() {
 int main() {
     try {
         composes_exact_steps_and_completes_one_dependency_batch();
+        invocation_uses_old_overlay_layers_and_receiving_evidence();
+        known_path_runtime_attests_without_execution();
         historical_and_failed_batches_remain_detached();
         independent_reference_uses_exact_target_and_reuses_accepted_projection();
+        kernel_preserves_structured_failure_and_named_refusal();
         assessment_uses_a_prior_lazy_projection_without_a_writer();
     } catch (const std::exception &error) {
         std::cerr << error.what() << '\n';

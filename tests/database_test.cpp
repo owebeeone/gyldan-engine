@@ -17,8 +17,9 @@
 namespace gyldan::engine::detail {
 struct MigrationFixtureAccess {
     template <class Engine, class Journal>
-    static void store_conversion(Engine &engine, Journal journal, core::Uuid subject,
-                                 const core::PythonMigrationScript &script) {
+    static std::pair<core::Uuid, core::Uuid>
+    store_conversion(Engine &engine, Journal journal, core::Uuid subject,
+                     const core::PythonMigrationScript &script) {
         auto session = engine.make_session(base::CountingUuidSource{}, std::move(journal));
         auto unit = session->database->root;
         const auto handle = session->root(unit->label);
@@ -53,6 +54,7 @@ struct MigrationFixtureAccess {
                                            Txn::MigrationBatchKind::logical);
         session->commit(unit, endpoint);
         session->close_session();
+        return {step.id, target.id};
     }
 };
 } // namespace gyldan::engine::detail
@@ -319,11 +321,24 @@ void live_migration_commits_exact_values_and_replays_without_a_runner() {
     root.set(fixture.instance, "payload", core::Key::none(), integer(5));
     const auto peer = root.create_instance(
         fixture.concept_id, "", {{"payload", core::Key::none(), integer(5)}});
+    const auto dependent_concept = root.create_instance(core::builtins::concept_id, "Dependent");
+    root.set(dependent_concept, "extends", core::Key::text(fixture.concept_id.text()),
+             core::Value::reference(fixture.concept_id));
+    const auto dependent = root.create_instance(
+        dependent_concept, "", {{"payload", core::Key::none(), integer(5)}});
+    const auto offset_concept = root.create_instance(core::builtins::concept_id, "Settings");
+    root.create_property_definition(
+        offset_concept, "offset",
+        {{"property_type", core::Key::none(), core::Value::string("unknown")}});
+    const auto settings = root.create_instance(
+        offset_concept, "", {{"offset", core::Key::none(), integer(1)}});
     root.commit();
     const auto fixed = root.fixed();
     class Runner final : public core::MigrationRunner {
       public:
         int calls = 0;
+        std::optional<std::pair<core::Uuid, core::Uuid>> dependency;
+        std::optional<std::pair<core::Uuid, core::Uuid>> settings_reference;
 
         std::string runtime_manifest() const override {
             return R"({"cache_tag":"test","environment_digest":"0000000000000000000000000000000000000000000000000000000000000000","implementation":"cpython","modules":[],"python_version":"3.13","runner":"gyldan.python_migration.v1"})";
@@ -337,14 +352,28 @@ void live_migration_commits_exact_values_and_replays_without_a_runner() {
             require(old.record_id() == target.record_id() &&
                         old.try_get("payload", core::Key::none()) == integer(5),
                     "converter source changed identity or accepted data");
-            target.set("payload", core::Key::none(), integer(5 + ++calls));
+            ++calls;
+            auto value = integer(5 + calls);
+            if (dependency && old.record_id() == dependency->first) {
+                value = target.reference(dependency->second)
+                            ->try_get("payload", core::Key::none())
+                            .value();
+            }
+            if (settings_reference && old.record_id() == settings_reference->first) {
+                value = target.reference(settings_reference->second)
+                            ->try_get("offset", core::Key::none())
+                            .value();
+            }
+            target.set("payload", core::Key::none(), value);
         }
     };
     const auto runner = std::make_shared<Runner>();
     const std::string source = "class Increment:\n    pass\n";
-    engine::detail::MigrationFixtureAccess::store_conversion(
-        database, journal, fixture.concept_id,
-        {source, "Increment", runner->runtime_manifest(), core::migration_encoding::digest(source)});
+    const auto [migration_id, target_schema] =
+        engine::detail::MigrationFixtureAccess::store_conversion(
+            database, journal, fixture.concept_id,
+            {source, "Increment", runner->runtime_manifest(),
+             core::migration_encoding::digest(source)});
     root.set_migration_runner(runner);
     root.start_transaction();
     const auto attempt = root.transaction_info();
@@ -378,6 +407,22 @@ void live_migration_commits_exact_values_and_replays_without_a_runner() {
                 !root.transaction_info(),
             "committed conversion ran again or lost a subsequent target edit");
 
+    auto edited_overlay = root.create_handle(core::HandleMode::overlay);
+    auto removed_overlay = root.create_handle(core::HandleMode::overlay);
+    require(edited_overlay.get(fixture.instance, "payload") == integer(10) &&
+                !edited_overlay.transaction_info(),
+            "current parent receipt triggered an overlay conversion");
+    edited_overlay.start_transaction();
+    edited_overlay.set(fixture.instance, "payload", core::Key::none(), integer(99));
+    edited_overlay.commit();
+    removed_overlay.start_transaction();
+    removed_overlay.remove(fixture.instance, "payload");
+    removed_overlay.commit();
+    require(edited_overlay.get(fixture.instance, "payload") == integer(99) &&
+                !removed_overlay.try_get(fixture.instance, "payload") && runner->calls == 4 &&
+                !edited_overlay.transaction_info() && !removed_overlay.transaction_info(),
+            "a current overlay edit was mistaken for old conversion input");
+
     auto recovered = engine::replay_changes(
         typename Database::ReplayReceiver(Database(database_id, {})), journal.snapshot());
     auto recovered_storage = recovered.open(base::CountingUuidSource{});
@@ -392,6 +437,90 @@ void live_migration_commits_exact_values_and_replays_without_a_runner() {
                               [&] { (void)recovered_root.get(peer, "payload"); });
     require(!recovered_root.transaction_info(),
             "unapplied replay opened a writer while the runner was missing");
+
+    const auto recovered_overlays = recovered_root.children();
+    require(recovered_overlays.size() == 2 &&
+                recovered_overlays[0].get(fixture.instance, "payload") == integer(99) &&
+                !recovered_overlays[1].try_get(fixture.instance, "payload") &&
+                !recovered_overlays[0].transaction_info() &&
+                !recovered_overlays[1].transaction_info(),
+            "overlay replay lost an ordinary current edit or tombstone");
+
+    runner->dependency = std::pair{dependent, peer};
+    root.start_transaction();
+    auto frozen = root.instances_of(fixture.concept_id);
+    const auto accepted_value = root.get(peer, "payload");
+    bool saw_dependent = false;
+    while (auto next = frozen.next()) {
+        if (next->instance_uuid() == dependent) {
+            saw_dependent = true;
+        }
+    }
+    require(saw_dependent && root.get(dependent, "payload") == accepted_value && runner->calls == 6,
+            "cursor did not reuse the accepted conversion exactly once");
+    namespace migration = engine::migration;
+    const auto receipt = root.try_get_store(migration::applied_store_property,
+                                            migration::receipt_key(dependent, target_schema));
+    require(receipt && receipt->as_reference(), "dependent conversion omitted its receipt");
+    const auto reads = migration::metadata_detail::evidence(
+        root.get(*receipt->as_reference(), "read_set").as_string());
+    const auto definition = root.property_definition(fixture.concept_id, "payload");
+    require(definition.has_value(), "payload definition was lost");
+    const auto producer = migration::array({"\"step\"", migration::encoded_uuid(migration_id)});
+    const auto expected = migration::encoding::digest(migration::encoding::read(
+        "slot", migration::array({migration::encoding::definition(*definition),
+                                   migration::encoding::value(accepted_value), producer})));
+    require(std::ranges::any_of(reads, [&](const auto &row) {
+                return row.record == peer && row.property == "payload" && row.kind == "slot" &&
+                       row.side == "target" && row.digest == expected;
+            }),
+            "accepted projection lost the actual migration step in its read digest");
+    root.rollback();
+
+    runner->settings_reference = std::pair{peer, settings};
+    root.start_transaction();
+    auto stale = root.instances_of(dependent_concept);
+    root.set(settings, "offset", core::Key::none(), integer(50));
+    require(root.get(dependent, "payload") == integer(50),
+            "accepted result did not read the changed indirect dependency");
+    refuses<core::StateError>(core::StateFault::migration_capture_changed,
+                              [&] { (void)stale.next(); });
+    require(root.get(dependent, "payload") == integer(50),
+            "a stale query replaced a newer accepted conversion");
+    root.rollback();
+
+    root.start_transaction();
+    auto compatible = root.instances_of(dependent_concept);
+    root.set_store("unrelated", core::Key::none(), integer(20));
+    require(root.get(peer, "payload") == integer(1) &&
+                root.get(dependent, "payload") == integer(1),
+            "the current read did not preserve an accepted dependency");
+    const auto calls_after_conversion = runner->calls;
+    const auto converted = compatible.next();
+    require(converted && converted->instance_uuid() == dependent &&
+                runner->calls == calls_after_conversion,
+            "unrelated edits or internal patches invalidated an applicable capture");
+    root.rollback();
+
+    auto idle_capture = root.instances_of(dependent_concept);
+    root.start_transaction();
+    root.set_store("unrelated", core::Key::none(), integer(30));
+    const auto owner = root.transaction_info();
+    const auto attached = idle_capture.next();
+    const auto after = root.transaction_info();
+    require(attached && attached->instance_uuid() == dependent && owner && after &&
+                owner->attempt == after->attempt && owner->origin == after->origin &&
+                owner->base == after->base && owner->logical_revision == after->logical_revision,
+            "idle capture did not reuse a same-base caller attempt");
+    root.rollback();
+
+    auto obsolete = root.instances_of(dependent_concept);
+    root.start_transaction();
+    root.set_store("unrelated", core::Key::none(), integer(40));
+    root.commit();
+    refuses<core::StateError>(core::StateFault::migration_capture_changed,
+                              [&] { (void)obsolete.next(); });
+    require(!root.transaction_info(), "obsolete capture opened a writer at a different base");
 }
 
 // Keeps each unit's storage so a test can read the rows the database wrote.

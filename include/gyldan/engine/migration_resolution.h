@@ -87,22 +87,80 @@ ModelView<Storage> receiving_source(const ModelView<Storage> &frontier,
 
 template <class View>
 bool affects_local_record(const View &view, Uuid actual, Uuid record,
-                          const std::vector<DetachedStep> &steps) {
-    for (const auto &step : steps) {
-        const auto has_local = [&](const MigrationSchemaSnapshot &snapshot,
-                                   const std::vector<Uuid> &selected) {
-            const auto *definition = descriptor(snapshot.graph, actual);
-            return definition && std::ranges::any_of(definition->properties, [&](const auto &p) {
-                return (selected.empty() || std::ranges::binary_search(selected, p.definition)) &&
-                       view.has_own_slots(record, p.name);
-            });
-        };
-        if (has_local(step.source, step.input_definitions) ||
-            has_local(step.target, step.output_definitions)) {
-            return true;
+                          const DetachedStep &step) {
+    const auto has_local = [&](const MigrationSchemaSnapshot &snapshot,
+                               const std::vector<Uuid> &selected) {
+        const auto *definition = descriptor(snapshot.graph, actual);
+        return definition && std::ranges::any_of(definition->properties, [&](const auto &p) {
+            return (selected.empty() || std::ranges::binary_search(selected, p.definition)) &&
+                   view.has_own_slots(record, p.name);
+        });
+    };
+    return has_local(step.source, step.input_definitions) ||
+           has_local(step.target, step.output_definitions);
+}
+
+template <class Storage>
+bool has_local_source(const ModelView<Storage> &layer, Uuid actual, Uuid record,
+                      const StoredTransition &transition) {
+    const auto &receiver = layer.layers().front();
+    const auto step = receiving_step(transition, receiver.handle);
+    if (const auto *binding = binding_for(transition, receiver.handle)) {
+        return affects_local_record(pinned_version(layer, binding->source_version), actual,
+                                    record, step);
+    }
+    const auto birth = UnitMetadata<Storage>::require(receiver.storage).definition.creation_version;
+    // A layer born in the target epoch cannot have an old local assignment.
+    // For an older layer, current slots alone cannot prove their schema epoch.
+    if (birth.empty() || !version_contains(core::Version(birth), transition.target.anchor)) {
+        if (affects_local_record(layer, actual, record, step)) {
+            throw core::ValueError(core::ValueFault::migration_dependency_missing);
         }
     }
     return false;
+}
+
+template <class Storage>
+std::size_t applied_prefix(const ModelView<Storage> &view, Uuid actual, Uuid record,
+                           Uuid owner, const std::vector<StoredTransition> &stored,
+                           std::size_t limit) {
+    using View = ModelView<Storage>;
+    std::size_t first = 0;
+    auto inheritable = limit;
+    for (auto at = view.layers().begin(); at != view.layers().end(); ++at) {
+        const auto layer =
+            at == view.layers().begin()
+                ? view
+                : View(std::vector<typename View::Layer>(at, view.layers().end()),
+                       view.database_identity());
+        const auto frontier = layer.version();
+        while (inheritable > first &&
+               !version_contains(frontier, stored[inheritable - 1].target.anchor)) {
+            --inheritable;
+        }
+        for (auto size = inheritable; size > first; --size) {
+            const auto step = receiving_step(stored[size - 1], at->handle);
+            if (local_receipt(layer, record, step.target.id)) {
+                first = size;
+                break;
+            }
+        }
+        if (at->handle == owner || first == inheritable) {
+            break;
+        }
+        // A receipt farther up can only prove the prefix for which each
+        // intervening layer had no relevant local state at its own cutover.
+        for (auto index = first; index < inheritable; ++index) {
+            if (has_local_source(layer, actual, record, stored[index])) {
+                inheritable = index;
+                break;
+            }
+        }
+        if (first == inheritable) {
+            break;
+        }
+    }
+    return first;
 }
 
 template <class Storage>
@@ -165,34 +223,7 @@ DetachedPath<ModelView<Storage>> resolve_stored_path(const ModelView<Storage> &v
         steps.erase(steps.begin() + static_cast<std::ptrdiff_t>(*exact_end), steps.end());
     }
 
-    std::size_t first = 0;
-    for (std::size_t size = steps.size(); size != 0; --size) {
-        if (local_receipt(view, record, steps[size - 1].target.id)) {
-            first = size;
-            break;
-        }
-    }
-    if (!first && owner != receiver) {
-        for (auto at = view.layers().begin(); at != view.layers().end(); ++at) {
-            const auto index = static_cast<std::size_t>(at - view.layers().begin());
-            const auto inherited = index == 0
-                                       ? view
-                                       : View(std::vector<typename View::Layer>(at, view.layers().end()),
-                                              view.database_identity());
-            if (index != 0) {
-                for (std::size_t size = steps.size(); size != 0; --size) {
-                    const auto previous = receiving_step(stored[size - 1], at->handle);
-                    if (local_receipt(inherited, record, previous.target.id)) {
-                        first = size;
-                        break;
-                    }
-                }
-            }
-            if (first || affects_local_record(inherited, actual, record, steps)) {
-                break;
-            }
-        }
-    }
+    auto first = applied_prefix(view, actual, record, owner, stored, steps.size());
     if (first == steps.size()) {
         return {earlier_end.value_or(view), {}, {}};
     }
