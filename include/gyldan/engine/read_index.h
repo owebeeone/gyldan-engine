@@ -409,6 +409,12 @@ class LayerIndex {
     LayerIndex(core::Uuid handle, std::shared_ptr<detail::Shared> shared)
         : handle_(handle), shared_(std::move(shared)) {}
 
+    // What this index shares with the others of its database owner. It lives
+    // as long as this index does.
+    detail::Shared &shared() const noexcept {
+        return *shared_;
+    }
+
     // The entry `at` selects, as the layer's storage holds it at `change`,
     // read through `fetch` on first use. Empty when this layer must read its
     // storage directly for this call.
@@ -721,8 +727,9 @@ class Stamp {
         return claim_;
     }
 
-    const std::shared_ptr<detail::Shared> &shared() const noexcept {
-        return shared_;
+    // Null without a stamp. Valid for as long as the stamp is held.
+    detail::Shared *shared() const noexcept {
+        return index_ ? &index_->shared() : nullptr;
     }
 
     bool present() const noexcept {
@@ -732,13 +739,11 @@ class Stamp {
   private:
     friend class ReadIndex;
 
-    Stamp(std::shared_ptr<LayerIndex> index, std::shared_ptr<detail::Shared> shared, Claim claim,
-          core::Uuid handle, core::ChangeNumber change)
-        : index_(std::move(index)), shared_(std::move(shared)), claim_(claim), handle_(handle),
-          change_(change) {}
+    Stamp(std::shared_ptr<LayerIndex> index, Claim claim, core::Uuid handle,
+          core::ChangeNumber change)
+        : index_(std::move(index)), claim_(claim), handle_(handle), change_(change) {}
 
     std::shared_ptr<LayerIndex> index_;
-    std::shared_ptr<detail::Shared> shared_;
     Claim claim_{Lineage::first(), FirstChange::omitted};
     core::Uuid handle_{};
     core::ChangeNumber change_ = core::ChangeNumber::before_first();
@@ -768,8 +773,7 @@ class ReadIndex {
         if (!record.index) {
             record.index = std::make_shared<LayerIndex>(handle, shared_);
         }
-        return Stamp(record.index, shared_, {record.lineage.current(), first_change}, handle,
-                     change);
+        return Stamp(record.index, {record.lineage.current(), first_change}, handle, change);
     }
 
     Lineage lineage(const core::Uuid &handle) {

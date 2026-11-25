@@ -656,7 +656,9 @@ void concurrent_readers_and_a_writer() {
 }
 } // namespace
 
-int main() {
+// With an argument, only the cases whose name contains it are run.
+int main(int count, char **arguments) {
+    const std::string only = count > 1 ? arguments[1] : "";
     const std::vector<std::pair<const char *, void (*)()>> cases{
         {"ordinary commits and older versions", ordinary_commits_and_older_versions},
         {"root bootstrap in both orders", root_bootstrap_in_both_orders},
@@ -669,6 +671,9 @@ int main() {
         {"concurrent readers and a writer", concurrent_readers_and_a_writer},
     };
     for (const auto &[name, run] : cases) {
+        if (std::string(name).find(only) == std::string::npos) {
+            continue;
+        }
         try {
             run();
         } catch (const std::exception &error) {

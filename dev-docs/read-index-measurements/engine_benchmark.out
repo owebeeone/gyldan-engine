@@ -1,0 +1,14 @@
+concepts 70, instances per concept 36, layers 3
+direct   first 21796.3 ms, repeated 21582.4 ms
+indexed  first 728.573 ms, repeated 23.3911 ms
+equality queries, repeated: 490 queries matching 2520 instances
+direct   18.4247 ms per query
+indexed  0.0496097 ms per query
+concepts 4, instances per concept 2000, layers 3
+direct   first 64034 ms, repeated 64168.7 ms
+indexed  first 2011.15 ms, repeated 71.5135 ms
+equality queries, repeated: 28 queries matching 8000 instances
+direct   836.29 ms per query
+indexed  2.09266 ms per query
+
+[exited with code 0]

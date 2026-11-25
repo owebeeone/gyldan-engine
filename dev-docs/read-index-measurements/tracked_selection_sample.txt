@@ -1,0 +1,19 @@
+Samples (1 ms each, about 4 s) in which each function was on the stack of the thread
+evaluating a tracked selection in a loop. Template arguments removed.
+
+  3044  gyldan::core::graph::evaluate_tracked
+  3043  gyldan::core::graph::detail::run
+  2145  gyldan::core::graph::detail::Evaluation::changes
+  2145  gyldan::engine::core_history_detail::Provider::previous
+  2145  gyldan::engine::core_history_detail::Provider::load_older
+  2144  gyldan::engine::HistoryCursor::next
+  2144  gyldan::engine::DatabaseHistoryReader::Capture::with_history(gyldan::core::LayerChange const&, auto const&, auto&&) const
+  2137  gyldan::engine::UnitMetadata::history_metadata
+   895  gyldan::engine::BasicDatabase::Session::Handle::instance_history(gyldan::base::Uuid const&) const
+   895  gyldan::engine::make_core_history_cursor
+   772  gyldan::engine::UnitMetadata::Decoder::history
+   652  gyldan::engine::UnitMetadata::Decoder::entry
+   589  gyldan::engine::UnitStorage::View::get(std::span) const
+   486  gyldan::engine::UnitMetadata::Decoder::resolve_name
+   485  gyldan::engine::UnitMetadata::Decoder::resolve_uuid
+   485  gyldan::engine::ModelLayout::uuid

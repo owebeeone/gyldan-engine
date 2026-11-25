@@ -16,6 +16,112 @@ is not required (owner, 26 November 2026).
 This plan authorises no work by itself. Each phase, phase 0 included, starts
 on the owner's go-ahead.
 
+## Implementation status
+
+26 November 2026. The owner gave the go-ahead for every phase, asked for the
+index to be a build flag that is on by default, and asked for a commit per
+step. Phases 0 to 5 are implemented in `gyldan-engine` and committed. This
+section records what was built, what differs from the plan below, and the
+phase 6 answers. The plan's tables are kept as written.
+
+### What differs from the plan
+
+| Plan | As built | Why |
+|---|---|---|
+| A switch that is off by default, with a process-wide override, and step 5.6 to turn it on | The build flag `GYLDAN_ENGINE_READ_INDEX`, on by default. With it off the engine is built without the index. A per-database switch remains for tests and benchmarks. | Owner's decision. |
+| An index owner passed into every place a view is constructed (step 1.2) | A stamp carries its layer's index. A view reaches the index through its layers' stamps, so no view construction changed. | A layer without a stamp then has no way to reach an index at all. |
+| A layer whose handle, change and storage are set only at construction | The layer stays an aggregate. A stamp attests one handle and change, and a layer altered afterwards no longer matches it and reads directly. | Same guarantee for a renamed change, without changing about five hundred uses of the layer's fields. The stamp does not attest the storage, which no code assigns. |
+| Fetches under the lock until step 5.1 | Fetches and history lookups run outside the lock from the first commit. | The restart generation rule was needed either way. |
+| Values evicted least recently used; one budget in bytes | Per layer, a count of kept values and a count of touch marks. Over the value bound, every kept value of the layer is shed and the marks stay. Over the mark bound, the layer restarts. Derived sets are counted per database and all forgotten at the bound. | Counting entries is exact and cheap; an entry's weight in bytes depends on the values read. |
+| No range includes change 0 (an early reading of the root rule) | Only a root layer excludes change 0. A child's first change is an ordinary commit. | The viewer's child handles sit at change 0 and were left unindexed until this was corrected. |
+| Step 1.3 exposes the switch and counters through `gyldan-shared-py` | **Not done.** | The Shared assembly builds its engine privately, so the binding cannot reach the index without a change in `gyldan-shared`, which is reference-only here. It needs the owner's go-ahead. The index works from Python without it. |
+
+### Proposed defaults for the bound (step 5.3)
+
+For the owner to confirm. Per layer index: 2^20 kept values and 2^22 touch
+marks. Per database: 256 derived sets. The unit is entries, not bytes. The gap
+above which a layer restarts instead of catching up is 4096 changes.
+
+### Tests
+
+- `tests/read_index_entry_test.cpp`: the versioned entry.
+- `tests/read_index_layer_test.cpp`: lineage and stamps, the absorbed range,
+  every restart rule, a reader paused between fetch and store across a
+  restart, lists fetched across a restart, an absorber that meets a newer
+  lineage, the bounds, and schema positions.
+- `tests/read_index_test.cpp`: an indexed and a direct database fed the same
+  transactions and compared after each one: ordinary commits, older versions,
+  root bootstrap in both orders, overlay and copy-on-write children, schema
+  changes, retained snapshots, open transactions, a second and a third
+  database owner over the same storage, and readers on fixed views under a
+  writer.
+- `tests/read_index_benchmark.cpp`: step 0.1, also run as a test that
+  requires every layer of a captured view to be served.
+- The existing Engine suite (47 tests) and the `gyldan-shared` suite (62
+  tests) pass with the index on. The concurrent case and the rule tests are
+  clean under the thread sanitizer.
+
+Removing each kind of touch mark in turn, and misclassifying a schema change,
+each made the differential test fail.
+
+**Not tested as the plan describes:**
+
+- No test forces a non-incremental re-hydration of a database, with or
+  without a different row. That needs a storage double the engine tests do not
+  have. The lineage rule is tested at the index level with a scripted history.
+- No test pauses a catch-up replay inside a re-hydration. The rule that only
+  the receiver's thread stamps while rebuilding is implemented and untested.
+- `receiving_source`, `pinned_version` and the suffix constructions are not
+  tested per layer. They are exercised by the migration suites with the index
+  on, and a differential failure there would show as a failing suite.
+- A real second process, read-only opens with a concurrent writer, and fork.
+  Two owners over one storage in one process stand in for the first.
+
+### Measurements
+
+Outputs are in [read-index-measurements](read-index-measurements).
+
+| Workload | Index off | Index on, first | Index on, repeated |
+|---|---|---|---|
+| Engine benchmark: 70 concepts, 36 instances each, 3 layers | 21.8 s | 0.73 s | 23 ms |
+| Engine benchmark: 4 concepts, 2000 instances each | 64.0 s | 2.0 s | 72 ms |
+| Viewer: 24 reads on 3 handles, real binding | 48.8 s | 1.42 s | 0.97 to 1.19 s |
+| Viewer: live queries | 498 ms | 15 ms | 9 ms |
+| Viewer: Concepts watch | 706 ms | 26 ms | not measured |
+| Viewer: tracked selection, first evaluation | 162 ms | 157 ms | 163 ms |
+
+The viewer replies were compared between the two builds for the two read
+passes made before any write: 24 of 24 identical in each.
+
+### Phase 6 answers
+
+- **6.1 Tracked selections.** The index does not help, and a sample shows why
+  ([tracked_selection_sample.txt](read-index-measurements/tracked_selection_sample.txt)).
+  All of the time is in `Evaluation::changes`, which walks each record's
+  instance history. About 70% is `UnitMetadata::history_metadata`, decoding
+  each change's stored lists again for every record, and the rest is building
+  the history cursor. It makes no model read the index could serve.
+  Proposal, not implemented: keep each hydrated publication's decoded lists
+  once per process, or answer "which changes touched this instance" from the
+  instance's touch marks where the layer index has absorbed them. Either is a
+  change to the history reader and needs its own go-ahead. The proposal also
+  settles whether the history lookup should return a stamp: it should not
+  need to.
+- **6.2 Equality queries at volume.** With 2000 instances per concept an
+  equality query that tests every instance takes 2.1 ms indexed, about one
+  microsecond per candidate, against 836 ms direct. A value index is not
+  needed at this volume.
+- **6.3 Older versions.** Not extended. A version below a layer's range reads
+  directly and is correct. The viewer workload reads no version below its
+  range, so nothing shows a need.
+- **6.4 Binding-level result cache.** Not kept. The probe's binding cache
+  reached about 0.8 s on the same reads, and the engine index alone now
+  reaches 0.97 to 1.19 s with none of its invalidation rules.
+- **6.5 Viewer re-measured.** In the table above.
+
+What remains of the viewer's read time is the worker's repeated calls, as the
+plan says under "Not in this plan".
+
 ## Scope
 
 The same list appears in the design.

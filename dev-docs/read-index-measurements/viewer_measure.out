@@ -1,0 +1,32 @@
+[on] A first load                                   1417 ms
+[on] A repeat                                        972 ms
+[on] A after task.create (mounted)                  1136 ms
+[on] A after task.update                            1018 ms
+[on] A after document.update                        1192 ms
+[on] A after folder.create + folder.move            1110 ms
+[on] A after task.create on the workstream          1157 ms
+[on] A repeat after transactions                    1178 ms
+[on] B live queries, first run                      15.3 ms rows=31
+[on] B live queries, rerun                           8.7 ms rows=31
+[on] B live queries, after task.note                20.8 ms rows=31
+[on] B live queries, after task.create              23.2 ms rows=32
+[on] C evaluate_tracked, first                       157.1 ms records=12
+[on] C evaluate_tracked, same version                163.4 ms
+[on] C Concepts watch snapshot                        25.9 ms no snapshot method
+[off] A first load                                  48755 ms
+[off] A repeat                                      48785 ms
+[off] A after task.create (mounted)                 47391 ms
+[off] A after task.update                           46447 ms
+[off] A after document.update                       47603 ms
+[off] A after folder.create + folder.move           48185 ms
+[off] A after task.create on the workstream         49279 ms
+[off] A repeat after transactions                   49309 ms
+[off] B live queries, first run                     498.0 ms rows=31
+[off] B live queries, rerun                         105.9 ms rows=31
+[off] B live queries, after task.note               513.0 ms rows=31
+[off] B live queries, after task.create             521.1 ms rows=32
+[off] C evaluate_tracked, first                       162.5 ms records=12
+[off] C evaluate_tracked, same version                163.5 ms
+[off] C Concepts watch snapshot                       706.2 ms no snapshot method
+first load replies 24 identical 24
+repeat replies 24 identical 24

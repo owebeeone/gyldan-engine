@@ -230,12 +230,14 @@ default is the safe one: a layer with no stamp is never indexed.
   carries none. That includes a layer whose storage was opened apart from the
   hydrated unit and may be ahead of it (`migration_resolution.h:24-44`;
   `database.h:2003-2010`, `2080-2088`).
-- **Copies.** Copying a layer copies its stamp. A layer's handle, change and
-  storage are set only when it is constructed, and a stamp is given only
-  through the constructor the stamping sites use. Renaming a layer's change
-  goes through one helper that returns an unstamped layer, and
-  `prospective_publication` uses it (`model_view.h:253`). So a stamped layer
-  cannot be altered and keep its stamp.
+- **Copies.** Copying a layer copies its stamp. A stamp attests one handle
+  and one change, and only the database owner's read index can make one. A
+  layer whose handle or change is altered afterwards no longer matches its
+  stamp and reads directly, so a stamped layer cannot be renamed and keep its
+  entitlement. Renaming a layer's change goes through one helper that returns
+  an unstamped layer, and `prospective_publication` uses it. As implemented
+  the layer stays an aggregate; the stamp does not attest the storage, which
+  no code assigns.
 - **Stored ancestor layers.** Hydration builds a checkpoint's ancestor layers
   and a unit's birth layers once and stores them (`database.h:274`, `304`),
   and later views copy them. They keep the stamp they were built with and are
@@ -501,13 +503,14 @@ storage study's decision D1, below.
 - **Keys.** Lookups must not allocate. Whether key building is a significant
   share of the remaining time was seen in a profile that was not retained;
   plan step 5.2 measures it.
-- **Control.** A switch, and counters for hits, fetches, absorbed changes,
-  restarts and bypasses. Hits and bypasses are also kept per layer, and
-  bypasses by reason. The switch is off by default until the plan's step
-  5.6, and until then it is for tests and benchmarks only. While off, the
-  index absorbs nothing and holds nothing; switching it off drops every
-  layer's entries. A process-wide override of the default exists so that an
-  existing suite can be run with the index on without being edited.
+- **Control.** A build flag, a switch, and counters for hits, fetches,
+  absorbed changes, restarts and bypasses. Hits, fetches and restarts are
+  also kept per layer, and bypasses by reason. The build flag
+  `GYLDAN_ENGINE_READ_INDEX` is on by default (owner, 26 November 2026). With
+  it off the engine is built without the index: no layer is stamped and every
+  read takes the direct path. With it on, each open database's index is on,
+  and a test or benchmark may switch one database's index off and on.
+  Switching it off drops every layer's entries and every derived set.
 
 ## Assemblies and processes
 
@@ -626,6 +629,14 @@ of an already-validated published file is outside the error contract.
   concurrent writer, and fork are simulated in Engine with a second database
   owner over the same storage where that is possible. Testing them in the
   Shared assembly needs a change outside this scope and its own go-ahead.
+
+## As implemented
+
+The index is implemented. What was built, where it differs from this design,
+the tests and the measurements are recorded in
+[READ_INDEX_IMPLEMENTATION_PLAN.md](READ_INDEX_IMPLEMENTATION_PLAN.md) under
+"Implementation status", and the publications whose lists the index does not
+trust in [READ_INDEX_PUBLICATIONS.md](READ_INDEX_PUBLICATIONS.md).
 
 ## Open questions
 

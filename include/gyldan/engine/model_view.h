@@ -599,20 +599,19 @@ template <class Storage> class ModelView {
         return direct();
     }
 
-    static std::shared_ptr<read_index::detail::Shared>
-    counters_of(const std::vector<Layer> &layers) {
+    static read_index::detail::Shared *counters_of(const std::vector<Layer> &layers) noexcept {
         for (const auto &layer : layers) {
-            if (layer.stamp.present()) {
-                return layer.stamp.shared();
+            if (auto *shared = layer.stamp.shared()) {
+                return shared;
             }
         }
-        return {};
+        return nullptr;
     }
 
     std::vector<Layer> layers_;
-    // The index counters of the first stamped layer, where a bypass by an
-    // unstamped layer of this view is counted.
-    std::shared_ptr<read_index::detail::Shared> counters_ = counters_of(layers_);
+    // What the first stamped layer's index shares with its database owner:
+    // the counters and the derived sets. The layer's stamp keeps it alive.
+    read_index::detail::Shared *counters_ = counters_of(layers_);
     core::DatabaseIdentity database_;
     std::shared_ptr<const PendingDelta> pending_;
     std::shared_ptr<const ModelView> staged_schema_;
