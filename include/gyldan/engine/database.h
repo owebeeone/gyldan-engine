@@ -4634,6 +4634,12 @@ template <class Factory> class BasicDatabase {
         return *state_->read_index;
     }
 
+    // The same index, for an assembly that hands it to a binding and may be
+    // asked about it after this object has been moved from.
+    std::shared_ptr<read_index::ReadIndex> read_index_owner() const noexcept {
+        return state_->read_index;
+    }
+
     core::Uuid uuid() const noexcept {
         return state_->logical;
     }

@@ -34,6 +34,27 @@ faults and replay, plus source rules, independent public-header compilation and
 source/installed consumers. Memory's presets additionally run Engine with Core
 provider conformance. GCI distributes these builds using private machine config.
 
+## Read index
+
+Engine keeps a read index in process memory for each open database. It
+remembers what reads of published state found, per handle, and the schema
+facts derived from them, so repeated reads do not return to storage. A commit
+adds to it and does not invalidate it. It is never stored, and a read answered
+from it returns what the same read of the store returns (ENG-48).
+
+The CMake option `GYLDAN_ENGINE_READ_INDEX` is `ON` by default. Configure with
+`-DGYLDAN_ENGINE_READ_INDEX=OFF` to build Engine, and everything that uses it,
+without the index. `BasicDatabase::read_index()` gives an open database's
+index: `set(Switch::off)` and `set(Switch::on)` for tests and benchmarks,
+`statistics()` for its counters, and `limits()` for its bounds.
+
+`tests/read_index_benchmark.cpp` times the same reads with the index on and
+off: run `gyldan_engine_read_index_benchmark` with no argument, or with
+`<concepts> <instances> <passes>`. See the
+[design](dev-docs/READ_INDEX_DESIGN.md), the
+[plan and implementation status](dev-docs/READ_INDEX_IMPLEMENTATION_PLAN.md)
+and [which publications the index trusts](dev-docs/READ_INDEX_PUBLICATIONS.md).
+
 Installed consumers use `find_package(gyldan-engine CONFIG REQUIRED)` and link
 `gyldan::engine`. Production use does not require GoogleTest or gyldan-testing.
 See [requirements](dev-docs/REQUIREMENTS.md), [design](dev-docs/DESIGN.md) and

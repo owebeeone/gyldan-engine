@@ -59,6 +59,11 @@ if(GYLDAN_ENGINE_INSTALL)
     set(package_dir ${CMAKE_INSTALL_DATADIR}/cmake/gyldan-engine)
     install(TARGETS gyldan_engine EXPORT gyldan-engine-targets)
     install(DIRECTORY include/ DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
+    if(NOT GYLDAN_ENGINE_READ_INDEX)
+        # An installed engine keeps the choice it was configured with.
+        install(FILES cmake/read-index-off/gyldan/engine/read_index_default.h
+            DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/gyldan/engine)
+    endif()
     install(EXPORT gyldan-engine-targets NAMESPACE gyldan:: DESTINATION ${package_dir})
     configure_package_config_file(cmake/gyldan-engine-config.cmake.in
         ${PROJECT_BINARY_DIR}/gyldan-engine-config.cmake INSTALL_DESTINATION ${package_dir})

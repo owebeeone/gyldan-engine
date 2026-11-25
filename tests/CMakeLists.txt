@@ -1,6 +1,12 @@
 gyldan_test_default_check()
-foreach(check journal history schema pending_trie value_codec merge query replay model_view transaction database database_history unit_metadata core_history migration migration_metadata migration_read
-        read_index_entry read_index read_index_layer)
+set(engine_checks journal history schema pending_trie value_codec merge query replay model_view
+    transaction database database_history unit_metadata core_history migration migration_metadata
+    migration_read read_index_entry)
+if(GYLDAN_ENGINE_READ_INDEX)
+    # These require the index to serve reads, so they exist only when it is built in.
+    list(APPEND engine_checks read_index read_index_layer)
+endif()
+foreach(check ${engine_checks})
     add_executable(gyldan_engine_${check}_test ${check}_test.cpp)
     target_link_libraries(gyldan_engine_${check}_test PRIVATE gyldan::engine)
     if(MSVC)
@@ -13,22 +19,26 @@ foreach(check journal history schema pending_trie value_codec merge query replay
 endforeach()
 find_package(Threads REQUIRED)
 target_link_libraries(gyldan_engine_database_test PRIVATE Threads::Threads)
-target_link_libraries(gyldan_engine_read_index_test PRIVATE Threads::Threads)
+if(GYLDAN_ENGINE_READ_INDEX)
+    target_link_libraries(gyldan_engine_read_index_test PRIVATE Threads::Threads)
+endif()
 add_test(NAME engine.commit_preparation COMMAND gyldan_engine_database_test commit-preparation)
 add_test(NAME engine.commit_schema COMMAND gyldan_engine_database_test commit-schema)
 add_test(NAME engine.property_definition COMMAND gyldan_engine_database_test property-definition)
 add_test(NAME engine.repeated_close COMMAND gyldan_engine_database_test repeated-close)
 add_test(NAME engine.registry_concurrency COMMAND gyldan_engine_database_test registry-concurrency)
-add_executable(gyldan_engine_read_index_benchmark read_index_benchmark.cpp)
-target_link_libraries(gyldan_engine_read_index_benchmark PRIVATE gyldan::engine)
-if(MSVC)
-    target_compile_options(gyldan_engine_read_index_benchmark PRIVATE /W4 /WX /permissive-
-        /Zc:__cplusplus /bigobj)
-else()
-    target_compile_options(gyldan_engine_read_index_benchmark PRIVATE -Wall -Wextra -Wpedantic
-        -Wconversion -Wsign-conversion -Werror)
+if(GYLDAN_ENGINE_READ_INDEX)
+    add_executable(gyldan_engine_read_index_benchmark read_index_benchmark.cpp)
+    target_link_libraries(gyldan_engine_read_index_benchmark PRIVATE gyldan::engine)
+    if(MSVC)
+        target_compile_options(gyldan_engine_read_index_benchmark PRIVATE /W4 /WX /permissive-
+            /Zc:__cplusplus /bigobj)
+    else()
+        target_compile_options(gyldan_engine_read_index_benchmark PRIVATE -Wall -Wextra -Wpedantic
+            -Wconversion -Wsign-conversion -Werror)
+    endif()
+    add_test(NAME engine.read_index_benchmark COMMAND gyldan_engine_read_index_benchmark check)
 endif()
-add_test(NAME engine.read_index_benchmark COMMAND gyldan_engine_read_index_benchmark check)
 add_subdirectory(composition)
 include("${PROJECT_SOURCE_DIR}/cmake/EngineTesting.cmake")
 gyldan_engine_register_package_checks()

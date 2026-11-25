@@ -34,7 +34,7 @@ phase 6 answers. The plan's tables are kept as written.
 | Fetches under the lock until step 5.1 | Fetches and history lookups run outside the lock from the first commit. | The restart generation rule was needed either way. |
 | Values evicted least recently used; one budget in bytes | Per layer, a count of kept values and a count of touch marks. Over the value bound, every kept value of the layer is shed and the marks stay. Over the mark bound, the layer restarts. Derived sets are counted per database and all forgotten at the bound. | Counting entries is exact and cheap; an entry's weight in bytes depends on the values read. |
 | No range includes change 0 (an early reading of the root rule) | Only a root layer excludes change 0. A child's first change is an ordinary commit. | The viewer's child handles sit at change 0 and were left unindexed until this was corrected. |
-| Step 1.3 exposes the switch and counters through `gyldan-shared-py` | **Not done.** | The Shared assembly builds its engine privately, so the binding cannot reach the index without a change in `gyldan-shared`, which is reference-only here. It needs the owner's go-ahead. The index works from Python without it. |
+| Step 1.3 exposes the switch and counters through `gyldan-shared-py` | Done, with a change in `gyldan-shared` as well: `Storage::read_index()`. In Python, `database.read_index_statistics()` and `database.set_read_index(bool)`. | The Shared assembly builds its engine privately, so the binding could not reach the index without it. The owner approved the `gyldan-shared` change on 26 November 2026. |
 
 ### Proposed defaults for the bound (step 5.3)
 
@@ -63,6 +63,10 @@ above which a layer restarts instead of catching up is 4096 changes.
 
 Removing each kind of touch mark in turn, and misclassifying a schema change,
 each made the differential test fail.
+
+The Python methods were exercised against a copy of the viewer catalog with
+the rebuilt binding. `tests/test_read_index.py` in `gyldan-shared-py` covers
+the same ground and was not run here, because that Python has no `pytest`.
 
 **Not tested as the plan describes:**
 
