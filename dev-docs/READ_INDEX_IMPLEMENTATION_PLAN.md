@@ -97,6 +97,16 @@ Outputs are in [read-index-measurements](read-index-measurements).
 The viewer replies were compared between the two builds for the two read
 passes made before any write: 24 of 24 identical in each.
 
+### Deferred until after alpha 4
+
+- **`if constexpr`.** The owner has a rule against it. The index's one use on
+  a build constant was removed: the build-selected header now decides whether
+  a stamp is issued. Two uses remain in `read_index_derived.h`, both
+  `if constexpr (requires { ... })` on a template parameter, the form the
+  engine already uses elsewhere. The owner decided on 26 November 2026 that
+  these, and the question of `if constexpr` generally, are addressed after
+  the alpha 4 release.
+
 ### Phase 6 answers
 
 - **6.1 Tracked selections.** The index does not help, and a sample shows why
