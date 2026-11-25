@@ -242,7 +242,8 @@ void validate_replayed_transaction(const MergePlan &plan, const Parent &parent) 
 namespace detail {
 template <class Child, class Parent> class Planner {
   public:
-    Planner(const Child &child, const Parent &parent) : child_(child), parent_(parent) {
+    Planner(const Child &child, const Parent &parent, bool inspect_equal = false)
+        : child_(child), parent_(parent), inspect_equal_(inspect_equal) {
         endpoints(child, parent);
     }
 
@@ -290,10 +291,11 @@ template <class Child, class Parent> class Planner {
             while (evaluated_slots != slots_.size()) {
                 const auto slot = slots_[evaluated_slots++];
                 auto value = child_.try_get(slot.instance, slot.property, slot.key);
-                const auto previous = contains(parent_, slot.instance)
+                const bool receiving_record = contains(parent_, slot.instance);
+                const auto previous = receiving_record
                                           ? parent_.try_get(slot.instance, slot.property, slot.key)
                                           : std::nullopt;
-                if (value == previous) {
+                if ((!value && !receiving_record) || (!inspect_equal_ && value == previous)) {
                     continue;
                 }
                 require_instance(slot.instance);
@@ -329,35 +331,46 @@ template <class Child, class Parent> class Planner {
         plan_.creates = std::move(ordered);
         std::ranges::sort(plan_.writes,
                           [](const auto &a, const auto &b) { return slot_less(a.slot, b.slot); });
-        validate(plan_, parent_);
         return std::move(plan_);
     }
 
   private:
     const Child &child_;
     const Parent &parent_;
+    bool inspect_equal_;
     std::vector<core::PropertyRef> slots_;
     MergePlan plan_;
 };
+template <class Child, class Parent>
+MergePlan collect(const Child &child, const Parent &parent,
+                  std::span<const core::PropertyRef> selection, bool all, bool inspect_equal) {
+    Planner planner(child, parent, inspect_equal);
+    if (all) {
+        for (const auto instance : child.own_creations()) {
+            planner.require_instance(instance);
+        }
+        child.for_each_own_slot([&](const core::PropertyRef &slot) { planner.select(slot); });
+    } else {
+        for (const auto &slot : selection) {
+            planner.select(slot);
+        }
+    }
+    return planner.finish();
+}
 } // namespace detail
 
 template <class Child, class Parent>
 MergePlan plan_selected(const Child &child, const Parent &parent,
                         std::span<const core::PropertyRef> selection) {
-    detail::Planner planner(child, parent);
-    for (const auto &slot : selection) {
-        planner.select(slot);
-    }
-    return planner.finish();
+    auto result = detail::collect(child, parent, selection, false, false);
+    validate(result, parent);
+    return result;
 }
 
 template <class Child, class Parent> MergePlan plan_all(const Child &child, const Parent &parent) {
-    detail::Planner planner(child, parent);
-    for (const auto instance : child.own_creations()) {
-        planner.require_instance(instance);
-    }
-    child.for_each_own_slot([&](const core::PropertyRef &slot) { planner.select(slot); });
-    return planner.finish();
+    auto result = detail::collect(child, parent, {}, true, false);
+    validate(result, parent);
+    return result;
 }
 } // namespace merge
 } // namespace gyldan::engine

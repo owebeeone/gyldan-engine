@@ -17,6 +17,7 @@
 #include <gyldan/base/uuid_source.h>
 #include <gyldan/core/storage.h>
 #include <gyldan/engine/merge.h>
+#include <gyldan/engine/migration_merge.h>
 #include <gyldan/engine/migration_publication.h>
 #include <gyldan/engine/migration_resolution.h>
 #include <gyldan/engine/query.h>
@@ -1340,6 +1341,8 @@ template <class Factory> class BasicDatabase {
 
         class Handle final : public core::HandleProvider<>,
                              public std::enable_shared_from_this<Handle> {
+            friend struct Session;
+
             struct MigrationRead {
                 std::recursive_mutex mutex;
                 View capture;
@@ -2173,8 +2176,9 @@ template <class Factory> class BasicDatabase {
                 }
             }
 
-            std::shared_ptr<const void> guard_direct_migration_tail(const Txn &txn) const {
-                const auto pending = txn.view();
+            std::shared_ptr<const void>
+            guard_direct_migration_tail(const View &committed, const View &pending,
+                                        std::span<const core::Uuid> held = {}) const {
                 const auto effects = migration::pending_schema_effects(pending);
                 if (effects.slots.empty()) {
                     return {};
@@ -2211,7 +2215,6 @@ template <class Factory> class BasicDatabase {
                     })) {
                     return {};
                 }
-                const auto &committed = txn.base_view();
                 migration::Prepared<View> initial(session_->database->identity);
                 capture_migration_views(initial, &committed, MigrationCapture::direct_probe);
                 if (std::ranges::none_of(initial.views, [](const auto &pin) {
@@ -2225,8 +2228,11 @@ template <class Factory> class BasicDatabase {
                 if (!migration::require_direct_tail(unit_->id, pending, initial.views, effects)) {
                     return {};
                 }
-                auto holds = session_->reserve_publication_units(
-                    publication_units(initial.views, committed));
+                auto units = publication_units(initial.views, committed);
+                std::erase_if(units, [&](const auto id) {
+                    return std::ranges::find(held, id) != held.end();
+                });
+                auto holds = session_->reserve_publication_units(units);
                 try {
                     require_publication_pins(initial, committed, MigrationCapture::direct_recheck);
                 } catch (const core::StateError &error) {
@@ -2641,7 +2647,7 @@ template <class Factory> class BasicDatabase {
                 writable();
                 attest_sealed_publication();
                 return session_->commit(unit_, endpoint_, [&](const Txn &txn) {
-                    return guard_direct_migration_tail(txn);
+                    return guard_direct_migration_tail(txn.base_view(), txn.view());
                 });
             }
 
@@ -3512,6 +3518,35 @@ template <class Factory> class BasicDatabase {
             }
         };
 
+        static std::vector<core::Uuid> merge_live_ancestors(const View &source,
+                                                            const View &destination) {
+            const auto child = source.layers().front().handle;
+            const auto parent = destination.layers().front().handle;
+            std::set<core::Uuid> units;
+            for (const auto *view : {&source, &destination}) {
+                for (const auto &layer : view->layers()) {
+                    if (layer.handle != child && layer.handle != parent) {
+                        units.insert(layer.handle);
+                    }
+                    if (UnitMetadata<Storage>::require(layer.storage).definition.mode ==
+                        core::HandleMode::cow) {
+                        break;
+                    }
+                }
+            }
+            return {units.begin(), units.end()};
+        }
+
+        static void require_merge_capture(const View &expected, const View &observed) {
+            const auto same_layer = [](const Layer &before, const Layer &after) {
+                return before.handle == after.handle && before.change == after.change &&
+                       before.storage.generation() == after.storage.generation();
+            };
+            if (!std::ranges::equal(expected.layers(), observed.layers(), same_layer)) {
+                throw core::StateError(core::StateFault::migration_capture_changed);
+            }
+        }
+
         core::ChangeNumber merge_unit(const std::shared_ptr<Unit> &child,
                                       const std::shared_ptr<Endpoint> &endpoint,
                                       std::span<const core::PropertyRef> selection, bool all) {
@@ -3549,12 +3584,64 @@ template <class Factory> class BasicDatabase {
                 }
             }
             const MergeReader from{source, child}, to{destination, parent};
-            const auto plan =
-                all ? merge::plan_all(from, to) : merge::plan_selected(from, to, selection);
+            MergePlan plan;
+            std::vector<StoreDelta> stores;
+            std::vector<core::Uuid> held{child->id, parent->id};
+            std::shared_ptr<const void> ancestor_writers;
+            std::shared_ptr<core::MigrationRunner> source_runner, parent_runner;
+            const bool migration_vocabulary = source.instance_origin(migration::migration_concept) ||
+                                              destination.instance_origin(migration::migration_concept);
+            if (migration_vocabulary) {
+                auto ancestors = merge_live_ancestors(source, destination);
+                ancestor_writers = reserve_publication_units(ancestors);
+                held.insert(held.end(), ancestors.begin(), ancestors.end());
+                require_merge_capture(source, database->capture(child));
+                require_merge_capture(destination, database->capture(parent));
+                {
+                    std::lock_guard lock(database->metadata);
+                    const auto receiving_endpoint = endpoints.find(parent->id);
+                    source_runner = endpoint->migration_runner;
+                    parent_runner = receiving_endpoint == endpoints.end()
+                                        ? source_runner
+                                        : receiving_endpoint->second->migration_runner;
+                }
+                auto effects = migration::prepare_migration_merge(
+                    source, destination, merge::detail::collect(from, to, selection, all, true),
+                    all, database->logical, child->label, parent->label, source_runner,
+                    parent_runner, [&] { return next(); }, selection);
+                plan = std::move(effects.plan);
+                stores = std::move(effects.stores);
+                merge::validate(plan, to);
+            } else {
+                plan = all ? merge::plan_all(from, to)
+                           : merge::plan_selected(from, to, selection);
+            }
             const auto before = destination.layers().front().change;
-            if (plan.empty()) {
+            if (plan.empty() && stores.empty()) {
                 writer->abort();
                 return before;
+            }
+            std::shared_ptr<const void> schema_writers;
+            if (std::ranges::any_of(plan.creates, [](const auto &item) {
+                    return item.concept_id == core::builtins::concept_id ||
+                           item.concept_id == core::builtins::property_id;
+                }) || std::ranges::any_of(plan.writes, [&](const auto &item) {
+                    const auto origin = source.instance_origin(item.slot.instance);
+                    return origin && (origin->first == core::builtins::concept_id ||
+                                      origin->first == core::builtins::property_id);
+                })) {
+                std::vector<InstanceDelta> instances;
+                std::vector<SlotDelta> slots;
+                for (const auto &creation : plan.creates) {
+                    instances.push_back({creation.instance, creation.concept_id});
+                }
+                for (const auto &write : plan.writes) {
+                    slots.push_back({write.slot, write.value});
+                }
+                const Handle receiving(this->shared_from_this(), parent);
+                schema_writers = receiving.guard_direct_migration_tail(
+                    destination, destination.prospective_publication(before, instances, slots, stores),
+                    held);
             }
             const auto change = before.next();
             LifecycleAttempt attempt(*this, parent->id, parent, change, false);
@@ -3577,6 +3664,11 @@ template <class Factory> class BasicDatabase {
                 for (const auto &write : plan.writes) {
                     records.push_back(write.value ? core::Records::set(write.slot, *write.value)
                                                   : core::Records::remove(write.slot));
+                    decisions.push_back({operation, core::ReplayEffect::effective});
+                    operation = operation.next();
+                }
+                for (const auto &write : stores) {
+                    records.push_back(core::Records::set_store(write.property, write.key, write.value));
                     decisions.push_back({operation, core::ReplayEffect::effective});
                     operation = operation.next();
                 }
@@ -3607,6 +3699,9 @@ template <class Factory> class BasicDatabase {
                     }
                     for (const auto &write : plan.writes) {
                         Layout::write(*writer, write.slot, write.value);
+                    }
+                    for (const auto &write : stores) {
+                        Layout::write_store(*writer, write.property, write.key, write.value);
                     }
                     Layout::publication(*writer, attempt_id, publication->prior);
                     record_metadata(*database, *writer, parent, *publication);
@@ -4158,6 +4253,12 @@ template <class Factory> class BasicDatabase {
                         validate_replayed_migrations(candidate);
                     } else {
                         merge::validate(plan, *candidate.base);
+                        if (std::ranges::any_of(candidate.stores, [](const auto &store) {
+                                return store.property != migration::applied_store_property;
+                            })) {
+                            inconsistent();
+                        }
+                        validate_replayed_migrations(candidate);
                     }
                 } catch (const core::ValueError &) {
                     inconsistent();

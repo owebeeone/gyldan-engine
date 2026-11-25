@@ -842,6 +842,127 @@ void bulk_migration_attaches_one_batch_and_preserves_the_caller() {
             "replay did not recover only the committed bulk values");
 }
 
+void migration_merge_converts_at_the_receiving_parent_only() {
+    using Database = engine::BasicDatabase<Factory>;
+    Database database(database_id, {});
+    engine::CaptureJournal journal;
+    auto storage = database.open(base::CountingUuidSource{}, journal);
+    auto root = storage->get_handle("main");
+    const auto fixture = populate(root);
+    root.start_transaction();
+    root.install_migrations();
+    root.set(fixture.instance, "payload", core::Key::none(), integer(125));
+    root.commit();
+
+    auto receiver = root.create_handle(core::HandleMode::cow);
+    auto child = receiver.create_handle(core::HandleMode::cow);
+    child.start_transaction();
+    child.set(fixture.instance, "payload", core::Key::none(), integer(245));
+    child.commit();
+    const auto child_view = child.version();
+    root.start_transaction();
+    root.set(fixture.instance, "payload", core::Key::none(), integer(401));
+    root.commit();
+    const auto root_view = root.version();
+
+    class Runner final : public core::MigrationRunner {
+      public:
+        std::string runtime_manifest() const override {
+            return R"({"cache_tag":"test","environment_digest":"0000000000000000000000000000000000000000000000000000000000000000","implementation":"cpython","modules":[],"python_version":"3.13","runner":"gyldan.python_migration.v1"})";
+        }
+
+        void invoke(const core::MigrationInvocation &, const core::MigrationRecordReader &old,
+                    core::MigrationRecordTarget &target) override {
+            const auto seconds = core::NumericCodec::to_external(
+                old.try_get("payload", core::Key::none())->as_integer());
+            target.set("minutes", core::Key::none(),
+                       core::Value::integer(core::NumericCodec::integer(seconds / 60)));
+            target.set("remainder", core::Key::none(),
+                       core::Value::integer(core::NumericCodec::integer(seconds % 60)));
+        }
+    };
+
+    auto runner = std::make_shared<Runner>();
+    receiver.set_migration_runner(runner);
+    const auto minutes = core::Uuid::parse("e0821af0-e7d2-4032-97b9-5d40f4018083");
+    const auto remainder = core::Uuid::parse("c1972ffe-6a5d-4615-8310-febe3b1fbc81");
+    const core::ConceptDescriptor target{
+        fixture.concept_id,
+        "Thing",
+        {},
+        {{minutes, "minutes", core::PropertyType::number, core::Required::optional},
+         {remainder, "remainder", core::PropertyType::number, core::Required::optional}}};
+    const std::string source = "class Split:\n    pass\n";
+    const auto prepared = receiver.prepare_schema_change(
+        {fixture.concept_id,
+         "split",
+         {target},
+         core::PythonMigrationScript{source, "Split", runner->runtime_manifest(),
+                                     core::migration_encoding::digest(source)},
+         {},
+         {fixture.definition},
+         {minutes, remainder},
+         core::ValidatorRetention::require_repair});
+    const auto approved = receiver.check_migrations(prepared, {});
+    require(approved.eligible(), "receiving split preflight did not approve the source graph");
+    receiver.start_transaction();
+    receiver.stage_schema_change(receiver.transaction_info()->attempt, prepared, approved);
+    receiver.commit();
+    const auto head = *receiver.get(fixture.concept_id, "migration_head").as_reference();
+    const auto schema = *receiver.get(head, "target_schema").as_reference();
+    const auto receipt = [&](core::Uuid id) {
+        return receiver.try_get_store(engine::migration::applied_store_property,
+                                      engine::migration::receipt_key(id, schema));
+    };
+    const std::vector<core::PropertyRef> old_field{
+        {fixture.instance, "payload", core::Key::none()}};
+    require(!receipt(fixture.instance), "read attached a conversion before the merge");
+    const auto before = receiver.version();
+    const auto merged = child.merge_to_parent(old_field);
+    require(merged == before.layers().front().change.next() &&
+                receiver.get(fixture.instance, "minutes") == integer(4) &&
+                receiver.get(fixture.instance, "remainder") == integer(5) &&
+                receipt(fixture.instance) && child.version() == child_view &&
+                child.get(fixture.instance, "payload") == integer(245),
+            "receiving merge did not atomically convert the child's captured old value");
+    const auto merged_view = receiver.version();
+    require(child.merge_to_parent(old_field) == merged && receiver.version() == merged_view,
+            "equal interpreted merge made a new receiving change");
+    const std::vector<core::PropertyRef> new_field{
+        {fixture.instance, "minutes", core::Key::none()}};
+    refuses<core::ValueError>(core::ValueFault::migration_dependency_missing,
+                              [&] { receiver.merge_to_parent(new_field); });
+    require(root.version() == root_view && root.get(fixture.instance, "payload") == integer(401) &&
+                receiver.version() == merged_view,
+            "refused second hop changed either committed view");
+
+    child.start_transaction();
+    const auto created = child.create_instance(fixture.concept_id, "",
+                                               {{"payload", core::Key::none(), integer(360)}});
+    child.commit();
+    child.merge_all_to_parent();
+    const auto created_receipt = receipt(created);
+    require(receiver.get(created, "minutes") == integer(6) &&
+                receiver.concept_of(created) == fixture.concept_id && created_receipt &&
+                receiver.get(*created_receipt->as_reference(), "kind") ==
+                    core::Value::string("created") &&
+                root.version() == root_view,
+            "merge-all did not create the same record in the receiving target epoch");
+
+    auto recovered = engine::replay_changes(
+        typename Database::ReplayReceiver(Database(database_id, {})), journal.snapshot());
+    auto reopened_storage = recovered.open(base::CountingUuidSource{});
+    auto reopened = reopened_storage->get_handle("main");
+    const auto recovered_receiver = reopened.children().front();
+    require(recovered_receiver.get(fixture.instance, "minutes") == integer(4) &&
+                recovered_receiver.get(created, "minutes") == integer(6) &&
+                recovered_receiver.try_get_store(engine::migration::applied_store_property,
+                                                 engine::migration::receipt_key(created, schema)) ==
+                    created_receipt &&
+                reopened.get(fixture.instance, "payload") == integer(401),
+            "merge replay did not recover the exact receiving values and receipt");
+}
+
 void live_migration_commits_exact_values_and_replays_without_a_runner() {
     using Database = engine::BasicDatabase<Factory>;
     Database database(database_id, {});
@@ -2774,6 +2895,10 @@ void failed_child_staging_publishes_no_definition_and_retry_keeps_the_ordinal() 
 
 int main(int argc, char **argv) {
     try {
+        if (argc == 2 && std::string_view(argv[1]) == "migration-merge") {
+            migration_merge_converts_at_the_receiving_parent_only();
+            return 0;
+        }
         if (argc == 2 && std::string_view(argv[1]) == "bulk-receipt-staging-fault") {
             receipt_staging_failure_keeps_the_session_retryable();
             return 0;
@@ -2808,6 +2933,7 @@ int main(int argc, char **argv) {
         ordinary_schema_commit_keeps_empty_concepts_on_one_valid_path();
         guarded_publication_uses_one_caller_attempt_and_replays();
         bulk_migration_attaches_one_batch_and_preserves_the_caller();
+        migration_merge_converts_at_the_receiving_parent_only();
         receipt_staging_failure_keeps_the_session_retryable();
         live_migration_commits_exact_values_and_replays_without_a_runner();
         live_and_replayed_publications_are_byte_identical_and_pool_free();
