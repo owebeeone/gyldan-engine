@@ -1,0 +1,35 @@
+== A. Worker reads (fixed views) after varied transactions; 24 reads on 3 handles
+first load (index empty)                     off=  43984ms index=  9470ms x  4.6 misses=2244  dropped=0    cleared=0 identical=True
+repeat                                       off=  43780ms index=   814ms x 53.8 misses=0     dropped=0    cleared=0 identical=True
+after task.create (mounted)                  off=  46308ms index=  2256ms x 20.5 misses=108   dropped=59   cleared=0 identical=True
+after task.update (title, instructions)      off=  46430ms index=  1110ms x 41.8 misses=44    dropped=36   cleared=0 identical=True
+after task.note                              off=  46711ms index=  1003ms x 46.6 misses=27    dropped=10   cleared=0 identical=True
+after task.transition completed              off=  47256ms index=  1183ms x 39.9 misses=50    dropped=37   cleared=0 identical=True
+after document.create (Design)               off=  47830ms index=  1577ms x 30.3 misses=47    dropped=17   cleared=0 identical=True
+after document.update                        off=  48008ms index=  1476ms x 32.5 misses=45    dropped=37   cleared=0 identical=True
+after folder.create + folder.move            off=  48878ms index=  1149ms x 42.5 misses=49    dropped=13   cleared=0 identical=True
+after task.create on the workstream          off=  50374ms index=  1441ms x 35.0 misses=35    dropped=18   cleared=0 identical=True
+after handle.create (overlay child)          off=  50444ms index=  1216ms x 41.5 misses=42    dropped=13   cleared=0 identical=True
+repeat                                       off=  50600ms index=  1012ms x 50.0 misses=0     dropped=0    cleared=0 identical=True
+
+== B. Queries rerun on the live handle (no fixed view), index level 'live'
+first run (index has no live entries)        off=  532.7ms index=  22.2ms x 24.0 rows=32 identical=True
+rerun, nothing changed                       off=  136.8ms index=   9.0ms x 15.3 rows=32 identical=True
+rerun after task.note                        off=  532.4ms index=  12.2ms x 43.5 rows=32 identical=True
+rerun after task.create (new row)            off=  609.9ms index=  36.5ms x 16.7 rows=33 identical=True
+rerun after document.update                  off=  564.2ms index=  58.8ms x  9.6 rows=33 identical=True
+rerun after a direct ORM transaction         off=  553.9ms index=  25.0ms x 22.2 rows=33 identical=True
+rerun, nothing changed                       off=  140.0ms index=  10.6ms x 13.3 rows=33 identical=True
+
+== C. Tracked graph selections and the Concepts watch (engine paths that bypass the index)
+evaluate_tracked (tasks + documents)           162.9ms records=12
+evaluate_tracked again, same version           158.1ms
+advance, nothing changed                         0.1ms
+advance after an unrelated commit                0.4ms added=0 updated=0 removed=0
+advance after a task rename                     19.9ms added=0 updated=1 removed=0
+advance after task.create                       19.9ms added=1 updated=0 removed=0
+Concepts watch [off  ] snapshot=  712.5ms rebuilt=  704.7ms advance after commit=  36.8ms changed=False concepts=67
+Concepts watch [index] snapshot=   23.5ms rebuilt=   14.6ms advance after commit=  15.7ms changed=False concepts=67
+stats: {'level': 0, 'hits': 121722, 'misses': 2698, 'advances': 55, 'dropped': 273, 'carried': 25394, 'cleared': 0, 'exact_stores': 0, 'stores': 8, 'entries': 2822}
+
+[exited with code 0]

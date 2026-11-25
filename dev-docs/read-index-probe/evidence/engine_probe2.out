@@ -1,0 +1,37 @@
+== A. Worker reads (fixed views) after varied transactions; 24 reads on 3 handles
+first load (index empty)                 off= 44463ms | engine=  1247ms x 35.6 same=True fetch=32004 hit=1282727 derived=64905/1215 scans=149  bypass=0 resets=0 unavail=0 | both=   861ms x 51.6 same=True
+repeat                                   off= 43600ms | engine=  1090ms x 40.0 same=True fetch=0     hit=1203352 derived=65438/0 scans=0    bypass=0 resets=0 unavail=0 | both=   802ms x 54.4 same=True
+after task.create (mounted)              off= 46298ms | engine=  1225ms x 37.8 same=True fetch=134   hit=1262501 derived=69609/1 scans=5    bypass=0 resets=0 unavail=0 | both=   875ms x 52.9 same=True
+after task.update (title, instructions)  off= 46258ms | engine=  1193ms x 38.8 same=True fetch=30    hit=1267421 derived=69906/0 scans=1    bypass=0 resets=0 unavail=0 | both=   873ms x 53.0 same=True
+after document.update                    off= 47933ms | engine=  1247ms x 38.4 same=True fetch=215   hit=1298152 derived=71392/2 scans=3    bypass=0 resets=0 unavail=0 | both=   992ms x 48.3 same=True
+after folder.create + folder.move        off= 49036ms | engine=  1330ms x 36.9 same=True fetch=77    hit=1314417 derived=72264/0 scans=2    bypass=0 resets=0 unavail=0 | both=   949ms x 51.7 same=True
+after task.create on the workstream      off= 50042ms | engine=  1346ms x 37.2 same=True fetch=29    hit=1335766 derived=73617/1 scans=3    bypass=0 resets=0 unavail=0 | both=   983ms x 50.9 same=True
+repeat                                   off= 50599ms | engine=  1354ms x 37.4 same=True fetch=411   hit=1355951 derived=74767/75 scans=4    bypass=0 resets=0 unavail=0 | both=  1017ms x 49.8 same=True
+
+== B. Queries rerun on the live handle (no fixed view), index level 'live'
+first run (index has no live entries)    off=  549.9ms | engine=  10.4ms x 52.9 same=True | both=   9.0ms x 61.1 same=True
+rerun, nothing changed                   off=  140.9ms | engine=   9.9ms x 14.2 same=True | both=   8.9ms x 15.9 same=True
+rerun after task.note                    off=  531.2ms | engine=  10.5ms x 50.5 same=True | both=   9.0ms x 59.0 same=True
+rerun after task.create (new row)        off=  554.6ms | engine=  10.7ms x 51.9 same=True | both=  15.2ms x 36.6 same=True
+rerun after document.update              off=  541.5ms | engine=  10.2ms x 52.9 same=True | both=   9.6ms x 56.4 same=True
+rerun after a direct ORM transaction     off=  549.3ms | engine=  10.3ms x 53.3 same=True | both=   9.8ms x 56.2 same=True
+rerun, nothing changed                   off=  136.6ms | engine=  10.4ms x 13.1 same=True | both=   9.2ms x 14.8 same=True
+
+== C. Tracked graph selections and the Concepts watch (engine paths that bypass the index)
+[off   ] evaluate_tracked (tasks + documents)           163.2ms records=12
+[off   ] evaluate_tracked again, same version           170.0ms
+[off   ] advance, nothing changed                         0.1ms
+[off   ] advance after an unrelated commit                0.4ms added=0 updated=0 removed=0
+[off   ] advance after a task rename                     20.4ms added=0 updated=1 removed=0
+[off   ] advance after task.create                       24.4ms added=1 updated=0 removed=0
+[engine] evaluate_tracked (tasks + documents)           159.3ms records=13
+[engine] evaluate_tracked again, same version           157.9ms
+[engine] advance, nothing changed                         0.1ms
+[engine] advance after an unrelated commit                0.1ms added=0 updated=0 removed=0
+[engine] advance after a task rename                      0.0ms added=0 updated=0 removed=0
+[engine] advance after task.create                       12.4ms added=1 updated=0 removed=0
+Concepts watch [off  ] snapshot=  694.4ms rebuilt=  694.7ms advance after commit=  36.9ms changed=False concepts=67
+Concepts watch [engine] snapshot=   22.7ms rebuilt=   22.5ms advance after commit=  13.0ms changed=False concepts=67
+Concepts watch [both ] snapshot=   14.9ms rebuilt=   14.6ms advance after commit=  12.6ms changed=False concepts=67
+engine stats: {'derived_hits': 593970, 'derived_misses': 1295, 'derived_states': 8, 'derived_unavailable': 0, 'slot_hits': 2185943, 'slot_fetches': 16419, 'instance_hits': 7775213, 'instance_fetches': 2203, 'keys_hits': 960315, 'keys_fetches': 14389, 'bypassed': 36, 'absorbed': 23, 'touches': 231, 'resets': 0, 'concept_scans': 49547, 'unindexed_views': 0}
+binding stats: {'level': 0, 'hits': 79884, 'misses': 2646, 'advances': 37, 'dropped': 217, 'carried': 17580, 'cleared': 0, 'exact_stores': 0, 'stores': 8, 'entries': 2822}

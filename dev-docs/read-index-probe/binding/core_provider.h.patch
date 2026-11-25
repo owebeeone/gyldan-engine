@@ -1,0 +1,315 @@
+--- a/native/core_provider.h
++++ b/native/core_provider.h
+@@ -357,7 +357,9 @@
+     return false;
+ }
+ 
+-CoreMetadata core_describe(const c::Handle &handle, const c::Uuid &instance) {
++#include "read_index_probe.h"
++
++CoreMetadata core_describe_direct(const c::Handle &handle, const c::Uuid &instance) {
+     // The caller supplies one captured snapshot. Describe its known UUID directly;
+     // an all-instances cursor would enumerate the whole concept on every lookup.
+     const auto concept_id = handle.concept_of(instance);
+@@ -871,7 +873,28 @@
+         }
+         if (op == "find_concept") {
+             const auto name = text(0);
+-            const auto found = model_run(*owner, [&] { return handle().try_find_concept(name); });
++            const auto found = model_run(*owner, [&]() -> std::optional<c::Uuid> {
++                if (probe_level() < 2) {
++                    return handle().try_find_concept(name);
++                }
++                const std::lock_guard held(probe_state().mutex);
++                auto *store = probe_store(handle(), handle().view_identity(),
++                                          probe_eligible(handle()));
++                if (!store) {
++                    return handle().try_find_concept(name);
++                }
++                const auto kept = store->concept_names.find(name);
++                if (kept != store->concept_names.end()) {
++                    ++probe_state().hits;
++                    return kept->second;
++                }
++                ++probe_state().misses;
++                const auto direct = handle().try_find_concept(name);
++                if (direct) {
++                    store->concept_names.emplace(name, *direct);
++                }
++                return direct;
++            });
+             return found ? model_text(found->text()) : Py_NewRef(Py_None);
+         }
+         if (op == "concept_of" || op == "concept_name") {
+@@ -1038,6 +1061,111 @@
+             model_run(*owner, [&] { handle().set_store(property, key, value); });
+             Py_RETURN_NONE;
+         }
++        if (op == "probe_stats") {
++            return probe_stats();
++        }
++        if (op == "engine_index") {
++            gyldan::engine::probe::enabled() = static_cast<int>(PyLong_AsLong(item(0)));
++            Py_RETURN_NONE;
++        }
++        if (op == "engine_stats") {
++            auto &count = gyldan::engine::probe::counters();
++            const auto value = [](const std::atomic<std::uint64_t> &item) {
++                return static_cast<unsigned long long>(item.load());
++            };
++            return Py_BuildValue(
++                "{s:K,s:K,s:K,s:K,s:K,s:K,s:K,s:K,s:K,s:K,s:K,s:K,s:K,s:K,s:K,s:K}", "derived_hits",
++                value(gyldan::engine::probe::derived_counters().hits), "derived_misses",
++                value(gyldan::engine::probe::derived_counters().misses), "derived_states",
++                value(gyldan::engine::probe::derived_counters().states), "derived_unavailable",
++                value(gyldan::engine::probe::derived_counters().unavailable), "slot_hits",
++                value(count.slot_hits), "slot_fetches", value(count.slot_fetches),
++                "instance_hits", value(count.instance_hits), "instance_fetches",
++                value(count.instance_fetches), "keys_hits", value(count.keys_hits),
++                "keys_fetches", value(count.keys_fetches), "bypassed", value(count.bypassed),
++                "absorbed", value(count.absorbed), "touches", value(count.touches), "resets",
++                value(count.resets), "concept_scans", value(count.concept_scans),
++                "unindexed_views", value(count.unindexed_views));
++        }
++        if (op == "probe_level") {
++            probe_level_setting() = static_cast<int>(PyLong_AsLong(item(0)));
++            Py_RETURN_NONE;
++        }
++        if (probe_level() > 1 && (op == "instances_of" || op == "find")) {
++            const auto concept_id = id(0);
++            std::string key = concept_id.text() + "|";
++            if (op == "find") {
++                PyOwner shown(PyObject_Repr(item(1)));
++                if (!shown.get()) {
++                    throw PythonFailure{};
++                }
++                key += model_text(shown.get());
++            } else {
++                key += "*";
++            }
++            struct Lookup {
++                ProbeStore *store;
++                c::ViewIdentity identity;
++                std::shared_ptr<const ProbeQuery> found;
++            };
++            const auto lookup = model_run(*owner, [&]() -> std::optional<Lookup> {
++                const std::lock_guard held(probe_state().mutex);
++                const auto identity = handle().view_identity();
++                auto *store =
++                    probe_store(handle(), identity, probe_eligible(handle()));
++                if (!store) {
++                    return std::nullopt;
++                }
++                const auto found = store->queries.find(key);
++                return Lookup{store, identity,
++                              found == store->queries.end() ? nullptr : found->second};
++            });
++            if (lookup) {
++                if (lookup->found) {
++                    ++probe_state().hits;
++                    return probe_wrap_cursor(lookup->found->rows, lookup->identity);
++                }
++                ++probe_state().misses;
++                std::optional<c::Condition> condition;
++                if (op == "find") {
++                    condition.emplace(core_condition(item(1)));
++                }
++                auto cursor = std::make_shared<c::InstanceCursor>(
++                    run_callback_handle([&](const auto &pinned) {
++                        return condition ? pinned.find(concept_id, *condition)
++                                         : pinned.instances_of(concept_id);
++                    }));
++                auto rows = std::make_shared<std::vector<CoreMetadata>>();
++                bool plain = true;
++                for (;;) {
++                    const auto row = model_run_with_callbacks(
++                        *owner, [&] { return cursor; },
++                        [&](const auto &pinned) -> std::optional<CoreMetadata> {
++                            const auto next = pinned->next();
++                            return next ? std::optional(core_capture(*next)) : std::nullopt;
++                        });
++                    if (!row) {
++                        break;
++                    }
++                    plain = plain && row->matching == lookup->identity &&
++                            row->schema == lookup->identity;
++                    rows->push_back(*row);
++                }
++                {
++                    ReleasedGil released;
++                    cursor.reset();
++                }
++                if (!plain) {
++                    return probe_wrap_cursor(rows, std::nullopt);
++                }
++                model_run(*owner, [&] {
++                    const std::lock_guard held(probe_state().mutex);
++                    lookup->store->queries[key] =
++                        std::make_shared<const ProbeQuery>(ProbeQuery{concept_id, rows});
++                });
++                return probe_wrap_cursor(rows, lookup->identity);
++            }
++        }
+         if (op == "instances_of" || op == "find") {
+             const auto concept_id = id(0);
+             if (op == "instances_of") {
+@@ -1066,6 +1194,19 @@
+                 return g::advance(pinned, selection, parameters, state.tracked);
+             }));
+         }
++        if (op == "cursor_next" && PyCapsule_IsValid(item(0), probe_cursor_tag)) {
++            auto *cursor =
++                static_cast<ProbeCursor *>(PyCapsule_GetPointer(item(0), probe_cursor_tag));
++            if (cursor->next >= cursor->rows->size()) {
++                Py_RETURN_NONE;
++            }
++            auto row = (*cursor->rows)[cursor->next++];
++            if (cursor->identity) {
++                row.matching = *cursor->identity;
++                row.schema = *cursor->identity;
++            }
++            return core_metadata(row);
++        }
+         if (op == "cursor_next") {
+             auto *cursor =
+                 static_cast<CoreCursor *>(PyCapsule_GetPointer(item(0), core_cursor_tag));
+@@ -1093,8 +1234,35 @@
+         }
+         if (op == "read_record") {
+             const auto instance = id(0);
++            std::shared_ptr<const ModelRecord> kept;
++            ProbeStore *record_store = nullptr;
++            if (probe_level() > 1) {
++                model_run(*owner, [&] {
++                    const std::lock_guard held(probe_state().mutex);
++                    record_store = probe_store(handle(), handle().view_identity(),
++                                               probe_eligible(handle()));
++                    if (record_store) {
++                        const auto found = record_store->records.find(instance);
++                        if (found != record_store->records.end()) {
++                            kept = found->second;
++                        }
++                    }
++                });
++            }
++            if (kept) {
++                ++probe_state().hits;
++                return render_model_record(*kept,
++                                           [](const auto &value) { return core_value(value); });
++            }
+             const auto record = run_callback_handle(
+                 [&](const auto &pinned) { return read_model_record(pinned, instance); });
++            if (record_store) {
++                ++probe_state().misses;
++                model_run(*owner, [&] {
++                    const std::lock_guard held(probe_state().mutex);
++                    record_store->records[instance] = std::make_shared<const ModelRecord>(record);
++                });
++            }
+             return render_model_record(record, [](const auto &value) { return core_value(value); });
+         }
+         if (op == "describe_instance") {
+@@ -1106,10 +1274,30 @@
+         if (op == "schema") {
+             const auto concept_id = id(0);
+             const auto captured = model_run(*owner, [&] {
++                const std::lock_guard held(probe_state().mutex);
+                 const auto visible = c::detail::ReadCapture::from(handle());
++                const auto identity = visible.view_identity();
++                auto *store = probe_store(visible, identity,
++                                          probe_eligible(handle()));
++                if (store) {
++                    const auto found = store->schema.find(concept_id);
++                    if (found != store->schema.end() &&
++                        found->second->available == c::SchemaAvailability::available) {
++                        ++probe_state().hits;
++                        return std::pair{identity.version, found->second->descriptors};
++                    }
++                    ++probe_state().misses;
++                }
+                 const auto schema = c::detail::ReadCapture::schema(visible, concept_id);
+                 static_cast<void>(schema.concept_of(concept_id));
+-                return std::pair{schema.version(), core_schema(schema, concept_id)};
++                auto descriptors = core_schema(schema, concept_id);
++                if (store && schema.view_identity() == identity) {
++                    store->schema.emplace(
++                        concept_id, std::make_shared<const ProbeSchema>(ProbeSchema{
++                                        c::SchemaAvailability::available,
++                                        core_migration_aware(schema, concept_id), descriptors}));
++                }
++                return std::pair{schema.version(), std::move(descriptors)};
+             });
+             PyOwner result(PyDict_New());
+             if (!result.get()) {
+@@ -1151,6 +1339,29 @@
+                 if (equal != 0) {
+                     Py_RETURN_NONE;
+                 }
++            }
++            std::string reading_key;
++            ProbeStore *reading_store = nullptr;
++            std::shared_ptr<const ProbeReading> kept;
++            if (probe_level() > 1 &&
++                (captured.mode == CoreReadingMode::transient ||
++                 (probe_level() >= 3 && captured.mode != CoreReadingMode::live_callback))) {
++                PyOwner shown(PyObject_Repr(item(2)));
++                if (!shown.get()) {
++                    throw PythonFailure{};
++                }
++                reading_key = instance.text() + "|" + property + "|" + model_text(shown.get()) +
++                              (entries ? "|e" : "|s");
++                model_run(*owner, [&] {
++                    const std::lock_guard held(probe_state().mutex);
++                    reading_store = probe_store(captured.snapshot, captured.identity, true);
++                    if (reading_store) {
++                        const auto found = reading_store->readings.find(reading_key);
++                        if (found != reading_store->readings.end()) {
++                            kept = found->second;
++                        }
++                    }
++                });
+             }
+             const auto metadata =
+                 model_run(*owner, [&] { return core_describe(captured.snapshot, instance); });
+@@ -1164,7 +1375,18 @@
+                 bool cacheable = true;
+             };
+ 
+-            const auto reading = model_run_with_callbacks(
++            const auto reading = kept ? model_run(*owner, [&] {
++                ++probe_state().hits;
++                Reading result{kept->definition, kept->value, kept->entries, {}, {}};
++                if (kept->reference) {
++                    result.reference = core_describe(captured.snapshot, *kept->reference);
++                }
++                for (const auto &entry : kept->references) {
++                    result.references.emplace_back(
++                        entry.first, core_describe(captured.snapshot, entry.second));
++                }
++                return result;
++            }) : model_run_with_callbacks(
+                 *owner, [&] { return captured.snapshot; }, [&](const auto &snapshot) {
+                     const auto definition =
+                         snapshot.property_definition(snapshot.concept_of(instance), property);
+@@ -1205,6 +1427,21 @@
+                     }
+                     return result;
+                 });
++            if (reading_store && !kept && reading.cacheable) {
++                model_run(*owner, [&] {
++                    const std::lock_guard held(probe_state().mutex);
++                    ++probe_state().misses;
++                    ProbeReading entry{reading.definition, reading.value, reading.entries, {}, {}};
++                    if (reading.reference) {
++                        entry.reference = reading.reference->instance;
++                    }
++                    for (const auto &reference : reading.references) {
++                        entry.references.emplace_back(reference.first, reference.second.instance);
++                    }
++                    reading_store->readings[reading_key] =
++                        std::make_shared<const ProbeReading>(std::move(entry));
++                });
++            }
+             PyOwner result(PyDict_New());
+             if (!result.get()) {
+                 throw PythonFailure{};

@@ -3,13 +3,17 @@
 26 November 2026, revised after review round 1
 ([READ_INDEX-RemPlan.md](READ_INDEX-RemPlan.md)), with the round-2
 non-blocking corrections applied after acceptance
-([READ_INDEX-ReviewVerdict.md](READ_INDEX-ReviewVerdict.md)). Design for a
+([READ_INDEX-ReviewVerdict.md](READ_INDEX-ReviewVerdict.md)), and revised after review rounds 3 and 4
+([READ_INDEX-RemPlan-2.md](READ_INDEX-RemPlan-2.md),
+[READ_INDEX-RemPlan-3.md](READ_INDEX-RemPlan-3.md)). Design for a
 process-private, on-demand read index inside Engine. It is a proposal, not a
 report that anything is implemented. The phased work is in
 [READ_INDEX_IMPLEMENTATION_PLAN.md](READ_INDEX_IMPLEMENTATION_PLAN.md).
 
-Target: `main`, alpha. Nothing stored changes, so the workspace release
-compatibility policy is not engaged.
+Target: `main`, alpha. The design as written changes nothing stored. The
+owner has said that stored-format changes are allowed and that compatibility
+with earlier alpha data is not required (26 November 2026), so a step may
+change the stored format where it needs to.
 
 ## Purpose
 
@@ -44,7 +48,8 @@ The same list appears in the plan.
 
 Out of scope, and unchanged by this design:
 
-- the stored format, journals and records;
+- the stored format, journals and records, except where step 0.4 needs a
+  publication to be recognisable as incomplete (see Exactness);
 - shared-memory, persisted or declared indexes (ENG-62, ENG-63 stay deferred);
 - result caches a binding or an application may keep above Engine;
 - the viewer worker's repeated calls in `gyld-gyldan-db`, a separate fix.
@@ -54,12 +59,11 @@ Out of scope, and unchanged by this design:
 The figures come from a probe built from scratch copies of the Engine headers
 and the Python binding, run on copies of the viewer catalog (67 concepts,
 seven handles, a few dozen records). No repository was changed. The probe is
-not production code and is not in any repository.
+not production code. Its sources, runners and outputs are kept for reference
+in [read-index-probe](read-index-probe/README.md).
 
-Each row below names the file its figures come from. The files are in the
-session scratchpad
-`/private/tmp/claude-501/-Volumes-projects-limbo-gyldan-wz/c73b7cf3-e263-44b0-a815-97e20a9f7a9e/scratchpad/`,
-which is not durable.
+Each row below names the file its figures come from. The files are in
+`read-index-probe/evidence`, and the runners in `read-index-probe/runners`.
 
 | File | Runner | What it ran |
 |---|---|---|
@@ -200,27 +204,96 @@ A view is a stack of (handle, change) layers, nearest first, as today.
   creations, as now (`model_view.h:488-494`).
 - Pending writes are never indexed.
 
-**A layer is indexed only if its storage is the publication of its (handle,
-change).** The rule is on the layer, not on how the view was made. A layer
-that names a change its storage does not hold carries an "unpublished" mark,
-and every construction of a view from another view's layers preserves that
-mark. A view with a marked layer does not use the index for that layer and
-selects no derived set.
+**A layer is indexed only if it carries a publication stamp that matches its
+layer index.** The rule is on the layer, not on how the view was made, and its
+default is the safe one: a layer with no stamp is never indexed.
 
-Examples of views with such a layer:
+- **Lineage counter.** Each handle has one, held by the index owner for the
+  life of the open database. It is atomic and only increases. It is
+  incremented where a unit's history is replaced by a non-incremental
+  re-hydration (`database.h:317-319`): the counter first, then the history,
+  then the unit's latest publication, in one uninterrupted region. The
+  counter and the stamps do not depend on the switch.
+- **Stamp.** A stamp is the handle's lineage value. A layer receives one only
+  where its change and its storage are taken together from one publication of
+  the unit this database owner has hydrated, and the counter is read in the
+  metadata critical section that looks that publication up. A stamping site
+  stamps only the layer whose publication it looks up, never the ancestor
+  layers it copies. The sites are in the table below.
+- **No stamp while rebuilding.** The catch-up replay receiver replaces
+  history under the rebuilding flag without the metadata mutex. While that
+  flag is set, a stamping site on any other thread issues no stamp, and it
+  reads the flag inside the metadata critical section in which it looks the
+  publication up. The receiver's own thread stamps as usual. The flag is made
+  atomic (`database.h:128`, cleared at `4509`).
+- **No stamp otherwise.** A layer built from separate parts anywhere else
+  carries none. That includes a layer whose storage was opened apart from the
+  hydrated unit and may be ahead of it (`migration_resolution.h:24-44`;
+  `database.h:2003-2010`, `2080-2088`).
+- **Copies.** Copying a layer copies its stamp. A layer's handle, change and
+  storage are set only when it is constructed, and a stamp is given only
+  through the constructor the stamping sites use. Renaming a layer's change
+  goes through one helper that returns an unstamped layer, and
+  `prospective_publication` uses it (`model_view.h:253`). So a stamped layer
+  cannot be altered and keep its stamp.
+- **Stored ancestor layers.** Hydration builds a checkpoint's ancestor layers
+  and a unit's birth layers once and stores them (`database.h:274`, `304`),
+  and later views copy them. They keep the stamp they were built with and are
+  never re-stamped. Only rebuilding them from the ancestor's current history
+  gives them a new one.
+- **Eligibility.** Each layer index is synchronised to one lineage value, and
+  adopts the stamp of the first stamped layer that reaches it. A layer whose
+  stamp equals it is eligible. A layer whose stamp is newer restarts the
+  index, which adopts the newer value. A layer whose stamp is older, or
+  absent, reads directly: it neither fills the index nor is served from it.
 
-- a prospective-publication view, which names a change that is not published
-  while reading the previous change's storage (`model_view.h:248-266`);
-- any view built from one: through `committed()`, `class_schema()`, a copy, or
-  the raw constructor (`migration_resolution.h:44`, `104-106`, `239`;
-  `database.h:2060`, `2578`);
-- a staged-schema view.
+| Site | Stamped | Why |
+|---|---|---|
+| Capture of a handle's current state, `database.h:136-141` | front layer | change and storage from the unit's latest publication, under the mutex |
+| Historical checkpoint by change, `database.h:171-180` | front layer | from one checkpoint, under the mutex |
+| Historical view by version, `database.h:190-198` | each layer it looks up | from one checkpoint each, under the mutex |
+| `layers_unlocked`, `database.h:204-217`, used for a checkpoint's ancestors (`274`) and a unit's birth layers (`304`) | each layer | from one checkpoint each, under the mutex or on the replay receiver's thread |
+| Replay close publication, `database.h:4090-4094` | front layer | from the unit's latest publication, on the replay receiver's thread |
+| History item state, `database_history.h:242`, `250` | no | the layer is assembled after the lookup's critical section has ended |
+| `pinned_version` and migration capture, as above | no | storage opened apart from the hydrated unit |
+| Any other construction from parts | no | the default |
 
-One indexed read through such a layer would file old storage under a new
-change number for every later reader, so this is a correctness rule, not an
-optimisation. No current call reaches the raw-constructor sites with a
-prospective front layer; the rule is stated on the layer so that it does not
-depend on that staying true.
+History item views therefore read directly under this design. Whether the
+history lookup should return a stamp is decided with the tracked selection in
+plan step 6.1.
+
+**What stays unindexed after a re-hydration, and is accepted.** When an
+ancestor's history is replaced, the ancestor layers stored in its descendants
+still hold the older stamp. Fresh views of a copy-on-write child, and
+historical views of any child, then read those ancestor layers directly and
+select no derived set, until the descendant is itself rebuilt or the process
+restarts. This is slower and never wrong. The bypass counter is kept by
+reason (no stamp, older stamp, below the range) so that it can be seen.
+
+A view does not use the index for a layer that is not eligible, and it selects
+no derived set. Its other layers are indexed as usual.
+
+How today's routes fall under the rule:
+
+- A prospective-publication view names a change that is not published while
+  reading the previous change's storage (`model_view.h:248-266`). Its front
+  layer has no stamp. `committed()`, `class_schema()`, a copy, and
+  `receiving_source` (`migration_resolution.h:104-106`) carry that unstamped
+  front layer into the views they build.
+- The suffix constructions (`migration_resolution.h:239`; `database.h:2060`,
+  `2578`) drop the front layer. What remains keeps its stamps and is indexed.
+- `pinned_version` rebuilds every layer from parts. Its layers are unstamped
+  and read directly.
+- A transaction view with a staged schema keeps the stamped layers of the
+  transaction's base, which are indexed. The view held as the staged schema is
+  a prospective view, so its front layer is unstamped. The carrying view
+  selects no derived set because it has a staged schema.
+
+One indexed read through a layer that is not a publication would file old
+storage under a new change number for every later reader, so this is a
+correctness rule, not an optimisation. A site that forgets to stamp costs
+speed and nothing else. The bypass counter shows it, and the benchmark asserts
+that the layers of an ordinary captured view are served from the index.
 
 A workstream, its parent and the ontology share one index per layer. A view of
 an older version inside the absorbed range selects older segments of the same
@@ -230,7 +303,8 @@ entries.
 
 Each layer index records the contiguous range of changes it has absorbed.
 
-- The first view of a layer sets the range to that view's change.
+- The first eligible layer to reach a layer index sets the range to its
+  change.
 - A view beyond the range extends it. For each new change, the index takes the
   publication's lists of touched slots and created instances and appends touch
   marks to the affected entries. It reads no slot values.
@@ -250,24 +324,61 @@ change, and increments the layer's **restart generation**. It happens when:
 1. a change's history cannot be obtained;
 2. a publication is recognised as having incomplete change lists (see
    Exactness);
-3. a unit's history is replaced from storage by a non-incremental re-hydration
-   (`database.h:228-320`);
+3. a layer presents a stamp newer than the index's lineage, or an absorber
+   reads a lineage newer than it, which means the unit's history was replaced
+   by a non-incremental re-hydration (`database.h:228-320`);
 4. the layer's touch marks exceed the memory budget;
 5. the gap between the range and the requested change exceeds a stated size.
 
 Any failure while absorbing, such as unreadable lists or a damaged created
 row, restarts the layer. It is never raised to the reader.
 
-**Lock order.** An index lock is never held while acquiring the database's
-metadata mutex. Absorption releases the layer lock, obtains the history, and
-retakes the lock; if the range moved meanwhile it starts again. A contended
-metadata mutex is not "history cannot be obtained": the lookup waits without
-holding an index lock, or the read takes the direct path for that call.
+**Lock order.** No index lock, of a layer or of a derived set, is held while
+acquiring the database's metadata mutex. Where both index locks are held, the
+derived-set lock is taken first. Constructing a view takes no index lock.
 
-Re-hydration (case 3) runs with the metadata mutex held (`database.h:349`,
-`399`), so it must not take a layer lock. It increments a lineage counter on
-the unit instead, and the layer index compares that counter on its next lookup
-and restarts itself.
+**Absorbing without the lock.** Absorption happens at a lookup, never when a
+view is constructed. It releases the layer lock. Then, in one metadata critical
+section, it reads the rebuilding flag, obtains the history and reads the
+handle's lineage counter. It retakes the layer lock and installs what it
+fetched only if all of these hold:
+
+- the rebuilding flag was clear;
+- the layer's restart generation is unchanged;
+- the lineage it read equals the index's lineage;
+- the lineage it read equals the stamp of the layer it is reading for.
+
+If another reader extended the range meanwhile, it appends only the changes
+above the current high. If any condition fails, the fetched lists are
+discarded and the read takes the direct path for that call.
+
+If the lineage it read is newer than the index's, the absorber also restarts
+the index with an empty range and the index adopts that lineage. The reading
+layer is then older than the index. It does not seed the range, and its later
+lookups read directly without entering the metadata mutex.
+
+A restart generation only increases for the life of the open database,
+including across switching the index off and on.
+
+A contended metadata mutex is not "history cannot be obtained": the lookup
+waits without holding an index lock, or the read takes the direct path for
+that call. A lookup made under a derived-set lock that would need history
+takes the direct path. While the database's rebuilding flag is set, absorption
+is not attempted and the read takes the direct path.
+
+**Re-hydration takes no index lock.** It increments the handle's lineage
+counter where it replaces the history. Most callers reach that point with the
+metadata mutex held (`database.h:349` and `399` are the two calls of
+`hydrate_unlocked`). The catch-up replay receiver reaches it under the
+rebuilding flag without the mutex (`database.h:4054`, `4081`, `4124`, `4412`).
+The counter is atomic for that reason.
+
+Layers stamped afterwards carry the new value, and the first of them to reach
+a layer index restarts it (case 3). Until then the index is synchronised to
+the older lineage and serves only layers stamped with it, which is the storage
+it was filled from. After the restart, a view retained from the older lineage
+reads directly. So entries from two lineages are never mixed, and exactness
+does not rest on a replaced history agreeing with the one it replaced.
 
 ## Schema state
 
@@ -285,9 +396,13 @@ Engine recognises those by exact concept identity (`schema.h:50`, `62`).
 
 A view selects a derived set only if all of these hold:
 
-- every one of its layers is inside that layer's absorbed range;
-- it has no pending writes and no staged schema;
-- it is not one of the views that never use the index.
+- every one of its layers is eligible and inside that layer's absorbed range;
+- it has no pending writes and no staged schema.
+
+Eligibility is checked under each layer's lock when the schema state is
+computed, and that check performs any restart a newer stamp calls for. A view
+of a new lineage therefore gets a new restart generation, and a new schema
+state, before it can select a derived set.
 
 Otherwise it computes derived facts directly.
 
@@ -330,9 +445,9 @@ publishing operation may have run in another process and cannot tell this
 process's index anything. So an incomplete publication must be recognisable
 from the publication itself. Step 0.4 defines the rule for every operation it
 finds incomplete. On recognising one, absorption restarts the layer. If step
-0.4 finds an operation that cannot be recognised without a stored-format
-change, the design has no answer for it and the question returns to the
-owner.
+0.4 finds an operation that cannot be recognised from what is stored today,
+the publication is made recognisable by a stored-format change. The owner has
+allowed such changes, and no compatibility with earlier alpha data is kept.
 
 **A derived lookup never fails where the direct path succeeds.** The direct
 single-property lookup decodes only the named definition (`schema.h:419-430`),
@@ -367,8 +482,9 @@ storage study's decision D1, below.
 - **Storing after an unlocked fetch.** A fetched value is kept only if the
   layer's restart generation is unchanged since the lookup and the reader's
   change is still inside the range. Otherwise it is returned to the caller and
-  not kept. A derived fact is kept only if every layer generation in its
-  schema state is unchanged. Without a restart this is safe as it stands:
+  not kept. A lineage change is always a restart, so the generation covers
+  it. A derived fact is kept only if every layer generation in its schema
+  state is unchanged. Without a restart this is safe as it stands:
   marks are appended only above the absorbed high, which is at or above any
   reader's change, so a late store never lands in a split segment.
 - **Memory.** One budget per database covers values, touch marks and derived
@@ -386,7 +502,8 @@ storage study's decision D1, below.
   share of the remaining time was seen in a profile that was not retained;
   plan step 5.2 measures it.
 - **Control.** A switch, and counters for hits, fetches, absorbed changes,
-  restarts and bypasses. The switch is off by default until the plan's step
+  restarts and bypasses. Hits and bypasses are also kept per layer, and
+  bypasses by reason. The switch is off by default until the plan's step
   5.6, and until then it is for tests and benchmarks only. While off, the
   index absorbs nothing and holds nothing; switching it off drops every
   layer's entries. A process-wide override of the default exists so that an
@@ -413,9 +530,9 @@ after the amendment:
 
 | Clause | Disposition |
 |---|---|
-| `REQUIREMENTS.md:272-283`, ENG-48, which said the engine "keeps no cache of values: keeping values that were read belongs to the layer above" | amended to permit a disposable, process-private read index over published state |
-| `REQUIREMENTS.md:1094`, formerly "Keeping values that were read ... the layer above" | amended to match |
-| `REQUIREMENTS.md:1050-1056`, the ENG-48 test by counting store requests | restated for the switch off, with the indexed expectation added |
+| `REQUIREMENTS.md:275-286`, ENG-48, which said the engine "keeps no cache of values: keeping values that were read belongs to the layer above" | amended to permit a disposable, process-private read index over published state |
+| `REQUIREMENTS.md:1097`, formerly "Keeping values that were read ... the layer above" | amended to match |
+| `REQUIREMENTS.md:1053-1059`, the ENG-48 test by counting store requests | restated for the switch off, with the indexed expectation added |
 | `DESIGN.md:234-237` and the validation row at `DESIGN.md:699` | amended to match |
 | `schema.h:1-4`, formerly "these algorithms neither cache schema nor materialize default values" | reworded |
 | workspace root `dev-docs/requirements-coverage.md:1665` | unchanged: the row quotes only the first line of ENG-48, which the amendment did not alter, and the file is an audit dated 19 November 2026 |
@@ -427,8 +544,8 @@ should be read against the amendment.
 
 | Requirement | Bearing |
 |---|---|
-| ENG-73 | Describes what the engine keeps privately per transaction. Amended with ENG-48 (`REQUIREMENTS.md:446-454`): what it keeps of published state may stay in the read index across transactions, and a transaction's own writes never enter it. Part of D1. |
-| ENG-10 | Reading is "pure functions over one published state". Absorption makes a read consult other publications' change lists. The result is still a function of the one state; the wording should say so. |
+| ENG-73 | Describes what the engine keeps privately per transaction. Amended with ENG-48 (`REQUIREMENTS.md:449-457`): what it keeps of published state may stay in the read index across transactions, and a transaction's own writes never enter it. Part of D1. |
+| ENG-10 | Reading is "pure functions over one published state". Absorption makes a read consult other publications' change lists. Amended on 26 November 2026 (`REQUIREMENTS.md:57-62`) to say a read may consult the index and those lists, and that its result is still a function of the one state. |
 | ENG-14 | "Checked as it is read." A served value is not re-read. See Exactness. |
 | ENG-44 | Creation order. The concept-members entry keeps it. |
 | ENG-70 | Read cost independent of the number of changes. See Catching up. |
@@ -458,7 +575,7 @@ caches. The index departs from four of them:
 |---|---|---|
 | Reuse within one view | Reuses across views | Property 1 and property 2 |
 | Do not cache values (it lists ENG-48 values under what not to do) | Keeps values | Values come only from published storage at a published change |
-| Never fill from unpublished state | Same rule | The views that never use the index; this is the single guard |
+| Never fill from unpublished state | Same rule | The publication stamp: a layer without a matching stamp is never indexed. This is the single guard |
 | Validity keyed by handle, change and storage generation | Keyed by handle and change | Generations at one change differ only in metadata rows (property 1) |
 
 It also depends on the study's own decision D1: that out-of-band modification
@@ -487,6 +604,19 @@ of an already-validated published file is outside the error contract.
   schema changed after its birth; schema changes; merges; migrations; a reader
   paused between fetch and store while its layer restarts; concurrent readers;
   a second process committing; read-only opens; fork.
+- **Stamp and lineage cases.** A view built by `receiving_source` from a
+  prospective view, checked per layer; a layer built from parts with no stamp;
+  a prospective change read again after it is published; a forced
+  non-incremental re-hydration with a different row at the same handle and
+  change, read through a retained view and a fresh view in both orders; a
+  reader held between its history fetch and its retake across a
+  re-hydration; a reader held before its history fetch across a
+  re-hydration, with no second reader; a copy-on-write child and a historical
+  child view read after the parent's re-hydration; a database reopened from
+  storage, so that layers come from hydration; a stamped layer renamed
+  through the helper; a capture made on another thread while a catch-up
+  replay is paused inside a re-hydration. Engine's tests force the
+  re-hydration with a storage double.
 - **Benchmarks.** An Engine-level benchmark in `gyldan-engine` on a synthetic
   database, then the storage study's high-volume reads. Re-measuring the
   viewer workload is a separate, later step, so the viewer figures above are

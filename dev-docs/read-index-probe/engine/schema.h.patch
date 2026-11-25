@@ -1,0 +1,87 @@
+--- a/include/gyldan/engine/schema.h
++++ b/include/gyldan/engine/schema.h
+@@ -13,6 +13,8 @@
+ #include <gyldan/core/definition.h>
+ #include <gyldan/validator/validator.h>
+ 
++#include <gyldan/engine/read_index_derived.h>
++
+ namespace gyldan::engine::schema {
+ using core::Key;
+ using core::Uuid;
+@@ -95,7 +97,17 @@
+     return result;
+ }
+ 
++template <class Reader>
++std::vector<Uuid> ancestry_direct(const Reader &view, Uuid id, Purpose purpose);
++
+ template <class Reader> std::vector<Uuid> ancestry(const Reader &view, Uuid id, Purpose purpose) {
++    return probe::derived_fact(
++        purpose == Purpose::reading ? probe::derived_of(view) : nullptr, &probe::Derived::ancestry,
++        id, [&] { return ancestry_direct(view, id, purpose); });
++}
++
++template <class Reader>
++std::vector<Uuid> ancestry_direct(const Reader &view, Uuid id, Purpose purpose) {
+     require_concept(view, id);
+ 
+     struct Frame {
+@@ -332,8 +344,20 @@
+ }
+ 
+ template <class Reader>
++std::vector<std::pair<std::string, Uuid>> definition_refs_direct(const Reader &view, Uuid id,
++                                                                 Purpose purpose);
++
++template <class Reader>
+ std::vector<std::pair<std::string, Uuid>> definition_refs(const Reader &view, Uuid id,
+                                                           Purpose purpose) {
++    return probe::derived_fact(
++        purpose == Purpose::reading ? probe::derived_of(view) : nullptr, &probe::Derived::refs, id,
++        [&] { return definition_refs_direct(view, id, purpose); });
++}
++
++template <class Reader>
++std::vector<std::pair<std::string, Uuid>> definition_refs_direct(const Reader &view, Uuid id,
++                                                                 Purpose purpose) {
+     std::vector<std::pair<std::string, Uuid>> result;
+     for (const auto ancestor : ancestry(view, id, purpose)) {
+         for (auto [name, reference] : own_refs(view, ancestor)) {
+@@ -352,8 +376,21 @@
+ }
+ 
+ template <class Reader>
++std::vector<PropertyDefinition> definitions_direct(const Reader &view, Uuid id, Purpose purpose,
++                                                   bool for_write);
++
++template <class Reader>
+ std::vector<PropertyDefinition> definitions(const Reader &view, Uuid id, Purpose purpose,
+                                             bool for_write = false) {
++    return probe::derived_fact(
++        purpose == Purpose::reading && !for_write ? probe::derived_of(view) : nullptr,
++        &probe::Derived::definitions, id,
++        [&] { return definitions_direct(view, id, purpose, for_write); });
++}
++
++template <class Reader>
++std::vector<PropertyDefinition> definitions_direct(const Reader &view, Uuid id, Purpose purpose,
++                                                   bool for_write) {
+     std::vector<PropertyDefinition> result;
+     for (auto [name, reference] : definition_refs(view, id, purpose)) {
+         result.push_back(definition(view, reference, std::move(name), for_write));
+@@ -420,6 +457,14 @@
+ std::optional<PropertyDefinition> property_definition(const Reader &view, Uuid id,
+                                                       std::string_view name) {
+     core::require_property_name(name);
++    if (probe::derived_of(view)) {
++        for (auto &definition : detail::definitions(view, id, detail::Purpose::reading)) {
++            if (definition.name == name) {
++                return std::move(definition);
++            }
++        }
++        return std::nullopt;
++    }
+     for (auto [slot, reference] : detail::definition_refs(view, id, detail::Purpose::reading)) {
+         if (slot == name) {
+             return detail::definition(view, reference, std::move(slot));

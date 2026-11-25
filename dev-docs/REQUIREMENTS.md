@@ -56,7 +56,10 @@ own changes. A **view** and its **version** are defined in ENG-131.
 
 - **ENG-10.** **Reading** published states: pure functions over one published
   state of the handle's own unit and one of each parent it reads through
-  (ENG-131). A process that only reads uses this part alone.
+  (ENG-131). A read may consult the read index (ENG-48) and may read the
+  change lists of other published states to bring it up to date. What it
+  returns is still a function of the one state alone. A process that only
+  reads uses this part alone.
 - **ENG-11.** **Building** a transaction: the open transaction's own state,
   kept in process memory and visible to no one else; the checks of each write
   against the schema; the record of each call that changes something, made

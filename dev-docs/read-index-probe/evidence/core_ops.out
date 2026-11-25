@@ -1,0 +1,89 @@
+
+mounted workspace.list {'view': 'folders'}: total=1241ms native=983ms calls=332
+   reading                n=62    total=   484.5ms each=  7.81ms
+   find                   n=12    total=   219.9ms each= 18.32ms
+   schema                 n=22    total=   165.5ms each=  7.52ms
+   describe_instance      n=5     total=    40.5ms each=  8.10ms
+   instances_of           n=4     total=    35.3ms each=  8.82ms
+   find_concept           n=25    total=    34.6ms each=  1.38ms
+   cursor_next            n=48    total=     1.9ms each=  0.04ms
+   concept_is_a           n=3     total=     0.3ms each=  0.11ms
+
+mounted task.list {'order': 'title'}: total=421ms native=417ms calls=111
+   find                   n=9     total=   155.3ms each= 17.25ms
+   reading                n=12    total=   137.3ms each= 11.44ms
+   schema                 n=10    total=   103.1ms each= 10.31ms
+   find_concept           n=10    total=    18.9ms each=  1.89ms
+   describe_instance      n=1     total=     1.0ms each=  1.03ms
+   cursor_next            n=17    total=     0.8ms each=  0.05ms
+   transaction_info       n=48    total=     0.1ms each=  0.00ms
+   get_version            n=2     total=     0.0ms each=  0.01ms
+
+mounted workspace.list {'view': 'concepts'}: total=1482ms native=1459ms calls=787
+   schema                 n=134   total=   733.2ms each=  5.47ms
+   read_record            n=287   total=   688.0ms each=  2.40ms
+   instances_of           n=3     total=    31.6ms each= 10.54ms
+   cursor_next            n=357   total=     6.4ms each=  0.02ms
+   at                     n=2     total=     0.0ms each=  0.01ms
+   get_version            n=2     total=     0.0ms each=  0.01ms
+   is_fixed               n=2     total=     0.0ms each=  0.00ms
+
+workstream workspace.list {'view': 'folders'}: total=4044ms native=3987ms calls=1136
+   reading                n=198   total=  1791.9ms each=  9.05ms
+   find                   n=46    total=   957.2ms each= 20.81ms
+   schema                 n=82    total=   777.3ms each=  9.48ms
+   describe_instance      n=26    total=   209.2ms each=  8.05ms
+   find_concept           n=89    total=   155.3ms each=  1.74ms
+   instances_of           n=8     total=    76.2ms each=  9.53ms
+   cursor_next            n=151   total=    10.8ms each=  0.07ms
+   read_record            n=6     total=     6.4ms each=  1.07ms
+
+workstream task.list {'order': 'title'}: total=2028ms native=2004ms calls=571
+   reading                n=74    total=   716.1ms each=  9.68ms
+   find                   n=35    total=   662.1ms each= 18.92ms
+   schema                 n=46    total=   462.8ms each= 10.06ms
+   find_concept           n=46    total=    84.6ms each=  1.84ms
+   describe_instance      n=21    total=    47.9ms each=  2.28ms
+   read_record            n=8     total=    22.4ms each=  2.81ms
+   cursor_next            n=73    total=     7.5ms each=  0.10ms
+   transaction_info       n=228   total=     0.5ms each=  0.00ms
+
+workstream workspace.list {'view': 'concepts'}: total=2238ms native=2203ms calls=1073
+   schema                 n=209   total=  1254.3ms each=  6.00ms
+   read_record            n=287   total=   783.9ms each=  2.73ms
+   reading                n=28    total=    73.1ms each=  2.61ms
+   instances_of           n=4     total=    44.9ms each= 11.23ms
+   find                   n=2     total=    20.4ms each= 10.21ms
+   find_concept           n=8     total=     9.9ms each=  1.24ms
+   cursor_next            n=437   total=     9.0ms each=  0.02ms
+   describe_instance      n=6     total=     7.1ms each=  1.19ms
+
+grandchild workspace.list {'view': 'folders'}: total=7339ms native=7243ms calls=2019
+   reading                n=388   total=  3543.5ms each=  9.13ms
+   find                   n=77    total=  1558.7ms each= 20.24ms
+   schema                 n=135   total=  1358.9ms each= 10.07ms
+   describe_instance      n=43    total=   388.3ms each=  9.03ms
+   find_concept           n=146   total=   243.6ms each=  1.67ms
+   instances_of           n=12    total=   116.4ms each=  9.70ms
+   cursor_next            n=267   total=    21.6ms each=  0.08ms
+   read_record            n=8     total=     9.2ms each=  1.15ms
+
+grandchild task.list {'order': 'title'}: total=3513ms native=3477ms calls=878
+   find                   n=52    total=  1053.7ms each= 20.26ms
+   reading                n=106   total=  1040.8ms each=  9.82ms
+   schema                 n=81    total=   895.7ms each= 11.06ms
+   describe_instance      n=39    total=   230.1ms each=  5.90ms
+   find_concept           n=81    total=   152.8ms each=  1.89ms
+   read_record            n=28    total=    92.8ms each=  3.32ms
+   cursor_next            n=98    total=    10.3ms each=  0.11ms
+   transaction_info       n=337   total=     0.5ms each=  0.00ms
+
+grandchild workspace.list {'view': 'concepts'}: total=3108ms native=3045ms calls=1314
+   schema                 n=283   total=  1855.4ms each=  6.56ms
+   read_record            n=287   total=   892.8ms each=  3.11ms
+   reading                n=46    total=   135.1ms each=  2.94ms
+   instances_of           n=5     total=    61.0ms each= 12.21ms
+   find                   n=5     total=    57.5ms each= 11.49ms
+   find_concept           n=15    total=    17.7ms each=  1.18ms
+   cursor_next            n=516   total=    12.8ms each=  0.02ms
+   describe_instance      n=10    total=    12.3ms each=  1.23ms

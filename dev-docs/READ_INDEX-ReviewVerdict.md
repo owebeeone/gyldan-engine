@@ -86,6 +86,47 @@ Current revision (revision 4):
 The workspace root's `requirements-coverage.md` was left as it is: its ENG-48
 row quotes only the requirement's first line, which did not change.
 
+## Review of the two unreviewed mechanisms (rounds 3 and 4)
+
+At the owner's direction the two mechanisms added after acceptance, the
+"unpublished" mark and the re-hydration counter, were reviewed on 26 November
+2026.
+
+| Round | Object | Consistency | Safety |
+| --- | --- | --- | --- |
+| 3 | the mark and the counter compared at lookup | [GO](READ_INDEX-ReviewConsistency-3.md), five P3 | [NO-GO](READ_INDEX-ReviewSafety-3.md), one P2 and three P3 |
+| 4 | the publication stamp that replaced both ([remediation](READ_INDEX-RemPlan-2.md)) | [GO](READ_INDEX-ReviewConsistency-4.md), five P3 | [NO-GO](READ_INDEX-ReviewSafety-4.md), one P2 and three P3 |
+
+Round 4 was done by fresh reviewers, because the round-3 reviewers' sessions
+ended before they could re-verdict. Each re-traced the round-3 findings on its
+axis and reported all of them closed as filed. Neither reported a new
+architectural root cause.
+
+The round-4 blocking finding (S4-P2-1) is that a stamp, or an absorber's
+lineage reading, can be paired with a publication of the other lineage on the
+catch-up replay path, which replaces history under the rebuilding flag without
+the metadata mutex. The Safety reviewer pre-committed to GO on a revision
+that resolves it as specified.
+
+**The round-4 findings were corrected in one revision
+([READ_INDEX-RemPlan-3.md](READ_INDEX-RemPlan-3.md)), and the owner decided
+that a re-verdict is not necessary because the remedy is well understood.**
+The Safety axis therefore has no GO on the current text. The corrections to
+the round-4 findings are unreviewed.
+
+Current revision (revision 6):
+
+- design `47a8ec1469cfdca624ad83ca1fbb8c3fd35d392f8331862289b91eac86cee8fd`
+- plan `915cb3539d9e7d77b3ec0594d02220eeeefe4fa39068e8bced305ddd7765e1ac`
+
+This revision also carries the owner's statement that stored-format changes
+are allowed and alpha compatibility is not required, the location of the
+probe files, and the amendment of ENG-10. None of those was reviewed.
+
+Still unconfirmed after four rounds: whether any storage provider can replace
+a live unit's history with one that differs from it. Plan step 0.4 records
+the answer.
+
 ## Open findings at acceptance
 
 All are P3. None blocked. They were open in revision 2 and are corrected in

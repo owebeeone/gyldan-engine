@@ -1,0 +1,4 @@
+first 4.561961291823536
+pid 94717
+passes 6 each 4.348244645788024
+{'slot_hits': 27228604, 'slot_fetches': 15767, 'instance_hits': 40486307, 'instance_fetches': 1959, 'keys_hits': 4031899, 'keys_fetches': 14206, 'bypassed': 0, 'absorbed': 0, 'touches': 0, 'resets': 0, 'concept_scans': 40574, 'unindexed_views': 0}

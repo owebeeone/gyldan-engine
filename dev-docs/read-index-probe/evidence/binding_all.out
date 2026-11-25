@@ -1,0 +1,14 @@
+off     first load            mounted=   4607ms workstream=  13612ms grandchild=  24487ms total=  42706ms calls=14536  hits=0      misses=0     dropped=0    cleared=0
+all     first load            mounted=   1892ms workstream=   2889ms grandchild=   4785ms total=   9566ms calls=14536  hits=6640   misses=2225  dropped=0    cleared=0
+off     repeat                mounted=   4336ms workstream=  13659ms grandchild=  24395ms total=  42390ms calls=14536  hits=0      misses=0     dropped=0    cleared=0
+all     repeat                mounted=     89ms workstream=    244ms grandchild=    431ms total=    763ms calls=14536  hits=8865   misses=0     dropped=0    cleared=0
+-- commit 1: folder.create on the mounted handle
+off     after commit 1        mounted=   4308ms workstream=  13769ms grandchild=  24401ms total=  42478ms calls=14820  hits=0      misses=0     dropped=0    cleared=0
+all     after commit 1        mounted=    111ms workstream=    339ms grandchild=    520ms total=    970ms calls=14820  hits=9036   misses=37    dropped=13   cleared=0
+-- commit 2: folder.create on the mounted handle
+off     after commit 2        mounted=   4360ms workstream=  13850ms grandchild=  24728ms total=  42937ms calls=15104  hits=0      misses=0     dropped=0    cleared=0
+all     after commit 2        mounted=    111ms workstream=    351ms grandchild=    529ms total=    991ms calls=15104  hits=9244   misses=37    dropped=13   cleared=0
+off     repeat after commits  mounted=   4366ms workstream=  13848ms grandchild=  24882ms total=  43096ms calls=15104  hits=0      misses=0     dropped=0    cleared=0
+all     repeat after commits  mounted=     93ms workstream=    303ms grandchild=    478ms total=    874ms calls=15104  hits=9281   misses=0     dropped=0    cleared=0
+   replies identical to 'off' for all: True
+stats: {'level': 0, 'hits': 43066, 'misses': 2299, 'advances': 12, 'dropped': 26, 'carried': 4954, 'cleared': 0, 'exact_stores': 0, 'stores': 7, 'entries': 2606}

@@ -1,0 +1,79 @@
+--- a/include/gyldan/engine/database.h
++++ b/include/gyldan/engine/database.h
+@@ -126,6 +126,8 @@
+         std::shared_ptr<Unit> root;
+         std::string root_name;
+         bool rebuilding = false;
++        // PROBE: process-private read index shared by every view of this database.
++        std::shared_ptr<probe::ReadIndex> read_index = std::make_shared<probe::ReadIndex>();
+ 
+         State(core::Uuid id, Factory supplied) : logical(id), factory(std::move(supplied)) {
+             drawn.insert(id);
+@@ -1383,7 +1385,52 @@
+ 
+             View current() const {
+                 session_->check();
+-                return fixed_ ? *fixed_ : session_->read(unit_, *endpoint_);
++                auto view = fixed_ ? *fixed_ : session_->read(unit_, *endpoint_);
++                if (probe::enabled().load(std::memory_order_relaxed) == 0) {
++                    return view;
++                }
++                const auto index = probe::registry(view.database_identity());
++                {
++                    const std::lock_guard lock(index->mutex);
++                    if (!index->history) {
++                        index->history = [weak = std::weak_ptr(session_->database)](
++                                             const core::Uuid &handle, std::uint64_t change,
++                                             probe::Creations &creations,
++                                             std::vector<core::PropertyRef> &touched) {
++                            const auto database = weak.lock();
++                            if (!database) {
++                                return false;
++                            }
++                            std::unique_lock lock(database->metadata, std::try_to_lock);
++                            if (!lock) {
++                                return false;
++                            }
++                            const auto found = database->units.find(handle);
++                            if (found == database->units.end()) {
++                                return false;
++                            }
++                            try {
++                                const auto point = database->checkpoint_unlocked(
++                                    found->second,
++                                    core::ChangeNumberCodec::from_external(change));
++                                auto metadata = point->history_metadata();
++                                auto storage = point->storage;
++                                for (const auto &created : metadata.creations) {
++                                    const auto row = Layout::instance(storage, created);
++                                    if (!row) {
++                                        return false;
++                                    }
++                                    creations.emplace_back(created, row->concept_id);
++                                }
++                                touched = std::move(metadata.touched);
++                                return true;
++                            } catch (...) {
++                                return false;
++                            }
++                        };
++                    }
++                }
++                return view;
+             }
+ 
+             // current(), carrying this handle's derived-concept cache, for
+@@ -2844,6 +2891,13 @@
+ 
+             std::optional<core::Uuid> try_find_concept(std::string_view name) const override {
+                 const auto view = current();
++                return probe::derived_fact(view.derived(), &probe::Derived::names,
++                                           std::string(name),
++                                           [&] { return find_concept_direct(view, name); });
++            }
++
++            static std::optional<core::Uuid> find_concept_direct(const View &view,
++                                                                 std::string_view name) {
+                 for (const auto id : view.visible_concepts()) {
+                     const auto value = view.try_get(id, "name");
+                     if (value && value->is_string() && value->as_string() == name) {

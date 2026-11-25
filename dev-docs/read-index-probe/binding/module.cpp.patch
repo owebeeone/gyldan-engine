@@ -1,0 +1,12 @@
+--- a/native/module.cpp
++++ b/native/module.cpp
+@@ -5,7 +5,9 @@
+ #include <condition_variable>
+ #include <cstring>
+ #include <filesystem>
++#include <cstdlib>
+ #include <iterator>
++#include <map>
+ #include <memory>
+ #include <mutex>
+ #include <optional>
