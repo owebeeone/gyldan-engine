@@ -732,6 +732,31 @@ void guarded_publication_uses_one_caller_attempt_and_replays() {
             "replay changed record identity, the accepted patch or fixed history");
 }
 
+class BulkMigrationRunner final : public core::MigrationRunner {
+  public:
+    std::size_t calls{};
+    std::optional<std::size_t> fail_on;
+
+    std::string runtime_manifest() const override {
+        return R"({"cache_tag":"test","environment_digest":"0000000000000000000000000000000000000000000000000000000000000000","implementation":"cpython","modules":[],"python_version":"3.13","runner":"gyldan.python_migration.v1"})";
+    }
+
+    void invoke(const core::MigrationInvocation &context,
+                const core::MigrationRecordReader &old,
+                core::MigrationRecordTarget &target) override {
+        require(context.mode == core::MigrationMode::live && context.transaction &&
+                    old.record_id() == target.record_id(),
+                "bulk conversion lost the caller or record identity");
+        if (++calls == fail_on) {
+            throw core::ValueError(core::ValueFault::migration_failed);
+        }
+        const auto value = core::NumericCodec::to_external(
+            old.try_get("payload", core::Key::none())->as_integer());
+        target.set("payload", core::Key::none(),
+                   core::Value::integer(core::NumericCodec::integer(value + 100)));
+    }
+};
+
 void bulk_migration_attaches_one_batch_and_preserves_the_caller() {
     using Database = engine::BasicDatabase<Factory>;
     Database database(database_id, {});
@@ -752,32 +777,7 @@ void bulk_migration_attaches_one_batch_and_preserves_the_caller() {
     root.commit();
     const auto fixed = root.fixed();
 
-    class Runner final : public core::MigrationRunner {
-      public:
-        std::size_t calls{};
-        std::optional<std::size_t> fail_on;
-
-        std::string runtime_manifest() const override {
-            return R"({"cache_tag":"test","environment_digest":"0000000000000000000000000000000000000000000000000000000000000000","implementation":"cpython","modules":[],"python_version":"3.13","runner":"gyldan.python_migration.v1"})";
-        }
-
-        void invoke(const core::MigrationInvocation &context,
-                    const core::MigrationRecordReader &old,
-                    core::MigrationRecordTarget &target) override {
-            require(context.mode == core::MigrationMode::live && context.transaction &&
-                        old.record_id() == target.record_id(),
-                    "bulk conversion lost the caller or record identity");
-            if (++calls == fail_on) {
-                throw core::ValueError(core::ValueFault::migration_failed);
-            }
-            const auto value = core::NumericCodec::to_external(
-                old.try_get("payload", core::Key::none())->as_integer());
-            target.set("payload", core::Key::none(),
-                       core::Value::integer(core::NumericCodec::integer(value + 100)));
-        }
-    };
-
-    const auto runner = std::make_shared<Runner>();
+    const auto runner = std::make_shared<BulkMigrationRunner>();
     const std::string source = "class Increment:\n    pass\n";
     const auto [migration_id, target] = engine::detail::MigrationFixtureAccess::store_conversion(
         database, journal, fixture.concept_id,
@@ -1963,6 +1963,80 @@ struct ControlledJournal {
     }
 };
 
+void receipt_staging_failure_keeps_the_session_retryable() {
+    using Database = engine::BasicDatabase<Factory>;
+    Database database(database_id, {});
+    ControlledJournal journal;
+    auto storage = database.open(base::CountingUuidSource{}, journal);
+    auto root = storage->get_handle("main");
+    const auto fixture = populate(root);
+    root.start_transaction();
+    root.install_migrations();
+    root.set(fixture.instance, "payload", core::Key::none(), integer(5));
+    root.commit();
+    const auto fixed = root.fixed();
+
+    auto runner = std::make_shared<BulkMigrationRunner>();
+    const std::string source = "class Increment:\n    pass\n";
+    const auto stored = engine::detail::MigrationFixtureAccess::store_conversion(
+        database, journal, fixture.concept_id,
+        {source, "Increment", runner->runtime_manifest(),
+         core::migration_encoding::digest(source)});
+    root.set_migration_runner(runner);
+    const auto before = root.version();
+    const auto receipt = [&] {
+        return root.try_get_store(engine::migration::applied_store_property,
+                                  engine::migration::receipt_key(fixture.instance, stored.second));
+    };
+
+    root.start_transaction();
+    const auto failed = root.transaction_info()->attempt;
+    require(root.run_migrations(fixture.concept_id) == 1 && receipt(),
+            "bulk conversion did not stage the expected receipt");
+    root.set(fixture.instance, "payload", core::Key::none(), integer(777));
+    const auto durable_calls = journal.state->durable_calls;
+    journal.state->staging_io = true;
+    const auto verify_failure = [&](const engine::JournalError &error) {
+        require(error.phase() == engine::JournalPhase::staging && error.known_noncommit() &&
+                    error.result().failure == engine::JournalFailure::io &&
+                    error.result().cause == journal.state->cause &&
+                    error.handle_uuid() == root.uuid() && error.attempt_uuid() == failed,
+                "receipt staging failure lost its original diagnostic or caller attempt");
+    };
+    bool failed_commit = false;
+    try {
+        root.commit();
+    } catch (const engine::JournalError &error) {
+        verify_failure(error);
+        failed_commit = true;
+    }
+    const auto ended = root.transaction_info();
+    require(failed_commit && ended && ended->rollback_only && ended->attempt == failed &&
+                journal.state->durable_calls == durable_calls && root.version() == before &&
+                !receipt() && fixed.get(fixture.instance, "payload") == integer(5) &&
+                storage->transaction_outcome(root.uuid(), failed).status() ==
+                    core::TransactionStatus::not_committed,
+            "failed final receipt append published state or lost the rollback-only attempt");
+
+    bool acknowledged = false;
+    try {
+        root.rollback();
+    } catch (const engine::JournalError &error) {
+        verify_failure(error);
+        acknowledged = true;
+    }
+    require(acknowledged && !root.transaction_info() && journal.state->repairs == 0,
+            "ending the failed receipt attempt lost its sticky error");
+    root.start_transaction();
+    require(journal.state->repairs == 1 && root.transaction_info()->attempt != failed &&
+                root.run_migrations(fixture.concept_id) == 1,
+            "same-session bulk retry did not repair the stopped journal");
+    root.set(fixture.instance, "payload", core::Key::none(), integer(888));
+    root.commit();
+    require(root.get(fixture.instance, "payload") == integer(888) && receipt(),
+            "retry lost the converted record or receipt");
+}
+
 void retiring_a_session_preserves_a_rollback_only_siblings_view() {
     engine::BasicDatabase<Factory> database(database_id, {});
     ControlledJournal journal;
@@ -2700,6 +2774,10 @@ void failed_child_staging_publishes_no_definition_and_retry_keeps_the_ordinal() 
 
 int main(int argc, char **argv) {
     try {
+        if (argc == 2 && std::string_view(argv[1]) == "bulk-receipt-staging-fault") {
+            receipt_staging_failure_keeps_the_session_retryable();
+            return 0;
+        }
         if (argc == 2 && std::string_view(argv[1]) == "commit-preparation") {
             failed_commit_preparation_ends_the_attempt();
             return 0;
@@ -2730,6 +2808,7 @@ int main(int argc, char **argv) {
         ordinary_schema_commit_keeps_empty_concepts_on_one_valid_path();
         guarded_publication_uses_one_caller_attempt_and_replays();
         bulk_migration_attaches_one_batch_and_preserves_the_caller();
+        receipt_staging_failure_keeps_the_session_retryable();
         live_migration_commits_exact_values_and_replays_without_a_runner();
         live_and_replayed_publications_are_byte_identical_and_pool_free();
         overlay_name_collisions_replay_effects_and_rename();

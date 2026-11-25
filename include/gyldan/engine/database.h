@@ -891,6 +891,25 @@ template <class Factory> class BasicDatabase {
             unit->writer_open = true;
         }
 
+        void handle_staging_error(const std::shared_ptr<Unit> &unit,
+                                  const std::shared_ptr<Endpoint> &endpoint, core::Uuid attempt,
+                                  JournalError &error) {
+            error.set_context(unit->id, attempt);
+            if (error.result().failure != JournalFailure::io &&
+                error.result().durability != Durability::unknown) {
+                return;
+            }
+            outcome(unit->id, attempt,
+                    error.result().durability == Durability::unknown
+                        ? core::TransactionOutcome::unknown()
+                        : core::TransactionOutcome::not_committed());
+            if (known_staging_io(error)) {
+                rollback_only(unit, endpoint, attempt);
+            } else {
+                journal_failure(error, attempt);
+            }
+        }
+
         void acknowledge(const std::shared_ptr<Unit> &unit,
                          const std::shared_ptr<Endpoint> &endpoint) {
             if (stale || !endpoint->rollback_error) {
@@ -1206,23 +1225,28 @@ template <class Factory> class BasicDatabase {
                 release(unit, endpoint);
                 return *prepared.change;
             } catch (...) {
-                if (!change) {
-                    // Preparation failed before the writer applied any changes.
-                    // start() already reserved the outcome entry.
-                    logical.rollback();
-                    release(unit, endpoint, true);
-                    throw;
-                }
                 const auto error = std::current_exception();
                 bool rollback_visible = false;
                 try {
                     std::rethrow_exception(error);
                 } catch (JournalError &failed) {
+                    if (!change && failed.phase() == JournalPhase::staging &&
+                        (failed.result().failure == JournalFailure::io ||
+                         failed.result().durability == Durability::unknown)) {
+                        // Receipt finalization can append records before the write has a change.
+                        handle_staging_error(unit, endpoint, logical.attempt_id(), failed);
+                        throw;
+                    }
                     failed.set_context(unit->id, logical.attempt_id());
-                    rollback_visible = failed.phase() == JournalPhase::staging &&
-                                       failed.result().failure == JournalFailure::io &&
-                                       failed.result().durability == Durability::refused;
+                    rollback_visible = known_staging_io(failed);
                 } catch (...) {
+                }
+                if (!change) {
+                    // Preparation failed before the writer applied any changes.
+                    // start() already reserved the outcome entry.
+                    logical.rollback();
+                    release(unit, endpoint, true);
+                    std::rethrow_exception(error);
                 }
                 outcome(unit->id, logical.attempt_id(),
                         durable.durability == Durability::unknown
@@ -1288,7 +1312,7 @@ template <class Factory> class BasicDatabase {
             }
         }
 
-        static void finalize_receipts(Open &open) {
+        void finalize_receipts(Open &open) {
             if (open.materialized.empty()) {
                 return;
             }
@@ -1307,8 +1331,11 @@ template <class Factory> class BasicDatabase {
                                        value});
                 }
             }
-            open.logical->attach_migration_batch({}, revised, {},
-                                                 Txn::MigrationBatchKind::materialization);
+            if (!revised.empty()) {
+                prepare_failure_views();
+                open.logical->attach_migration_batch({}, revised, {},
+                                                     Txn::MigrationBatchKind::materialization);
+            }
         }
 
         class Handle final : public core::HandleProvider<>,
@@ -2341,20 +2368,7 @@ template <class Factory> class BasicDatabase {
                 try {
                     return std::forward<Function>(function)(txn);
                 } catch (JournalError &error) {
-                    error.set_context(unit_->id, txn.attempt_id());
-                    if (error.result().failure == JournalFailure::io ||
-                        error.result().durability == Durability::unknown) {
-                        const auto attempt = txn.attempt_id();
-                        session_->outcome(unit_->id, attempt,
-                                          error.result().durability == Durability::unknown
-                                              ? core::TransactionOutcome::unknown()
-                                              : core::TransactionOutcome::not_committed());
-                        if (Session::known_staging_io(error)) {
-                            session_->rollback_only(unit_, owner, attempt);
-                        } else {
-                            session_->journal_failure(error, attempt);
-                        }
-                    }
+                    session_->handle_staging_error(unit_, owner, txn.attempt_id(), error);
                     throw;
                 }
             }
