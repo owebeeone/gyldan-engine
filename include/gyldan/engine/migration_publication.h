@@ -197,7 +197,9 @@ void require_publication_source(const Prepared<View> &prepared, const Assessment
     prospective.definitions.insert(prepared.effects.definitions.begin(),
                                    prepared.effects.definitions.end());
     for (const auto &[address, value] : prepared.effects.slots) {
-        prospective.slots.insert_or_assign(address, value);
+        // Not insert_or_assign: with a const optional value, Clang 18 against
+        // libstdc++ 15 rejects it as a self-dependent constraint.
+        prospective.slots[address] = value;
     }
     std::map<Uuid, const PinnedView<View> *> affected;
     for (const auto &pin : prepared.views) {

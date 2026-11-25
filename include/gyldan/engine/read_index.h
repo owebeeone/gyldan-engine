@@ -433,7 +433,7 @@ class LayerIndex {
                 return *kept;
             }
         }
-        const auto generation = generation_;
+        const auto started = generation_;
         lock.unlock();
         typename At::Value value = fetch();
         lock.lock();
@@ -441,7 +441,7 @@ class LayerIndex {
         shared_->counters.fetches.add();
         // A value fetched outside the lock is kept only if the layer did not
         // restart meanwhile and the reader's change is still inside the range.
-        if (generation_ == generation && covers(change)) {
+        if (generation_ == started && covers(change)) {
             if (shared_->limits.values.below(values_ + 1)) {
                 // Over the bound: shed every kept value. The marks stay, so
                 // each entry still selects the right segment when read again.
@@ -515,9 +515,9 @@ class LayerIndex {
     // Records the classification of the oldest unclassified change. Changes
     // are classified in order, so the schema epoch of a change is settled once
     // every change at or below it has been classified.
-    void classify(RestartGeneration generation, core::ChangeNumber change, Classified kind) {
+    void classify(RestartGeneration expected, core::ChangeNumber change, Classified kind) {
         const std::lock_guard lock(mutex_);
-        if (generation_ != generation || unclassified_.empty() ||
+        if (generation_ != expected || unclassified_.empty() ||
             unclassified_.front().change != change) {
             return;
         }
@@ -598,7 +598,7 @@ class LayerIndex {
 
     std::optional<Bypass> catch_up(std::unique_lock<std::mutex> &lock, Lineage stamp,
                                    core::ChangeNumber change) {
-        const auto generation = generation_;
+        const auto started = generation_;
         const auto after = range_->high;
         // No index lock is held while the database's metadata mutex is taken.
         lock.unlock();
@@ -625,7 +625,7 @@ class LayerIndex {
             }
             return Bypass::older_stamp;
         }
-        if (generation_ != generation || !lineage_ || *lineage_ != stamp) {
+        if (generation_ != started || !lineage_ || *lineage_ != stamp) {
             return Bypass::catching_up;
         }
         if (failed || fetched.outcome != HistoryOutcome::fetched || fetched.lineage != stamp) {
@@ -765,15 +765,19 @@ class ReadIndex {
     // lineage read here is the publication's.
     Stamp attest(const core::Uuid &handle, core::ChangeNumber change,
                  FirstChange first_change = FirstChange::omitted) {
-        if (read_index_build == Build::without_index) {
+        if constexpr (read_index_build == Build::without_index) {
+            static_cast<void>(handle);
+            static_cast<void>(change);
+            static_cast<void>(first_change);
             return {};
+        } else {
+            const std::lock_guard lock(registry_);
+            auto &record = records_[handle];
+            if (!record.index) {
+                record.index = std::make_shared<LayerIndex>(handle, shared_);
+            }
+            return Stamp(record.index, {record.lineage.current(), first_change}, handle, change);
         }
-        const std::lock_guard lock(registry_);
-        auto &record = records_[handle];
-        if (!record.index) {
-            record.index = std::make_shared<LayerIndex>(handle, shared_);
-        }
-        return Stamp(record.index, {record.lineage.current(), first_change}, handle, change);
     }
 
     Lineage lineage(const core::Uuid &handle) {
@@ -788,9 +792,9 @@ class ReadIndex {
     }
 
     // For tests and benchmarks. Switching off drops every layer's entries.
-    void set(Switch state) {
-        shared_->on.store(state == Switch::on, std::memory_order_release);
-        if (state == Switch::off) {
+    void set(Switch chosen) {
+        shared_->on.store(chosen == Switch::on, std::memory_order_release);
+        if (chosen == Switch::off) {
             shared_->derived.clear();
             const std::lock_guard lock(registry_);
             for (auto &record : records_) {
@@ -810,9 +814,9 @@ class ReadIndex {
     }
 
     // Set before the first view is captured.
-    void limits(Limits limits) {
-        shared_->limits = limits;
-        shared_->derived.limit(limits.derived_sets);
+    void limits(Limits bounds) {
+        shared_->limits = bounds;
+        shared_->derived.limit(bounds.derived_sets);
     }
 
     Statistics statistics() const {
