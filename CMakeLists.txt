@@ -4,6 +4,7 @@ include(GNUInstallDirs)
 include(CMakePackageConfigHelpers)
 option(GYLDAN_ENGINE_BUILD_TESTS "Build Engine tests" ${PROJECT_IS_TOP_LEVEL})
 option(GYLDAN_ENGINE_INSTALL "Generate install rules" ${PROJECT_IS_TOP_LEVEL})
+option(GYLDAN_ENGINE_READ_INDEX "Build the engine with its process-private read index" ON)
 if(PROJECT_IS_TOP_LEVEL)
     set(CMAKE_CXX_EXTENSIONS OFF)
 endif()
@@ -46,6 +47,11 @@ target_compile_options(gyldan_engine INTERFACE "$<$<CXX_COMPILER_ID:MSVC>:/bigob
 target_include_directories(gyldan_engine INTERFACE
     $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
     $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>)
+if(NOT GYLDAN_ENGINE_READ_INDEX)
+    # Replaces read_index_default.h for every target that uses the engine.
+    target_include_directories(gyldan_engine BEFORE INTERFACE
+        $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/cmake/read-index-off>)
+endif()
 target_link_libraries(gyldan_engine INTERFACE gyldan::core gyldan::object_table
     gyldan::generations gyldan::bplus_tree_radix gyldan::grow_list gyldan::key_encoding
     gyldan::json gyldan::validator)

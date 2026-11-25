@@ -15,6 +15,7 @@
 #include <gyldan/core/cursor.h>
 #include <gyldan/engine/model_layout.h>
 #include <gyldan/engine/pending_trie.h>
+#include <gyldan/engine/read_index.h>
 #include <gyldan/engine/schema.h>
 
 namespace gyldan::engine {
@@ -172,10 +173,14 @@ template <class Storage> class ModelView {
   public:
     using Layout = ModelLayout<Storage>;
 
+    // `stamp` is the database owner's attestation that `change` and `storage`
+    // come from one publication of the hydrated unit. A layer built from parts
+    // has none and reads its storage directly (ENG-48).
     struct Layer {
         core::Uuid handle;
         core::ChangeNumber change;
         typename Storage::View storage;
+        read_index::Stamp stamp{};
     };
 
     ModelView(std::vector<Layer> layers, core::DatabaseIdentity database,
@@ -250,7 +255,7 @@ template <class Storage> class ModelView {
                                       std::span<const SlotDelta> slots,
                                       std::span<const StoreDelta> stores) const {
         auto layers = layers_;
-        layers.front().change = change;
+        layers.front() = renamed(layers.front(), change);
         PendingDelta delta;
         for (const auto &record : instances) {
             delta = delta.with_instance(record.instance, record.concept_id);
@@ -303,8 +308,8 @@ template <class Storage> class ModelView {
             }
         }
         for (const auto &layer : layers_) {
-            if (const auto found = Layout::instance(layer.storage, instance)) {
-                return std::pair{found->concept_id, layer.handle};
+            if (const auto found = layer_instance(layer, instance).concept_id) {
+                return std::pair{*found, layer.handle};
             }
         }
         return std::nullopt;
@@ -328,9 +333,9 @@ template <class Storage> class ModelView {
             }
         }
         for (const auto &layer : layers_) {
-            const auto found = Layout::slot(layer.storage, slot);
+            auto found = layer_slot(layer, slot);
             if (found.found) {
-                return {found.value, layer.handle};
+                return {std::move(found.value), layer.handle};
             }
         }
         return {};
@@ -363,10 +368,9 @@ template <class Storage> class ModelView {
                 prefix, [&](const SlotDelta &slot) { accept(slot.slot, slot.value.has_value()); });
         }
         for (const auto &layer : layers_) {
-            Layout::for_slots(layer.storage, instance, property,
-                              [&](const auto &slot, const typename Layout::Slot &value) {
-                                  accept(slot, !value.tombstone);
-                              });
+            for (const auto &row : layer_listing(layer, instance, property)) {
+                accept(row.slot, !row.tombstone);
+            }
         }
         std::ranges::sort(result);
         return result;
@@ -481,7 +485,7 @@ template <class Storage> class ModelView {
             }
         };
         for (const auto &layer : layers_) {
-            for (const auto instance : Layout::instances_of(layer.storage, concept_id)) {
+            for (const auto instance : layer_members(layer, concept_id)) {
                 add(instance);
             }
         }
@@ -495,7 +499,100 @@ template <class Storage> class ModelView {
         return result;
     }
 
+    // The one way a layer's change is renamed. The result names a change its
+    // storage does not hold, so it carries no stamp.
+    static Layer renamed(const Layer &layer, core::ChangeNumber change) {
+        return Layer{layer.handle, change, layer.storage, {}};
+    }
+
+    // The layer's index, if its stamp attests it. An unstamped or altered
+    // layer reads its storage directly.
+    read_index::LayerIndex *index_of(const Layer &layer) const noexcept {
+        auto *index = layer.stamp.index_for(layer.handle, layer.change);
+        if (!index && counters_) {
+            counters_->counters.bypass(read_index::Bypass::no_stamp);
+        }
+        return index;
+    }
+
+    read_index::InstanceState layer_instance(const Layer &layer, core::Uuid instance) const {
+        const auto direct = [&] {
+            const auto found = Layout::instance(layer.storage, instance);
+            return read_index::InstanceState{found ? std::optional(found->concept_id)
+                                                   : std::nullopt};
+        };
+        if (auto *index = index_of(layer)) {
+            if (auto kept = index->read(read_index::LayerIndex::instances(), layer.stamp.lineage(),
+                                        layer.change,
+                                        model_detail::pending_instance_key(instance), direct)) {
+                return std::move(*kept);
+            }
+        }
+        return direct();
+    }
+
+    read_index::SlotState layer_slot(const Layer &layer, const core::PropertyRef &slot) const {
+        const auto direct = [&] {
+            auto found = Layout::slot(layer.storage, slot);
+            return read_index::SlotState{found.found, found.tombstone, std::move(found.value)};
+        };
+        if (auto *index = index_of(layer)) {
+            if (auto kept = index->read(read_index::LayerIndex::slots(), layer.stamp.lineage(),
+                                        layer.change, model_detail::pending_slot_key(slot),
+                                        direct)) {
+                return std::move(*kept);
+            }
+        }
+        return direct();
+    }
+
+    read_index::KeyListing layer_listing(const Layer &layer, core::Uuid instance,
+                                         std::string_view property) const {
+        const auto direct = [&] {
+            read_index::KeyListing rows;
+            Layout::for_slots(layer.storage, instance, property,
+                              [&](const auto &slot, const typename Layout::Slot &value) {
+                                  rows.push_back({slot, value.tombstone});
+                              });
+            return rows;
+        };
+        if (auto *index = index_of(layer)) {
+            if (auto kept = index->read(read_index::LayerIndex::listings(), layer.stamp.lineage(),
+                                        layer.change,
+                                        model_detail::pending_slot_prefix(instance, property),
+                                        direct)) {
+                return std::move(*kept);
+            }
+        }
+        return direct();
+    }
+
+    read_index::MemberListing layer_members(const Layer &layer, core::Uuid concept_id) const {
+        const auto direct = [&] { return Layout::instances_of(layer.storage, concept_id); };
+        if (auto *index = index_of(layer)) {
+            if (auto kept = index->read(read_index::LayerIndex::members(), layer.stamp.lineage(),
+                                        layer.change,
+                                        model_detail::pending_instance_key(concept_id), direct)) {
+                return std::move(*kept);
+            }
+        }
+        return direct();
+    }
+
+    static std::shared_ptr<read_index::detail::Shared>
+    counters_of(const std::vector<Layer> &layers) {
+        for (const auto &layer : layers) {
+            if (layer.stamp.present()) {
+                return layer.stamp.shared();
+            }
+        }
+        return {};
+    }
+
     std::vector<Layer> layers_;
+    // The index counters of the first stamped layer, where a bypass by an
+    // unstamped layer of this view is counted.
+    std::shared_ptr<read_index::detail::Shared> counters_ = counters_of(layers_);
     core::DatabaseIdentity database_;
     std::shared_ptr<const PendingDelta> pending_;
     std::shared_ptr<const ModelView> staged_schema_;

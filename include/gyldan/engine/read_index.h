@@ -1,0 +1,734 @@
+// The engine's process-private read index (ENG-48, READ_INDEX_DESIGN.md).
+//
+// One LayerIndex per handle holds what reads of that handle's published
+// storage found. It is filled on demand, never stored, and never invalidated
+// by a commit: a new change appends touch marks to the entries it rewrote.
+//
+// A layer of a view may use its handle's index only through a Stamp, which a
+// database owner issues where a change and its storage are taken together from
+// one publication of the unit it has hydrated. A layer without a stamp, or with
+// a stamp that no longer matches its handle and change, reads storage directly.
+#pragma once
+#include <atomic>
+#include <cstdint>
+#include <functional>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <unordered_map>
+#include <utility>
+#include <vector>
+#include <gyldan/base/bytes.h>
+#include <gyldan/base/number.h>
+#include <gyldan/core/identities.h>
+#include <gyldan/core/numbers.h>
+#include <gyldan/core/definition.h>
+#include <gyldan/core/value.h>
+#include <gyldan/engine/read_index_default.h>
+#include <gyldan/engine/read_index_entry.h>
+
+namespace gyldan::engine::read_index {
+// Which history of a handle a layer was captured from. A non-incremental
+// re-hydration of the unit starts a new lineage.
+class Lineage : public base::TypedNumber<Lineage, std::uint64_t> {
+  public:
+    static constexpr Lineage first() noexcept {
+        return Lineage(1);
+    }
+
+  private:
+    friend struct base::NumberAccess;
+    friend class LineageCounter;
+
+    explicit constexpr Lineage(std::uint64_t value) noexcept : TypedNumber(value) {}
+
+    static constexpr Lineage from_representation(std::uint64_t value) noexcept {
+        return Lineage(value);
+    }
+};
+
+// Atomic because the catch-up replay receiver advances it without the
+// database's metadata mutex. It only increases for the life of the open
+// database.
+class LineageCounter {
+  public:
+    Lineage current() const noexcept {
+        return Lineage(value_.load(std::memory_order_acquire));
+    }
+
+    Lineage advance() noexcept {
+        return Lineage(value_.fetch_add(1, std::memory_order_acq_rel) + 1);
+    }
+
+  private:
+    std::atomic<std::uint64_t> value_{1};
+};
+
+// Changes each time a layer index drops its entries. It only increases for the
+// life of the open database, including across switching the index off and on.
+class RestartGeneration : public base::TypedNumber<RestartGeneration, std::uint64_t> {
+  public:
+    static constexpr RestartGeneration first() noexcept {
+        return RestartGeneration(1);
+    }
+
+    constexpr RestartGeneration next() const noexcept {
+        return RestartGeneration(raw() + 1);
+    }
+
+  private:
+    friend struct base::NumberAccess;
+
+    explicit constexpr RestartGeneration(std::uint64_t value) noexcept : TypedNumber(value) {}
+
+    static constexpr RestartGeneration from_representation(std::uint64_t value) noexcept {
+        return RestartGeneration(value);
+    }
+};
+
+class EventCount : public base::TypedNumber<EventCount, std::uint64_t> {
+  public:
+    static constexpr EventCount none() noexcept {
+        return EventCount(0);
+    }
+
+    constexpr bool is_none() const noexcept {
+        return raw() == 0;
+    }
+
+  private:
+    friend struct base::NumberAccess;
+    friend class Tally;
+
+    explicit constexpr EventCount(std::uint64_t value) noexcept : TypedNumber(value) {}
+
+    static constexpr EventCount from_representation(std::uint64_t value) noexcept {
+        return EventCount(value);
+    }
+};
+
+class Tally {
+  public:
+    void add() noexcept {
+        value_.fetch_add(1, std::memory_order_relaxed);
+    }
+
+    EventCount count() const noexcept {
+        return EventCount(value_.load(std::memory_order_relaxed));
+    }
+
+  private:
+    std::atomic<std::uint64_t> value_{0};
+};
+
+// How far a layer index catches up before it restarts instead (ENG-70).
+class ChangeGap : public base::TypedNumber<ChangeGap, std::uint64_t> {
+  public:
+    static constexpr ChangeGap standard() noexcept {
+        return ChangeGap(4096);
+    }
+
+    static constexpr ChangeGap between(core::ChangeNumber low, core::ChangeNumber high) noexcept {
+        return ChangeGap(core::ChangeNumberCodec::to_external(high) -
+                         core::ChangeNumberCodec::to_external(low));
+    }
+
+  private:
+    friend struct base::NumberAccess;
+
+    explicit constexpr ChangeGap(std::uint64_t value) noexcept : TypedNumber(value) {}
+
+    static constexpr ChangeGap from_representation(std::uint64_t value) noexcept {
+        return ChangeGap(value);
+    }
+};
+
+// Why a layer read its storage directly.
+enum class Bypass {
+    switched_off,
+    no_stamp,
+    older_stamp,
+    below_range,
+    catching_up,
+};
+
+struct Statistics {
+    EventCount hits = EventCount::none();
+    EventCount fetches = EventCount::none();
+    EventCount absorbed_changes = EventCount::none();
+    EventCount restarts = EventCount::none();
+    EventCount history_fetches = EventCount::none();
+    EventCount derived_hits = EventCount::none();
+    EventCount derived_computed = EventCount::none();
+    EventCount bypass_switched_off = EventCount::none();
+    EventCount bypass_no_stamp = EventCount::none();
+    EventCount bypass_older_stamp = EventCount::none();
+    EventCount bypass_below_range = EventCount::none();
+    EventCount bypass_catching_up = EventCount::none();
+};
+
+struct LayerStatistics {
+    EventCount hits = EventCount::none();
+    EventCount fetches = EventCount::none();
+    EventCount restarts = EventCount::none();
+    std::optional<core::ChangeNumber> range_low;
+    std::optional<core::ChangeNumber> range_high;
+};
+
+// What one layer's storage holds for one slot.
+struct SlotState {
+    bool found = false;
+    bool tombstone = false;
+    std::optional<core::Value> value;
+};
+
+// The concept of an instance whose row is in the layer, if it has one there.
+struct InstanceState {
+    std::optional<core::Uuid> concept_id;
+};
+
+struct KeyRow {
+    core::PropertyRef slot;
+    bool tombstone = false;
+};
+
+using KeyListing = std::vector<KeyRow>;
+using MemberListing = std::vector<core::Uuid>;
+
+struct CreatedInstance {
+    core::Uuid instance;
+    core::Uuid concept_id;
+};
+
+enum class ChangeLists { complete, incomplete };
+
+// What one publication of a handle changed, as the layer index absorbs it.
+struct AbsorbedChange {
+    core::ChangeNumber change;
+    std::vector<core::PropertyRef> touched;
+    std::vector<CreatedInstance> created;
+    ChangeLists lists = ChangeLists::complete;
+};
+
+enum class HistoryOutcome { fetched, unavailable, rebuilding };
+
+// History, the lineage it belongs to and the rebuilding state, all read in one
+// metadata critical section of the database owner.
+struct HistoryFetch {
+    HistoryOutcome outcome = HistoryOutcome::unavailable;
+    Lineage lineage = Lineage::first();
+    std::vector<AbsorbedChange> changes;
+};
+
+// The changes of `handle` after `after` up to and including `through`.
+using HistorySource = std::function<HistoryFetch(const core::Uuid &handle, core::ChangeNumber after,
+                                                 core::ChangeNumber through)>;
+
+namespace detail {
+struct TextHash {
+    using is_transparent = void;
+
+    std::size_t operator()(std::string_view text) const noexcept {
+        return std::hash<std::string_view>{}(text);
+    }
+};
+
+template <class Value>
+using Table = std::unordered_map<std::string, VersionedEntry<Value>, TextHash, std::equal_to<>>;
+
+inline std::string_view text_of(base::ByteView bytes) noexcept {
+    return {reinterpret_cast<const char *>(bytes.data()), bytes.size()};
+}
+
+struct Counters {
+    Tally hits, fetches, absorbed_changes, restarts, history_fetches, derived_hits,
+        derived_computed, bypass_switched_off, bypass_no_stamp, bypass_older_stamp,
+        bypass_below_range, bypass_catching_up;
+
+    void bypass(Bypass reason) noexcept {
+        switch (reason) {
+        case Bypass::switched_off:
+            bypass_switched_off.add();
+            break;
+        case Bypass::no_stamp:
+            bypass_no_stamp.add();
+            break;
+        case Bypass::older_stamp:
+            bypass_older_stamp.add();
+            break;
+        case Bypass::below_range:
+            bypass_below_range.add();
+            break;
+        case Bypass::catching_up:
+            bypass_catching_up.add();
+            break;
+        }
+    }
+};
+
+// What every layer index of one database owner shares. It holds no layer, so
+// a layer index may keep it alive.
+struct Shared {
+    HistorySource history;
+    Counters counters;
+    std::atomic<bool> on{read_index_default == Switch::on};
+    ChangeGap gap_limit = ChangeGap::standard();
+
+    bool is_on() const noexcept {
+        return on.load(std::memory_order_acquire);
+    }
+};
+} // namespace detail
+
+// Keys of a layer's tables. The encodings are the caller's; the index only
+// compares them.
+struct EntryKeys {
+    base::Bytes slot;
+    base::Bytes listing;
+    base::Bytes instance;
+};
+
+using KeyOf = std::function<EntryKeys(const core::PropertyRef &)>;
+using InstanceKeyOf = std::function<base::Bytes(const core::Uuid &)>;
+
+class LayerIndex {
+  public:
+    template <class Value> using Table = detail::Table<Value>;
+
+    LayerIndex(core::Uuid handle, std::shared_ptr<detail::Shared> shared, KeyOf slot_keys,
+               InstanceKeyOf instance_key)
+        : handle_(handle), shared_(std::move(shared)), slot_keys_(std::move(slot_keys)),
+          instance_key_(std::move(instance_key)) {}
+
+    static constexpr Table<SlotState> LayerIndex::*slots() noexcept {
+        return &LayerIndex::slots_;
+    }
+
+    static constexpr Table<InstanceState> LayerIndex::*instances() noexcept {
+        return &LayerIndex::instances_;
+    }
+
+    static constexpr Table<KeyListing> LayerIndex::*listings() noexcept {
+        return &LayerIndex::listings_;
+    }
+
+    static constexpr Table<MemberListing> LayerIndex::*members() noexcept {
+        return &LayerIndex::members_;
+    }
+
+    // The entry for `key` as the layer's storage holds it at `change`, read
+    // through `fetch` on first use. Empty when this layer must read its
+    // storage directly for this call.
+    template <class Value, class Fetch>
+    std::optional<Value> read(Table<Value> LayerIndex::*table, Lineage stamp,
+                              core::ChangeNumber change, base::ByteView key, Fetch &&fetch) {
+        std::unique_lock lock(mutex_);
+        if (const auto refused = admit(lock, stamp, change)) {
+            shared_->counters.bypass(*refused);
+            return std::nullopt;
+        }
+        const auto text = detail::text_of(key);
+        auto &entries = this->*table;
+        if (const auto found = entries.find(text); found != entries.end()) {
+            if (const auto *kept = found->second.find(found->second.segment(change))) {
+                hits_.add();
+                shared_->counters.hits.add();
+                return *kept;
+            }
+        }
+        const auto generation = generation_;
+        lock.unlock();
+        Value value = fetch();
+        lock.lock();
+        fetches_.add();
+        shared_->counters.fetches.add();
+        // A value fetched outside the lock is kept only if the layer did not
+        // restart meanwhile and the reader's change is still inside the range.
+        if (generation_ == generation && covers(change)) {
+            auto &entry = entries.try_emplace(std::string(text)).first->second;
+            return entry.keep(entry.segment(change), std::move(value));
+        }
+        return value;
+    }
+
+    // Whether a layer stamped `stamp` at `change` is served by this index now,
+    // catching up as a lookup would. A derived set may be selected only if
+    // every layer of the view is.
+    bool serves(Lineage stamp, core::ChangeNumber change) {
+        std::unique_lock lock(mutex_);
+        return !admit(lock, stamp, change).has_value();
+    }
+
+    RestartGeneration generation() const {
+        const std::lock_guard lock(mutex_);
+        return generation_;
+    }
+
+    // The latest schema-touching change at or below `change`, inside the
+    // absorbed range. Phase 3 fills schema_changes_.
+    core::ChangeNumber schema_epoch(core::ChangeNumber change) const {
+        const std::lock_guard lock(mutex_);
+        const auto after = std::ranges::upper_bound(schema_changes_, change);
+        if (after == schema_changes_.begin()) {
+            return range_ ? range_->low : change;
+        }
+        return *(after - 1);
+    }
+
+    // Changes absorbed but not yet classified as schema or data, oldest first,
+    // with the instances each one touched or created.
+    struct Unclassified {
+        core::ChangeNumber change;
+        std::vector<core::Uuid> instances;
+    };
+
+    std::vector<Unclassified> unclassified_through(core::ChangeNumber change) const {
+        const std::lock_guard lock(mutex_);
+        std::vector<Unclassified> result;
+        for (const auto &item : unclassified_) {
+            if (item.change <= change) {
+                result.push_back(item);
+            }
+        }
+        return result;
+    }
+
+    enum class Classified { schema, data };
+
+    // Records the classification of the oldest unclassified change. Changes
+    // are classified in order, so the schema epoch of a change is settled once
+    // every change at or below it has been classified.
+    void classify(RestartGeneration generation, core::ChangeNumber change, Classified kind) {
+        const std::lock_guard lock(mutex_);
+        if (generation_ != generation || unclassified_.empty() ||
+            unclassified_.front().change != change) {
+            return;
+        }
+        unclassified_.erase(unclassified_.begin());
+        if (kind == Classified::schema) {
+            schema_changes_.push_back(change);
+        }
+    }
+
+    void drop() {
+        const std::lock_guard lock(mutex_);
+        restart(std::nullopt);
+        lineage_.reset();
+    }
+
+    LayerStatistics statistics() const {
+        const std::lock_guard lock(mutex_);
+        LayerStatistics result;
+        result.hits = hits_.count();
+        result.fetches = fetches_.count();
+        result.restarts = restarts_.count();
+        if (range_) {
+            result.range_low = range_->low;
+            result.range_high = range_->high;
+        }
+        return result;
+    }
+
+  private:
+    struct Range {
+        core::ChangeNumber low;
+        core::ChangeNumber high;
+    };
+
+    bool covers(core::ChangeNumber change) const noexcept {
+        return range_ && range_->low <= change && change <= range_->high;
+    }
+
+    // Empty when the layer is served. Catches the range up to `change`, which
+    // releases and retakes `lock` around the history fetch.
+    std::optional<Bypass> admit(std::unique_lock<std::mutex> &lock, Lineage stamp,
+                                core::ChangeNumber change) {
+        if (!shared_->is_on()) {
+            return Bypass::switched_off;
+        }
+        if (!lineage_) {
+            lineage_ = stamp;
+        } else if (stamp > *lineage_) {
+            // The unit's history was replaced since this index was filled.
+            restart(std::nullopt);
+            lineage_ = stamp;
+        } else if (stamp < *lineage_) {
+            return Bypass::older_stamp;
+        }
+        // Bootstrap and first publications may carry empty change lists
+        // (ENG-122), so no range includes the state before a handle's first
+        // change.
+        if (change == core::ChangeNumber::before_first()) {
+            return Bypass::below_range;
+        }
+        if (!range_) {
+            range_ = Range{change, change};
+            return std::nullopt;
+        }
+        if (change < range_->low) {
+            return Bypass::below_range;
+        }
+        if (change <= range_->high) {
+            return std::nullopt;
+        }
+        if (ChangeGap::between(range_->high, change) > shared_->gap_limit) {
+            restart(change);
+            return std::nullopt;
+        }
+        return catch_up(lock, stamp, change);
+    }
+
+    std::optional<Bypass> catch_up(std::unique_lock<std::mutex> &lock, Lineage stamp,
+                                   core::ChangeNumber change) {
+        const auto generation = generation_;
+        const auto after = range_->high;
+        // No index lock is held while the database's metadata mutex is taken.
+        lock.unlock();
+        HistoryFetch fetched;
+        bool failed = false;
+        try {
+            if (shared_->history) {
+                fetched = shared_->history(handle_, after, change);
+            }
+        } catch (...) {
+            failed = true;
+        }
+        lock.lock();
+        shared_->counters.history_fetches.add();
+        if (fetched.outcome == HistoryOutcome::rebuilding) {
+            return Bypass::catching_up;
+        }
+        if (!failed && shared_->history && fetched.lineage > stamp) {
+            // The history was replaced after this layer was captured. The
+            // layer is now of an older lineage and must not seed the range.
+            if (!lineage_ || fetched.lineage > *lineage_) {
+                restart(std::nullopt);
+                lineage_ = fetched.lineage;
+            }
+            return Bypass::older_stamp;
+        }
+        if (generation_ != generation || !lineage_ || *lineage_ != stamp) {
+            return Bypass::catching_up;
+        }
+        if (failed || fetched.outcome != HistoryOutcome::fetched || fetched.lineage != stamp) {
+            restart(change);
+            return std::nullopt;
+        }
+        for (const auto &item : fetched.changes) {
+            if (item.change <= range_->high) {
+                continue;
+            }
+            if (item.change != range_->high.next() || item.lists == ChangeLists::incomplete) {
+                restart(change);
+                return std::nullopt;
+            }
+            absorb(item);
+        }
+        if (range_->high < change) {
+            restart(change);
+        }
+        return std::nullopt;
+    }
+
+    void absorb(const AbsorbedChange &item) {
+        Unclassified pending{item.change, {}};
+        for (const auto &slot : item.touched) {
+            const auto keys = slot_keys_(slot);
+            mark(slots_, keys.slot, item.change);
+            mark(listings_, keys.listing, item.change);
+            mark(instances_, keys.instance, item.change);
+            pending.instances.push_back(slot.instance);
+        }
+        for (const auto &created : item.created) {
+            mark(instances_, instance_key_(created.instance), item.change);
+            mark(members_, instance_key_(created.concept_id), item.change);
+            pending.instances.push_back(created.instance);
+        }
+        unclassified_.push_back(std::move(pending));
+        range_->high = item.change;
+        shared_->counters.absorbed_changes.add();
+    }
+
+    template <class Value>
+    static void mark(Table<Value> &table, const base::Bytes &key, core::ChangeNumber change) {
+        table.try_emplace(std::string(detail::text_of(key))).first->second.touch(change);
+    }
+
+    // Drops the entries and marks. With a change, the range restarts there;
+    // without one it is left empty for the next eligible layer to seed.
+    void restart(std::optional<core::ChangeNumber> change) {
+        slots_.clear();
+        instances_.clear();
+        listings_.clear();
+        members_.clear();
+        unclassified_.clear();
+        schema_changes_.clear();
+        generation_ = generation_.next();
+        range_ = change ? std::optional(Range{*change, *change}) : std::nullopt;
+        restarts_.add();
+        shared_->counters.restarts.add();
+    }
+
+    core::Uuid handle_;
+    std::shared_ptr<detail::Shared> shared_;
+    KeyOf slot_keys_;
+    InstanceKeyOf instance_key_;
+    mutable std::mutex mutex_;
+    std::optional<Lineage> lineage_;
+    std::optional<Range> range_;
+    RestartGeneration generation_ = RestartGeneration::first();
+    Table<SlotState> slots_;
+    Table<InstanceState> instances_;
+    Table<KeyListing> listings_;
+    Table<MemberListing> members_;
+    std::vector<Unclassified> unclassified_;
+    std::vector<core::ChangeNumber> schema_changes_;
+    Tally hits_, fetches_, restarts_;
+};
+
+class ReadIndex;
+
+// A database owner's attestation that a layer's change and storage were taken
+// together from one publication of the unit it has hydrated, under the lineage
+// the stamp names. It attests one handle and change: a layer that is altered
+// afterwards no longer matches its stamp and reads directly.
+class Stamp {
+  public:
+    Stamp() = default;
+
+    // The index and lineage this layer may use, if the stamp attests it.
+    LayerIndex *index_for(const core::Uuid &handle, core::ChangeNumber change) const noexcept {
+        return index_ && handle_ == handle && change_ == change ? index_.get() : nullptr;
+    }
+
+    Lineage lineage() const noexcept {
+        return lineage_;
+    }
+
+    const std::shared_ptr<detail::Shared> &shared() const noexcept {
+        return shared_;
+    }
+
+    bool present() const noexcept {
+        return static_cast<bool>(index_);
+    }
+
+  private:
+    friend class ReadIndex;
+
+    Stamp(std::shared_ptr<LayerIndex> index, std::shared_ptr<detail::Shared> shared,
+          Lineage lineage, core::Uuid handle, core::ChangeNumber change)
+        : index_(std::move(index)), shared_(std::move(shared)), lineage_(lineage), handle_(handle),
+          change_(change) {}
+
+    std::shared_ptr<LayerIndex> index_;
+    std::shared_ptr<detail::Shared> shared_;
+    Lineage lineage_ = Lineage::first();
+    core::Uuid handle_{};
+    core::ChangeNumber change_ = core::ChangeNumber::before_first();
+};
+
+// The read index of one open database. The database owner holds it for as
+// long as it is open.
+class ReadIndex {
+  public:
+    ReadIndex(KeyOf slot_keys, InstanceKeyOf instance_key)
+        : shared_(std::make_shared<detail::Shared>()), slot_keys_(std::move(slot_keys)),
+          instance_key_(std::move(instance_key)) {}
+
+    // Set once, before the first view is captured.
+    void history_source(HistorySource source) {
+        shared_->history = std::move(source);
+    }
+
+    // The stamp for a layer of `handle` at `change`. The caller holds the
+    // critical section in which it looked that publication up, so that the
+    // lineage read here is the publication's.
+    Stamp attest(const core::Uuid &handle, core::ChangeNumber change) {
+        if (read_index_build == Build::without_index) {
+            return {};
+        }
+        const std::lock_guard lock(registry_);
+        auto &record = records_[handle];
+        if (!record.index) {
+            record.index =
+                std::make_shared<LayerIndex>(handle, shared_, slot_keys_, instance_key_);
+        }
+        return Stamp(record.index, shared_, record.lineage.current(), handle, change);
+    }
+
+    Lineage lineage(const core::Uuid &handle) {
+        const std::lock_guard lock(registry_);
+        return records_[handle].lineage.current();
+    }
+
+    // Called where a unit's history is replaced, before the replacement.
+    void history_replaced(const core::Uuid &handle) {
+        const std::lock_guard lock(registry_);
+        records_[handle].lineage.advance();
+    }
+
+    // For tests and benchmarks. Switching off drops every layer's entries.
+    void set(Switch state) {
+        shared_->on.store(state == Switch::on, std::memory_order_release);
+        if (state == Switch::off) {
+            const std::lock_guard lock(registry_);
+            for (auto &record : records_) {
+                if (record.second.index) {
+                    record.second.index->drop();
+                }
+            }
+        }
+    }
+
+    Switch state() const noexcept {
+        return shared_->is_on() ? Switch::on : Switch::off;
+    }
+
+    void gap_limit(ChangeGap limit) {
+        shared_->gap_limit = limit;
+    }
+
+    Statistics statistics() const {
+        const auto &counters = shared_->counters;
+        Statistics result;
+        result.hits = counters.hits.count();
+        result.fetches = counters.fetches.count();
+        result.absorbed_changes = counters.absorbed_changes.count();
+        result.restarts = counters.restarts.count();
+        result.history_fetches = counters.history_fetches.count();
+        result.derived_hits = counters.derived_hits.count();
+        result.derived_computed = counters.derived_computed.count();
+        result.bypass_switched_off = counters.bypass_switched_off.count();
+        result.bypass_no_stamp = counters.bypass_no_stamp.count();
+        result.bypass_older_stamp = counters.bypass_older_stamp.count();
+        result.bypass_below_range = counters.bypass_below_range.count();
+        result.bypass_catching_up = counters.bypass_catching_up.count();
+        return result;
+    }
+
+    LayerStatistics statistics(const core::Uuid &handle) const {
+        const std::lock_guard lock(registry_);
+        const auto found = records_.find(handle);
+        return found == records_.end() || !found->second.index ? LayerStatistics{}
+                                                               : found->second.index->statistics();
+    }
+
+  private:
+    struct Record {
+        std::shared_ptr<LayerIndex> index;
+        LineageCounter lineage;
+    };
+
+    std::shared_ptr<detail::Shared> shared_;
+    KeyOf slot_keys_;
+    InstanceKeyOf instance_key_;
+    // Never held while the metadata mutex is acquired. Only a layer's own lock
+    // is taken under it, when the index is switched off.
+    mutable std::mutex registry_;
+    std::map<core::Uuid, Record> records_;
+};
+} // namespace gyldan::engine::read_index

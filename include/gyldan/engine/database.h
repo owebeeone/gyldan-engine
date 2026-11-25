@@ -12,6 +12,7 @@
 #include <optional>
 #include <set>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 #include <gyldan/base/uuid_source.h>
@@ -86,6 +87,9 @@ template <class Factory> class BasicDatabase {
         std::optional<core::Uuid> attempt;
         base::Bytes prior{};
         bool lazy_history = false;
+        // Whether `creations` and `touched` name everything this publication
+        // changed. The read index absorbs only complete lists.
+        read_index::ChangeLists lists = read_index::ChangeLists::complete;
 
         UnitHistoryMetadata history_metadata() const {
             return lazy_history ? UnitMetadata<Storage>::history_metadata(storage)
@@ -125,10 +129,101 @@ template <class Factory> class BasicDatabase {
         std::map<std::pair<core::Uuid, core::Uuid>, core::TransactionOutcome> outcomes;
         std::shared_ptr<Unit> root;
         std::string root_name;
-        bool rebuilding = false;
+        // Set under `metadata` by the replay receiver, which then replaces unit
+        // histories without it. Atomic so that a reader of the read index can
+        // test it.
+        std::atomic<bool> rebuilding{false};
+        std::thread::id rebuilder;
+        std::shared_ptr<read_index::ReadIndex> read_index =
+            std::make_shared<read_index::ReadIndex>(
+                [](const core::PropertyRef &slot) {
+                    return read_index::EntryKeys{
+                        model_detail::pending_slot_key(slot),
+                        model_detail::pending_slot_prefix(slot.instance, slot.property),
+                        model_detail::pending_instance_key(slot.instance)};
+                },
+                [](const core::Uuid &instance) {
+                    return model_detail::pending_instance_key(instance);
+                });
 
         State(core::Uuid id, Factory supplied) : logical(id), factory(std::move(supplied)) {
             drawn.insert(id);
+        }
+
+        // A layer taken from one publication of a hydrated unit, with the
+        // stamp that lets it use the read index. The caller is in the
+        // critical section that looked the publication up. While a catch-up
+        // replay is rebuilding, only the receiver's own thread stamps: it
+        // replaces histories without the metadata mutex.
+        Layer stamped(core::Uuid handle, core::ChangeNumber change,
+                      typename Storage::View storage) const {
+            if (rebuilding && std::this_thread::get_id() != rebuilder) {
+                return Layer{handle, change, std::move(storage), {}};
+            }
+            auto stamp = read_index->attest(handle, change);
+            return Layer{handle, change, std::move(storage), std::move(stamp)};
+        }
+
+        // The read index's history source: the changes of `handle` after
+        // `after` through `through`, with the lineage and the rebuilding state
+        // read in the same critical section.
+        read_index::HistoryFetch index_history(const core::Uuid &handle, core::ChangeNumber after,
+                                               core::ChangeNumber through) const {
+            read_index::HistoryFetch result;
+            std::vector<std::shared_ptr<const Publication>> points;
+            bool root_unit = false;
+            {
+                std::lock_guard lock(metadata);
+                if (rebuilding) {
+                    result.outcome = read_index::HistoryOutcome::rebuilding;
+                    return result;
+                }
+                result.lineage = read_index->lineage(handle);
+                const auto found = units.find(handle);
+                if (found == units.end()) {
+                    return result;
+                }
+                const auto &unit = found->second;
+                root_unit = unit->parent.expired();
+                for (const auto &point : unit->history) {
+                    if (after < point->change && point->change <= through) {
+                        points.push_back(point);
+                    }
+                }
+            }
+            // Lists and created rows are read from pinned publications, outside
+            // the metadata mutex.
+            for (const auto &point : points) {
+                auto lists = point->history_metadata();
+                read_index::AbsorbedChange change{point->change, std::move(lists.touched), {},
+                                                  point->lists};
+                // Root bootstrap omits its lists by requirement (ENG-122).
+                if (root_unit && point->change == core::ChangeNumber::first()) {
+                    change.lists = read_index::ChangeLists::incomplete;
+                }
+                for (const auto &created : lists.creations) {
+                    const auto row = Layout::instance(point->storage, created);
+                    if (!row) {
+                        change.lists = read_index::ChangeLists::incomplete;
+                        break;
+                    }
+                    change.created.push_back({created, row->concept_id});
+                }
+                result.changes.push_back(std::move(change));
+            }
+            result.outcome = read_index::HistoryOutcome::fetched;
+            return result;
+        }
+
+        static void connect_read_index(const std::shared_ptr<State> &state) {
+            state->read_index->history_source(
+                [weak = std::weak_ptr<State>(state)](const core::Uuid &handle,
+                                                     core::ChangeNumber after,
+                                                     core::ChangeNumber through) {
+                    const auto owner = weak.lock();
+                    return owner ? owner->index_history(handle, after, through)
+                                 : read_index::HistoryFetch{};
+                });
         }
 
         enum class Refresh { current, last_admitted };
@@ -138,7 +233,8 @@ template <class Factory> class BasicDatabase {
             if (refresh == Refresh::current) {
                 const_cast<State *>(this)->refresh_unlocked(unit);
             }
-            std::vector<Layer> result{{unit->id, unit->latest->change, unit->latest->storage}};
+            std::vector<Layer> result{
+                stamped(unit->id, unit->latest->change, unit->latest->storage)};
             if (const auto parent = unit->parent.lock()) {
                 auto ancestors = unit->mode == core::HandleMode::cow
                                      ? unit->creation_base
@@ -175,7 +271,7 @@ template <class Factory> class BasicDatabase {
                 refresh_unlocked(unit);
             }
             const auto point = checkpoint_unlocked(unit, change);
-            std::vector<Layer> layers{{unit->id, point->change, point->storage}};
+            std::vector<Layer> layers{stamped(unit->id, point->change, point->storage)};
             layers.insert(layers.end(), point->base.begin(), point->base.end());
             return View(std::move(layers), identity);
         }
@@ -193,7 +289,7 @@ template <class Factory> class BasicDatabase {
                     throw core::KeyError(core::KeyFault::unknown_change);
                 }
                 const auto point = checkpoint_unlocked(current, coordinate.change);
-                layers.push_back({current->id, point->change, point->storage});
+                layers.push_back(stamped(current->id, point->change, point->storage));
                 current = current->parent.lock();
             }
             if (current) {
@@ -211,7 +307,7 @@ template <class Factory> class BasicDatabase {
                     throw base::Damaged(base::Damage::missing, "unit metadata ancestor");
                 }
                 const auto point = checkpoint_unlocked(found->second, coordinate.change);
-                layers.push_back({coordinate.handle, coordinate.change, point->storage});
+                layers.push_back(stamped(coordinate.handle, coordinate.change, point->storage));
             }
             return layers;
         }
@@ -277,6 +373,11 @@ template <class Factory> class BasicDatabase {
                                 item.link ? std::optional(item.link->attempt) : std::nullopt,
                                 item.link ? std::move(item.link->prior) : base::Bytes{},
                                 true});
+                // The oldest retained generation of a reloaded history may stand
+                // in for a pruned one, with lists that are not that change's.
+                if (!incremental && &item == &saved.front()) {
+                    publication->lists = read_index::ChangeLists::incomplete;
+                }
                 const auto first_at_change =
                     !previous_change || *previous_change != publication->change;
                 if (first_at_change) {
@@ -315,6 +416,9 @@ template <class Factory> class BasicDatabase {
             if (incremental) {
                 unit->history.insert(unit->history.end(), history.begin(), history.end());
             } else {
+                // A new lineage: the counter first, then the history, then the
+                // latest publication, in one uninterrupted region.
+                read_index->history_replaced(unit->id);
                 unit->history = std::move(history);
                 unit->creation_base = std::move(birth);
             }
@@ -3941,6 +4045,7 @@ template <class Factory> class BasicDatabase {
                     inconsistent();
                 }
             }
+            state_->rebuilder = std::this_thread::get_id();
             state_->rebuilding = true;
         }
 
@@ -4089,8 +4194,9 @@ template <class Factory> class BasicDatabase {
                     if (header.change) {
                         inconsistent();
                     }
-                    std::vector<Layer> layers{{candidate.unit->id, candidate.unit->latest->change,
-                                               candidate.unit->latest->storage}};
+                    std::vector<Layer> layers{state_->stamped(candidate.unit->id,
+                                                              candidate.unit->latest->change,
+                                                              candidate.unit->latest->storage)};
                     layers.insert(layers.end(), candidate.unit->latest->base.begin(),
                                   candidate.unit->latest->base.end());
                     candidate.base = View(std::move(layers), state_->identity);
@@ -4514,7 +4620,15 @@ template <class Factory> class BasicDatabase {
     using ReplayReceiver = BasicReplayReceiver<>;
 
     BasicDatabase(core::Uuid logical_uuid, Factory factory)
-        : state_(std::make_shared<State>(logical_uuid, std::move(factory))) {}
+        : state_(std::make_shared<State>(logical_uuid, std::move(factory))) {
+        State::connect_read_index(state_);
+    }
+
+    // The open database's read index: its switch and counters, for tests,
+    // benchmarks and the bindings that report them.
+    read_index::ReadIndex &read_index() const noexcept {
+        return *state_->read_index;
+    }
 
     core::Uuid uuid() const noexcept {
         return state_->logical;
