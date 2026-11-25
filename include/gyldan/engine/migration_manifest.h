@@ -46,7 +46,22 @@ inline std::string manifest_modules(json::Array modules) {
     return result;
 }
 
-inline core::MigrationDigest validate_manifest(std::string_view text) {
+struct ManifestRuntimeIdentity {
+    std::string runner;
+    std::string implementation;
+    std::string python_version;
+    std::string cache_tag;
+
+    friend bool operator==(const ManifestRuntimeIdentity &,
+                           const ManifestRuntimeIdentity &) = default;
+};
+
+struct ValidatedManifest {
+    ManifestRuntimeIdentity runtime;
+    core::MigrationDigest digest;
+};
+
+inline ValidatedManifest validate_manifest(std::string_view text) {
     using core::ValueError;
     using core::ValueFault;
     using core::migration_encoding::quoted;
@@ -86,7 +101,11 @@ inline core::MigrationDigest validate_manifest(std::string_view text) {
         if (canonical != text) {
             throw ValueError(ValueFault::invalid_migration);
         }
-        return core::migration_encoding::digest(text);
+        const auto read = [&](std::string_view field) {
+            return std::string(object.find(field)->as_string());
+        };
+        return {{read("runner"), read("implementation"), read("python_version"), read("cache_tag")},
+                core::migration_encoding::digest(text)};
     } catch (const json::KindMismatch &) {
         throw ValueError(ValueFault::invalid_migration);
     } catch (const json::ParseError &) {

@@ -414,6 +414,7 @@ template <class View> class Prepared final : public core::PreparedMigration::Sta
     Uuid migration;
     std::shared_ptr<const EndpointIdentity> endpoint;
     std::shared_ptr<core::MigrationRunner> runner;
+    std::optional<ValidatedManifest> script_manifest;
     core::MigrationProposal normalized;
     core::MigrationDigest proposal_hash;
     core::MigrationDigest topology_hash;
@@ -572,7 +573,7 @@ void build(Prepared<View> &result, core::MigrationProposal proposal, Next &&next
             encoding::digest(script.source) != script.source_digest) {
             invalid();
         }
-        (void)validate_manifest(script.runtime_manifest);
+        result.script_manifest = validate_manifest(script.runtime_manifest);
         check_storage_payload(origin, Value::string(script.source));
         check_storage_payload(origin, Value::string(script.runtime_manifest));
     }
@@ -718,13 +719,6 @@ inline std::string encoded_uuid(std::optional<Uuid> id) {
 struct Observation {
     std::optional<Value> value;
     std::string origin = "null";
-};
-
-struct AssignmentRefusal {
-    core::ValueFault fault;
-    std::string name;
-    Key key;
-    std::string reason;
 };
 
 inline std::string layer_origin(std::optional<Uuid> id) {
@@ -878,9 +872,8 @@ template <class View> class Trial {
     }
 
     void assign(std::string_view name, const Key &key, std::optional<Value> value) {
-        rejected_assignment.reset();
+        const auto *definition = property(record_, true, name);
         try {
-            const auto *definition = property(record_, true, name);
             if (!definition || !allows_output(*definition)) {
                 throw core::ValueError(core::ValueFault::invalid_migration_result);
             }
@@ -892,9 +885,10 @@ template <class View> class Trial {
                 validate_observed_value(*definition, key, *value);
             }
         } catch (const core::ValueError &error) {
-            rejected_assignment = AssignmentRefusal{error.reason(), std::string(name), key,
-                                                    assignment_reason(error.reason(), value)};
-            throw;
+            throw core::MigrationAssignmentError(
+                error, {record_, std::string(name), key},
+                definition ? std::optional(definition->definition) : std::nullopt,
+                assignment_reason(error.reason(), value));
         }
         writes.insert_or_assign({record_, std::string(name), key}, std::move(value));
     }
@@ -1055,7 +1049,6 @@ template <class View> class Trial {
     Slots writes;
     std::vector<core::MigrationReadEvidence> reads;
     std::vector<core::MigrationReadEvidence> retained_rows;
-    std::optional<AssignmentRefusal> rejected_assignment;
 
   private:
     void record_existence(Uuid record, bool target, const InstanceOrigin &found) {
@@ -1185,6 +1178,56 @@ inline std::string_view callback_reason(core::StateFault reason) {
     }
 }
 
+inline std::string_view callback_reason(core::ValueFault reason) {
+    switch (reason) {
+    case core::ValueFault::invalid_migration_result: {
+        return "invalid_migration_result";
+    }
+    case core::ValueFault::migration_dependency_missing: {
+        return "migration_dependency_missing";
+    }
+    case core::ValueFault::value_too_large: {
+        return "value_too_large";
+    }
+    case core::ValueFault::migration_cycle: {
+        return "migration_cycle";
+    }
+    case core::ValueFault::validator_failed: {
+        return "validator_failed";
+    }
+    case core::ValueFault::wrong_key_kind: {
+        return "wrong_key_kind";
+    }
+    case core::ValueFault::wrong_reference_target: {
+        return "wrong_reference_target";
+    }
+    case core::ValueFault::wrong_value_kind: {
+        return "wrong_value_kind";
+    }
+    default: {
+        return "migration_failed";
+    }
+    }
+}
+
+inline core::MigrationDigest attest_runtime(const ValidatedManifest &prepared,
+                                            std::string_view expected,
+                                            std::string_view supplied) {
+    if (expected == supplied) {
+        return prepared.digest;
+    }
+    try {
+        check_size(supplied, metadata_limit);
+        if (validate_manifest(supplied).runtime == prepared.runtime) {
+            throw core::StateError(core::StateFault::migration_dependency_changed);
+        }
+    } catch (const core::ValueError &) {
+        // A malformed or oversized manifest attests no usable identity.
+        throw core::StateError(core::StateFault::migration_runtime_mismatch);
+    }
+    throw core::StateError(core::StateFault::migration_runtime_mismatch);
+}
+
 struct TrialResult {
     std::vector<core::MigrationReportRow> issues;
     Slots writes;
@@ -1211,10 +1254,8 @@ TrialResult assess_record(Assessment<View> &assessment, const PinnedView<View> &
                 throw core::StateError(core::StateFault::migration_runner_unavailable);
             }
             const core::MigrationCallbackScope callback;
-            const auto manifest = change.runner->runtime_manifest();
-            if (manifest != script->runtime_manifest) {
-                throw core::StateError(core::StateFault::migration_runtime_mismatch);
-            }
+            const auto digest = attest_runtime(*change.script_manifest, script->runtime_manifest,
+                                               change.runner->runtime_manifest());
 
             struct Active {
                 Trial<View> &trial;
@@ -1231,7 +1272,7 @@ TrialResult assess_record(Assessment<View> &assessment, const PinnedView<View> &
             const Active active(*trial);
             TrialReader<View> old_record(trial, record, false);
             TrialTarget<View> new_record(trial, record);
-            assessment.runtime = encoding::digest(manifest);
+            assessment.runtime = digest;
             change.runner->invoke({change.migration, change.database, pin.topology.handle, record,
                                    *actual, pin.view.view_identity(), *pin.source, *pin.target,
                                    *script, core::MigrationMode::assessment, std::nullopt},
@@ -1240,29 +1281,16 @@ TrialResult assess_record(Assessment<View> &assessment, const PinnedView<View> &
         issues = trial->project(script.has_value());
         auto invalid = trial->validate();
         std::move(invalid.begin(), invalid.end(), std::back_inserter(issues));
+    } catch (const core::MigrationAssignmentError &error) {
+        const auto &slot = error.slot();
+        auto row = report_row(change, pin, MigrationOutcome::conversion_failed,
+                              error.report_reason(), true, slot.instance, actual, nullptr, slot.key);
+        row.definition = error.definition();
+        row.property = slot.property;
+        issues.push_back(std::move(row));
     } catch (const core::ValueError &error) {
-        const auto selected = error.reason();
-        auto reason = "migration_failed";
-        if (selected == core::ValueFault::invalid_migration_result) {
-            reason = "invalid_migration_result";
-        } else if (selected == core::ValueFault::migration_dependency_missing) {
-            reason = "migration_dependency_missing";
-        } else if (selected == core::ValueFault::value_too_large) {
-            reason = "value_too_large";
-        } else if (selected == core::ValueFault::migration_cycle) {
-            reason = "migration_cycle";
-        }
-        if (const auto &refused = trial->rejected_assignment;
-            refused && refused->fault == selected) {
-            auto row = report_row(change, pin, MigrationOutcome::conversion_failed, refused->reason,
-                                  true, record, actual,
-                                  trial->property(record, true, refused->name), refused->key);
-            row.property = refused->name;
-            issues.push_back(std::move(row));
-        } else {
-            issues.push_back(report_row(change, pin, MigrationOutcome::conversion_failed, reason,
-                                        true, record, actual));
-        }
+        issues.push_back(report_row(change, pin, MigrationOutcome::conversion_failed,
+                                    callback_reason(error.reason()), true, record, actual));
     } catch (const core::KeyError &) {
         issues.push_back(report_row(change, pin, MigrationOutcome::conversion_failed,
                                     "migration_failed", true, record, actual));

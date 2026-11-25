@@ -486,7 +486,7 @@ void preflight_requires_its_live_publisher_to_be_idle() {
 
 class ImmediateValidatorRunner final : public core::MigrationRunner {
   public:
-    enum class Response { propagate, correct, fail_separately };
+    enum class Response { propagate, correct, fail_with_same_reason, fail_separately };
 
     std::string runtime_manifest() const override {
         return std::string(runtime);
@@ -505,6 +505,9 @@ class ImmediateValidatorRunner final : public core::MigrationRunner {
         }
         if (response == Response::fail_separately) {
             throw core::ValueError(core::ValueFault::migration_failed);
+        }
+        if (response == Response::fail_with_same_reason) {
+            throw core::ValueError(core::ValueFault::validator_failed);
         }
         target.set("value", Key::none(), integer(2));
     }
@@ -548,15 +551,22 @@ void rejected_assignments_are_named_and_do_not_enter_the_target() {
         runner->response = ImmediateValidatorRunner::Response::correct;
         require(root.check_migrations(prepared).eligible(),
                 "a caught assignment refusal prevented a valid replacement");
-        runner->response = ImmediateValidatorRunner::Response::fail_separately;
-        const auto unrelated = root.check_migrations(prepared, [&](const auto &row) {
-            require(row.outcome == MigrationOutcome::conversion_failed && row.blocks_publication &&
-                        row.reason == "migration_failed" && row.property.empty() && !row.key,
-                    "an unrelated converter failure was blamed on a caught assignment");
-            return true;
-        });
-        require(!unrelated.eligible() && unrelated.blocking_count() == 1,
-                "an unrelated converter error after a caught assignment was lost");
+        for (const auto &[response, reason] :
+             {std::pair{ImmediateValidatorRunner::Response::fail_separately, "migration_failed"},
+              std::pair{ImmediateValidatorRunner::Response::fail_with_same_reason,
+                        "validator_failed"}}) {
+            runner->response = response;
+            const auto unrelated = root.check_migrations(prepared, [&](const auto &row) {
+                require(row.outcome == MigrationOutcome::conversion_failed &&
+                            row.blocks_publication && row.reason == reason &&
+                            row.property.empty() && !row.definition && !row.key,
+                        "an unrelated converter failure was blamed on a caught assignment");
+                return true;
+            });
+            require(unrelated.complete() && !unrelated.eligible() &&
+                        unrelated.blocking_count() == 1,
+                    "an unrelated converter error after a caught assignment was lost");
+        }
     }
     require(root.get(record, "value") == integer(-5) &&
                 root.in_transaction() == core::InTransaction::none,
@@ -692,6 +702,208 @@ void actual_evidence_for_scalar_and_keyed_copy() {
                        "5bb9b58bfbd9a6c24d7c632a35e0edd075f6c9471b388497ab5f24f4eb99afe9",
                        "283fd69d73d7d8343ea13ba50e35d2416d72bd34ba6062007d1443daaaa19dc0"});
 }
+
+class ReferenceEvidenceRunner final : public core::MigrationRunner {
+  public:
+    enum class Observation { acquire, identity, schema };
+
+    ReferenceEvidenceRunner(Uuid peer, Uuid peer_concept)
+        : peer_(peer), peer_concept_(peer_concept) {}
+
+    std::string runtime_manifest() const override {
+        return std::string(runtime);
+    }
+
+    void invoke(const core::MigrationInvocation &, const core::MigrationRecordReader &source,
+                core::MigrationRecordTarget &target) override {
+        for (const auto *owner :
+             {&source, static_cast<const core::MigrationRecordReader *>(&target)}) {
+            const auto linked = owner->reference(peer_);
+            if (observation == Observation::identity) {
+                require(linked->record_id() == peer_ && linked->concept_id() == peer_concept_,
+                        "reference navigation lost its captured identity");
+            } else if (observation == Observation::schema) {
+                require(!linked->schema().graph.empty(),
+                        "reference navigation lost its captured graph");
+            }
+        }
+    }
+
+    Observation observation = Observation::acquire;
+
+  private:
+    Uuid peer_;
+    Uuid peer_concept_;
+};
+
+void reference_navigation_attests_only_observed_metadata() {
+    World world;
+    auto &root = world.root;
+    root.start_transaction();
+    const auto subject = root.create_instance(core::builtins::concept_id, "Subject");
+    const auto value = world.field(subject, "value", PropertyType::number);
+    const auto record = root.create_instance(subject, "");
+    root.set(record, "value", Key::none(), integer(7));
+    const auto peer_concept = root.create_instance(core::builtins::concept_id, "Peer");
+    const auto peer = root.create_instance(peer_concept, "");
+    root.commit();
+    require(subject == Uuid::parse("00000000-0000-4000-8000-000000000003") &&
+                value == Uuid::parse("00000000-0000-4000-8000-000000000004") &&
+                record == Uuid::parse("00000000-0000-4000-8000-000000000005") &&
+                peer_concept == Uuid::parse("00000000-0000-4000-8000-000000000006") &&
+                peer == Uuid::parse("00000000-0000-4000-8000-000000000007"),
+            "native reference fixture no longer matches Reference coordinates");
+
+    auto runner = std::make_shared<ReferenceEvidenceRunner>(peer, peer_concept);
+    root.set_migration_runner(runner);
+    auto properties = root.all_property_definitions(subject);
+    properties.push_back({Uuid::parse("00000000-0000-4000-8000-000000000100"),
+                          "group_name",
+                          PropertyType::string,
+                          Required::required,
+                          Value::string("A"),
+                          {}});
+    const std::string source = "class Trial:\n    pass\n";
+    const auto prepared = root.prepare_schema_change(world.change(
+        subject, std::move(properties),
+        {{source, "Trial", std::string(runtime), core::migration_encoding::digest(source)}}));
+    using Observation = ReferenceEvidenceRunner::Observation;
+    const auto check = [&](Observation observation, std::string_view read_hash,
+                           std::string_view scan_hash, std::string_view assessment_hash) {
+        runner->observation = observation;
+        const auto assessed = root.check_migrations(prepared, [&](const auto &row) {
+            require(row.record == record &&
+                        row.outcome == MigrationOutcome::passes_after_conversion,
+                    "an unrelated reference was incorrectly scanned as an affected record");
+            return true;
+        });
+        auto selected =
+            std::dynamic_pointer_cast<const engine::migration::Assessment<Database::View>>(
+                assessed.state());
+        require(assessed.eligible() && selected && selected->scans.size() == 1 &&
+                    selected->scans.front().first == root.uuid() &&
+                    selected->prepared->migration ==
+                        Uuid::parse("00000000-0000-4000-8000-000000000008") &&
+                    core::migration_encoding::hex(assessed.proposal_digest()) ==
+                        "bda9d52f1c8382a6fc25ac99ab1daf749aa6856c2c17f1708d6599440328b908" &&
+                    core::migration_encoding::hex(assessed.topology_digest()) ==
+                        "0faeb3ff674dcbe691685c1991d785f4db18070ec39114883617239ab77a6f45" &&
+                    core::migration_encoding::hex(assessed.read_set_digest()) == read_hash &&
+                    core::migration_encoding::hex(selected->scans.front().second) == scan_hash &&
+                    core::migration_encoding::hex(selected->assessment_hash) == assessment_hash,
+                "native reference evidence differs from matched Reference assessment");
+        return selected;
+    };
+    constexpr auto acquire_hash =
+        "d6a00d711d73833891a941c2060f1dbf14733d12cfe4cbcbcb3245dbce558ebc";
+    constexpr auto acquire_scan =
+        "060dadd853a86458f894be0b5d0297a3121bc9d6d0a084293b627105d6b8538e";
+    constexpr auto acquire_assessment =
+        "77a7c2a3058566be216701dd2acfa12ee07d6307becb9640d563f5435709467b";
+    const auto acquired =
+        check(Observation::acquire, acquire_hash, acquire_scan, acquire_assessment);
+    const auto identified =
+        check(Observation::identity, acquire_hash, acquire_scan, acquire_assessment);
+    const auto described = check(
+        Observation::schema, "5cbe8930dcf5247410bcf841cd3f94c0f55e88a19afd80ccc8b7ec82f57c1a76",
+        "47a64b1aa9a775063125ab63e1ab3564951edc0d1d5b31f4800f9794d315d280",
+        "47bfa26abdd822c76feb2b741013be59ad5636ae09e28fd89ae8097a1e191783");
+    namespace encoding = core::migration_encoding;
+    const auto baseline = encoding::read_set(acquired->reads);
+    require(baseline == encoding::read_set(identified->reads),
+            "observing the record/concept identity changed existence evidence");
+    std::set<std::pair<std::string, std::string>> baseline_peer;
+    for (const auto &read : acquired->reads) {
+        if (read.record == peer) {
+            baseline_peer.emplace(read.side, read.kind);
+        }
+    }
+    require(baseline_peer == std::set<std::pair<std::string, std::string>>{{"source", "existence"},
+                                                                           {"target", "existence"}},
+            "acquiring references implicitly observed peer schema");
+    auto filtered = described->reads;
+    const auto removed = std::erase_if(filtered, [&](const auto &read) {
+        if (read.record != peer || read.kind != "schema") {
+            return false;
+        }
+        const auto digest =
+            read.side == "source"
+                ? "74358985a7b4cba54ce4ff4f3ef22d9c5c0a8fe96bf6000c97a03b011e25c0bd"
+                : "9b851ef6d2f20d349c07c05714070d7535a3b65889e64f8a4acd3f8ef8b03ba2";
+        require(!read.definition && read.property.empty() && read.key.is_none() &&
+                    encoding::hex(read.digest) == digest,
+                "explicit peer schema row did not describe its captured binding");
+        return true;
+    });
+    require(removed == 2 && encoding::read_set(filtered) == baseline,
+            "explicit peer schema reads changed other observations");
+}
+
+class MutableManifestRunner final : public core::MigrationRunner {
+  public:
+    std::string runtime_manifest() const override {
+        return manifest;
+    }
+
+    void invoke(const core::MigrationInvocation &, const core::MigrationRecordReader &,
+                core::MigrationRecordTarget &) override {
+        ++calls;
+    }
+
+    std::string manifest{runtime};
+    int calls = 0;
+};
+
+void malformed_and_changed_runtime_manifests_refuse_before_invoke() {
+    World world;
+    auto &root = world.root;
+    root.start_transaction();
+    const auto subject = root.create_instance(core::builtins::concept_id, "Sample");
+    root.create_instance(subject, "");
+    root.commit();
+    auto runner = std::make_shared<MutableManifestRunner>();
+    root.set_migration_runner(runner);
+    const std::string source = "class Trial:\n    pass\n";
+    const auto prepared = root.prepare_schema_change(world.change(
+        subject, {},
+        {{source, "Trial", std::string(runtime), core::migration_encoding::digest(source)}}));
+    const auto unchanged = root.check_migrations(prepared);
+    require(unchanged.eligible() && runner->calls == 1 &&
+                unchanged.runtime_digest() == core::migration_encoding::digest(runtime),
+            "unchanged canonical runtime did not invoke the converter");
+    const auto replace = [](std::string_view original, std::string_view updated) {
+        std::string manifest(runtime);
+        manifest.replace(manifest.find(original), original.size(), updated);
+        return manifest;
+    };
+    const auto wrong_environment = replace(std::string(64, 'a'), std::string(64, 'b'));
+    const auto wrong_modules = replace("\"modules\":[]", "\"modules\":[[\"dependency\",\"" +
+                                                             std::string(64, 'a') + "\"]]");
+    const auto wrong_implementation = replace("\"cpython\"", "\"other\"");
+    const auto wrong_python = replace("\"3.13.5\"", "\"3.13.6\"");
+    const auto wrong_cache = replace("\"native-fixture\"", "\"other\"");
+    const auto wrong_runner = replace("gyldan.python_migration.v1", "other");
+    for (const auto &[manifest, reason] :
+         {std::pair{wrong_environment, "migration_dependency_changed"},
+          std::pair{wrong_modules, "migration_dependency_changed"},
+          std::pair{wrong_implementation, "migration_runtime_mismatch"},
+          std::pair{wrong_python, "migration_runtime_mismatch"},
+          std::pair{wrong_cache, "migration_runtime_mismatch"},
+          std::pair{wrong_runner, "migration_runtime_mismatch"},
+          std::pair{std::string(runtime) + '\n', "migration_runtime_mismatch"},
+          std::pair{std::string("{"), "migration_runtime_mismatch"}}) {
+        runner->manifest = manifest;
+        const auto refused = root.check_migrations(prepared, [&](const auto &row) {
+            require(row.outcome == MigrationOutcome::unreadable && row.blocks_publication &&
+                        row.reason == reason,
+                    "runtime evidence did not give the expected refusal");
+            return true;
+        });
+        require(!refused.complete() && !refused.eligible() && !refused.runtime_digest() &&
+                    refused.blocking_count() == 1 && runner->calls == 1,
+                "invalid runtime identity still invoked the converter");
+    }
+}
 } // namespace
 
 int main() {
@@ -704,6 +916,8 @@ int main() {
         preflight_requires_its_live_publisher_to_be_idle();
         rejected_assignments_are_named_and_do_not_enter_the_target();
         actual_evidence_for_scalar_and_keyed_copy();
+        reference_navigation_attests_only_observed_metadata();
+        malformed_and_changed_runtime_manifests_refuse_before_invoke();
     } catch (const std::exception &error) {
         std::cerr << error.what() << '\n';
         return 1;
