@@ -765,19 +765,15 @@ class ReadIndex {
     // lineage read here is the publication's.
     Stamp attest(const core::Uuid &handle, core::ChangeNumber change,
                  FirstChange first_change = FirstChange::omitted) {
-        if constexpr (read_index_build == Build::without_index) {
-            static_cast<void>(handle);
-            static_cast<void>(change);
-            static_cast<void>(first_change);
-            return {};
-        } else {
+        // The build's own header decides whether a stamp is issued at all.
+        return StampIssue::stamp([&] {
             const std::lock_guard lock(registry_);
             auto &record = records_[handle];
             if (!record.index) {
                 record.index = std::make_shared<LayerIndex>(handle, shared_);
             }
             return Stamp(record.index, {record.lineage.current(), first_change}, handle, change);
-        }
+        });
     }
 
     Lineage lineage(const core::Uuid &handle) {
