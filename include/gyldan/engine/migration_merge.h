@@ -248,7 +248,7 @@ map_selection(const View &input, const View &receiving, Uuid record, Uuid actual
             return {input, steps, projected};
         });
     const auto &converted = converter.evaluate(record);
-    if (!converted.patch || converted.patch->slots.empty()) {
+    if (!converted.patch) {
         missing_dependency();
     }
     return converted.patch->slots;
@@ -319,7 +319,7 @@ prepare_migration_merge(const ModelView<Storage> &source, const ModelView<Storag
     if (!definitions.empty()) {
         for (const auto &item : target_graph) {
             const auto *before = descriptor(original_graph, item.concept_id);
-            if ((!before || encoding::graph({*before}) != encoding::graph({item})) &&
+            if (before && !metadata_detail::compatible_descriptor(*before, &item) &&
                 (subject(receiving, item.concept_id) || subject(source, item.concept_id))) {
                 conflicting_path();
             }
@@ -386,11 +386,57 @@ prepare_migration_merge(const ModelView<Storage> &source, const ModelView<Storag
             missing_dependency();
         }
 
+        const auto *mapping_definition = old;
+        auto mapping_path = target_tail;
+        std::optional<DetachedPath<View>> legacy;
+        bool pending_source_conversion = false;
+        if (all && !from.empty()) {
+            auto pending = resolve_stored_path(source, record);
+            pending_source_conversion = !pending.steps.empty();
+            if (!pending.steps.empty()) {
+                const auto *initial = descriptor(pending.steps.front().source.graph, actual);
+                const bool selects_legacy_input =
+                    std::ranges::any_of(intents, [&](const auto *write) {
+                        const auto &slot = write->slot;
+                        const auto *definition = binding(initial, slot.property);
+                        const auto input =
+                            pending.source.resolve_slot(record, slot.property, slot.key);
+                        return definition && permits_key(*definition, slot.key) &&
+                               input.layer == source.layers().front().handle &&
+                               input.value == write->value &&
+                               std::ranges::any_of(pending.steps, [&](const auto &step) {
+                                   return std::ranges::binary_search(step.input_definitions,
+                                                                     definition->definition);
+                               });
+                    });
+                if (selects_legacy_input) {
+                    const auto first = std::ranges::find(to, pending.steps.front().migration,
+                                                         &StoredTransition::id);
+                    if (!source_tail.empty() && !target_tail.empty()) {
+                        conflicting_path();
+                    }
+                    if (!source_tail.empty() || first == to.end()) {
+                        missing_dependency();
+                    }
+                    // An owned legacy input still belongs to this selection.
+                    // Map it from the child's pinned source under receiving authority.
+                    mapping_path =
+                        std::span(to).subspan(static_cast<std::size_t>(first - to.begin()));
+                    legacy = std::move(pending);
+                    mapping_definition = descriptor(legacy->steps.front().source.graph, actual);
+                }
+            }
+        }
+
         bool map = false;
-        std::vector<const MergeWrite *> direct;
+        std::vector<const MergeWrite *> direct, mapping_intents;
         for (const auto *intent : intents) {
             const auto &slot = intent->slot;
-            const auto *old_binding = binding(old, slot.property);
+            const auto *input_binding = binding(mapping_definition, slot.property);
+            const bool maps_from_legacy = legacy && input_binding;
+            const auto *old_binding =
+                maps_from_legacy ? input_binding : binding(old, slot.property);
+            const auto path = maps_from_legacy ? mapping_path : target_tail;
             const auto *target_binding = binding(target, slot.property);
             if (!old_binding) {
                 if (target_binding || (!all && intent->value)) {
@@ -404,9 +450,9 @@ prepare_migration_merge(const ModelView<Storage> &source, const ModelView<Storag
                                                         slot.property);
                                             return uses_value(edge, previous);
                                         }) &&
-                    !resolve_stored_path(source, record).steps.empty()) {
-                    // A raw legacy slot on a lazy source is not a target
-                    // assignment. Refuse rather than dropping an own input.
+                    pending_source_conversion) {
+                    // A retired slot that never obtained an approved
+                    // interpretation cannot be dropped as a no-op.
                     missing_dependency();
                 }
                 continue; // An obsolete, unbound storage slot has no selected interpretation.
@@ -416,32 +462,35 @@ prepare_migration_merge(const ModelView<Storage> &source, const ModelView<Storag
                     path, [&](const auto &edge) { return changes_value(edge, definition); });
             };
             const bool forward_input =
-                source_tail.empty() && std::ranges::any_of(target_tail, [&](const auto &edge) {
+                source_tail.empty() && std::ranges::any_of(path, [&](const auto &edge) {
                     return uses_value(edge, old_binding);
                 });
             const bool compatible = copy_compatible(old_binding, target_binding) &&
                                     !changed_in(source_tail, old_binding) &&
-                                    !changed_in(target_tail, target_binding);
+                                    !changed_in(path, target_binding);
+            if (!legacy || maps_from_legacy) {
+                mapping_intents.push_back(intent);
+            }
             if (compatible) {
                 direct.push_back(intent);
             }
             if (!compatible || forward_input) {
-                if (!source_tail.empty() && !target_tail.empty()) {
+                if (!source_tail.empty() && !path.empty()) {
                     conflicting_path();
                 }
-                if (!source_tail.empty() || target_tail.empty()) {
+                if (!source_tail.empty() || path.empty() || (legacy && !maps_from_legacy)) {
                     missing_dependency();
                 }
                 map = true;
             }
         }
         auto child = source;
-        if (!from.empty() && (map || std::ranges::any_of(direct, [&](const auto *intent) {
-                                  return std::ranges::any_of(from, [&](const auto &edge) {
-                                      return changes_value(edge,
-                                                           binding(old, intent->slot.property));
-                                  });
-                              }))) {
+        if (!legacy && !from.empty() &&
+            (map || std::ranges::any_of(direct, [&](const auto *intent) {
+                 return std::ranges::any_of(from, [&](const auto &edge) {
+                     return changes_value(edge, binding(old, intent->slot.property));
+                 });
+             }))) {
             const auto &conversion = child_conversion.evaluate(record);
             if (conversion.patch) {
                 child = project_patch(source, *conversion.patch);
@@ -451,12 +500,16 @@ prepare_migration_merge(const ModelView<Storage> &source, const ModelView<Storag
         std::vector<MergeWrite> selected;
         for (const auto *intent : direct) {
             const auto &slot = intent->slot;
-            selected.push_back({slot, child.try_get(record, slot.property, slot.key)});
+            const auto &input =
+                legacy && binding(mapping_definition, slot.property) ? legacy->source : child;
+            selected.push_back({slot, input.try_get(record, slot.property, slot.key)});
         }
         if (map) {
-            append_writes(selected, map_selection(child, destination, record, actual, *old,
-                                                  target_graph, target_tail, intents, database,
-                                                  destination_label, destination_runner));
+            const auto &input = legacy ? legacy->source : child;
+            append_writes(selected,
+                          map_selection(input, destination, record, actual, *mapping_definition,
+                                        target_graph, mapping_path, mapping_intents, database,
+                                        destination_label, destination_runner));
         }
 
         const DetachedConversion *local = nullptr;

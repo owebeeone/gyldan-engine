@@ -3605,10 +3605,19 @@ template <class Factory> class BasicDatabase {
                                         ? source_runner
                                         : receiving_endpoint->second->migration_runner;
                 }
+                std::set<core::Uuid> logical_owners;
+                for (const auto &slot : selection) {
+                    const auto origin = source.instance_origin(slot.instance);
+                    if (origin && !destination.instance_origin(slot.instance) &&
+                        migration::merge_detail::subject(source, origin->first)) {
+                        logical_owners.insert(slot.instance);
+                    }
+                }
                 auto effects = migration::prepare_migration_merge(
-                    source, destination, merge::detail::collect(from, to, selection, all, true),
-                    all, database->logical, child->label, parent->label, source_runner,
-                    parent_runner, [&] { return next(); }, selection);
+                    source, destination,
+                    merge::detail::collect(from, to, selection, all, true, logical_owners), all,
+                    database->logical, child->label, parent->label, source_runner, parent_runner,
+                    [&] { return next(); }, selection);
                 plan = std::move(effects.plan);
                 stores = std::move(effects.stores);
                 merge::validate(plan, to);

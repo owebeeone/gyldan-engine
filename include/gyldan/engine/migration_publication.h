@@ -362,7 +362,16 @@ bool require_direct_tail(Uuid publisher, const View &pending,
         if (pin.affected) {
             auto target_ids = ids;
             target_ids.insert(target_ids.end(), effects.concepts.begin(), effects.concepts.end());
-            graphs.after = capture_graph(CandidateSchema(view, publisher, effects), target_ids);
+            try {
+                graphs.after = capture_graph(CandidateSchema(view, publisher, effects), target_ids);
+            } catch (const base::Damaged &error) {
+                // The pinned graph above was valid. A contradictory combination
+                // introduced by the proposed edit is a refused schema change.
+                if (error.reason() != base::Damage::inconsistent) {
+                    throw;
+                }
+                throw core::ValueError(core::ValueFault::migration_conflict);
+            }
         } else {
             graphs.after = graphs.before;
         }

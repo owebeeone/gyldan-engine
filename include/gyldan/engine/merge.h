@@ -3,6 +3,7 @@
 #pragma once
 #include <algorithm>
 #include <optional>
+#include <set>
 #include <span>
 #include <string_view>
 #include <utility>
@@ -247,10 +248,13 @@ template <class Child, class Parent> class Planner {
         endpoints(child, parent);
     }
 
-    void select(core::PropertyRef slot) {
+    void select(core::PropertyRef slot, bool inspect_absence = false) {
         core::require_property_name(slot.property);
         (void)child_.concept_of(
             slot.instance); // Named unknown owner is a KeyError even if its slot is absent.
+        if (inspect_absence) {
+            logical_slots_.push_back(slot);
+        }
         if (std::ranges::none_of(slots_,
                                  [&](const auto &previous) { return same_slot(previous, slot); })) {
             slots_.push_back(std::move(slot));
@@ -295,7 +299,13 @@ template <class Child, class Parent> class Planner {
                 const auto previous = receiving_record
                                           ? parent_.try_get(slot.instance, slot.property, slot.key)
                                           : std::nullopt;
-                if ((!value && !receiving_record) || (!inspect_equal_ && value == previous)) {
+                if (!inspect_equal_ && value == previous) {
+                    continue;
+                }
+                if (!value && !receiving_record &&
+                    std::ranges::none_of(logical_slots_, [&](const auto &input) {
+                        return same_slot(input, slot);
+                    })) {
                     continue;
                 }
                 require_instance(slot.instance);
@@ -339,11 +349,14 @@ template <class Child, class Parent> class Planner {
     const Parent &parent_;
     bool inspect_equal_;
     std::vector<core::PropertyRef> slots_;
+    std::vector<core::PropertyRef> logical_slots_;
     MergePlan plan_;
 };
+
 template <class Child, class Parent>
 MergePlan collect(const Child &child, const Parent &parent,
-                  std::span<const core::PropertyRef> selection, bool all, bool inspect_equal) {
+                  std::span<const core::PropertyRef> selection, bool all, bool inspect_equal,
+                  const std::set<core::Uuid> &logical_owners = {}) {
     Planner planner(child, parent, inspect_equal);
     if (all) {
         for (const auto instance : child.own_creations()) {
@@ -352,7 +365,7 @@ MergePlan collect(const Child &child, const Parent &parent,
         child.for_each_own_slot([&](const core::PropertyRef &slot) { planner.select(slot); });
     } else {
         for (const auto &slot : selection) {
-            planner.select(slot);
+            planner.select(slot, logical_owners.contains(slot.instance));
         }
     }
     return planner.finish();
