@@ -374,17 +374,36 @@ bool require_direct_tail(Uuid publisher, const View &pending,
         }
         const auto &graphs = by_unit.at(pin.topology.handle);
         for (const auto &old : graphs.before) {
-            if (std::ranges::none_of(graphs.heads, [&](const auto head) {
-                    return derives_from(graphs.before, old.concept_id, head);
-                })) {
+            bool previously_protected = false;
+            bool prospectively_protected = false;
+            bool changed_heads = false;
+            for (const auto head : graphs.heads) {
+                const bool source_has_head = derives_from(graphs.before, old.concept_id, head);
+                const bool target_has_head = derives_from(graphs.after, old.concept_id, head);
+                previously_protected = previously_protected || source_has_head;
+                prospectively_protected = prospectively_protected || target_has_head;
+                changed_heads = changed_heads || source_has_head != target_has_head;
+            }
+            if (!previously_protected && !prospectively_protected) {
                 continue;
             }
+            // Ordinary inheritance cannot move old records into another
+            // migration path. For an empty concept pin the views that proved
+            // it empty, then allow ordinary creation under the new schema.
+            if (changed_heads &&
+                std::ranges::any_of(pin.view.instances_of(old.concept_id), [&](Uuid record) {
+                    return pin.view.concept_of(record) == old.concept_id;
+                })) {
+                throw core::StateError(core::StateFault::schema_changed);
+            }
             const auto &values = pin.topology.handle == publisher ? pending : pin.view;
-            if (!proves_compatible_additions(pin.view, values, graphs.after, old)) {
+            if (previously_protected &&
+                !proves_compatible_additions(pin.view, values, graphs.after, old)) {
                 throw core::StateError(core::StateFault::schema_changed);
             }
             const auto *next = descriptor(graphs.after, old.concept_id);
-            needs_authority = needs_authority || next->properties.size() != old.properties.size();
+            needs_authority = needs_authority || changed_heads ||
+                              next->properties.size() != old.properties.size();
             const auto &layers = pin.view.layers();
             for (std::size_t index = 1; index < layers.size(); ++index) {
                 if (by_unit.at(layers[index - 1].handle).cow) {

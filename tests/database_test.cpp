@@ -417,6 +417,113 @@ void guarded_publication_refuses_a_shadowing_overlay_head() {
             "ordinary commit exposed incompatible fallback through a protected overlay binding");
 }
 
+void ordinary_schema_commit_refuses_to_move_existing_records_into_a_migration() {
+    using Database = engine::BasicDatabase<Factory>;
+    Database database(database_id, {});
+    engine::CaptureJournal journal;
+    auto storage = database.open(base::CountingUuidSource{}, journal);
+    auto root = storage->get_handle("main");
+    const auto fixture = populate(root);
+    root.start_transaction();
+    root.install_migrations();
+    const auto unrelated = root.create_instance(core::builtins::concept_id, "Unrelated");
+    const auto intermediate = root.create_instance(core::builtins::concept_id, "Intermediate");
+    const auto work = root.create_instance(core::builtins::concept_id, "Work");
+    const auto vacant = root.create_instance(core::builtins::concept_id, "Vacant");
+    const auto vacant_early = root.create_instance(core::builtins::concept_id, "VacantEarly");
+    const auto vacant_overlay = root.create_instance(core::builtins::concept_id, "VacantOverlay");
+    const auto extend = [&](core::Uuid derived, core::Uuid parent) {
+        root.set(derived, "extends", core::Key::text(parent.text()),
+                 core::Value::reference(parent));
+    };
+    extend(work, intermediate);
+    root.create_property_definition(
+        work, "caption", {{"property_type", core::Key::none(), core::Value::string("string")}});
+    root.create_property_definition(
+        vacant_early, "caption",
+        {{"property_type", core::Key::none(), core::Value::string("string")}});
+    root.create_property_definition(
+        vacant_overlay, "caption",
+        {{"property_type", core::Key::none(), core::Value::string("string")}});
+    const auto caption = core::Value::string("prior caption");
+    const auto record = root.create_instance(work, "", {{"caption", core::Key::none(), caption}});
+    root.commit();
+
+    const auto note = core::Uuid::parse("00000000-0000-4000-8000-000000000774");
+    const core::ConceptDescriptor target{
+        fixture.concept_id,
+        "Thing",
+        {},
+        {{fixture.definition, "payload", core::PropertyType::unknown, core::Required::optional},
+         {note, "note", core::PropertyType::string, core::Required::optional}}};
+    const auto proposal = root.prepare_schema_change({fixture.concept_id,
+                                                      "add_note",
+                                                      {target},
+                                                      {},
+                                                      {},
+                                                      {},
+                                                      {note},
+                                                      core::ValidatorRetention::require_repair});
+    const auto checked = root.check_migrations(proposal, {});
+    require(checked.eligible(), "independent identity proposal was ineligible");
+    root.start_transaction();
+    root.stage_schema_change(root.transaction_info()->attempt, proposal, checked);
+    root.commit();
+
+    const auto fixed = root.fixed();
+    for (const auto derived : {intermediate, work}) {
+        root.start_transaction();
+        extend(derived, fixture.concept_id);
+        refuses<core::StateError>(core::StateFault::schema_changed, [&] { root.commit(); });
+        require(!root.transaction_info() && root.version() == fixed.version() &&
+                    !root.concept_is_a(work, fixture.concept_id) &&
+                    root.get(record, "caption") == caption &&
+                    fixed.get(record, "caption") == caption,
+                "refused inheritance changed the existing record or committed ancestry");
+    }
+
+    root.start_transaction();
+    extend(intermediate, unrelated);
+    const auto early =
+        root.create_instance(vacant_early, "", {{"caption", core::Key::none(), caption}});
+    extend(vacant_early, fixture.concept_id);
+    extend(vacant, fixture.concept_id);
+    const auto current_note = core::Value::string("current note");
+    const auto current =
+        root.create_instance(vacant, "", {{"note", core::Key::none(), current_note}});
+    root.commit();
+    require(root.concept_is_a(work, unrelated) && root.concept_is_a(vacant, fixture.concept_id) &&
+                root.get(current, "note") == current_note &&
+                root.get(early, "caption") == caption && !root.transaction_info(),
+            "ordinary extension failed for unrelated or empty initial data");
+
+    auto overlay = root.create_handle(core::HandleMode::overlay);
+    overlay.start_transaction();
+    const auto late =
+        overlay.create_instance(vacant_overlay, "", {{"caption", core::Key::none(), caption}});
+    overlay.set(vacant_overlay, "extends", core::Key::text(fixture.concept_id.text()),
+                core::Value::reference(fixture.concept_id));
+    overlay.commit();
+    require(overlay.get(late, "caption") == caption && !overlay.transaction_info() &&
+                !root.concept_is_a(vacant_overlay, fixture.concept_id),
+            "late overlay applied an inherited migration predating its own record");
+
+    auto replayed = engine::replay_changes(
+        typename Database::ReplayReceiver(Database(database_id, {})), journal.snapshot());
+    auto reopened = replayed.open(base::CountingUuidSource{});
+    const auto after = reopened->get_handle("main");
+    require(after.version() == root.version() && after.get(record, "caption") == caption &&
+                after.at(fixed.version()).get(record, "caption") == caption &&
+                !after.concept_is_a(work, fixture.concept_id) &&
+                after.get(current, "note") == current_note &&
+                after.get(early, "caption") == caption && !after.transaction_info(),
+            "replay lost a valid extension or recovered a refused inheritance edit");
+    const auto recovered_overlay = after.children().front();
+    require(recovered_overlay.get(late, "caption") == caption &&
+                !recovered_overlay.transaction_info(),
+            "replay applied a pre-birth migration to a late overlay's new record");
+}
+
 void guarded_publication_uses_one_caller_attempt_and_replays() {
     using Database = engine::BasicDatabase<Factory>;
     Database database(database_id, {});
@@ -2371,6 +2478,7 @@ int main(int argc, char **argv) {
         complete_capture_replays_without_historical_source_draws();
         ordinary_overlay_schema_commit_keeps_its_ancestor_capture();
         guarded_publication_refuses_a_shadowing_overlay_head();
+        ordinary_schema_commit_refuses_to_move_existing_records_into_a_migration();
         guarded_publication_uses_one_caller_attempt_and_replays();
         live_migration_commits_exact_values_and_replays_without_a_runner();
         live_and_replayed_publications_are_byte_identical_and_pool_free();

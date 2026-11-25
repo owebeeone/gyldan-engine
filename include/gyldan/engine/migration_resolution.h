@@ -348,15 +348,24 @@ DetachedPath<ModelView<Storage>> resolve_stored_path(const ModelView<Storage> &v
         return {selected_view(), {}, {}};
     }
     auto first = applied_prefix(selected_view(), actual, record, owner, stored, steps.size());
-    if (first == steps.size()) {
-        return {selected_view(), {}, {}};
-    }
-    auto source = receiving_source(selected_view(), steps[first].source);
-    while (!source.instance_origin(record)) {
-        if (++first == steps.size()) {
-            return {selected_view(), {}, {}};
+    std::optional<View> source;
+    for (; first != steps.size(); ++first) {
+        const auto &step = steps[first];
+        if (std::ranges::none_of(step.target.anchor.layers(),
+                                 [&](const auto &layer) { return layer.handle == owner; })) {
+            // receiving_step proved the closer owning layer was born with
+            // this target visible. A record created there is already current
+            // for this edge, even when the layer later acquires the subject.
+            continue;
         }
-        source = receiving_source(selected_view(), steps[first].source);
+        auto candidate = receiving_source(selected_view(), step.source);
+        if (candidate.instance_origin(record)) {
+            source = std::move(candidate);
+            break;
+        }
+    }
+    if (!source) {
+        return {selected_view(), {}, {}};
     }
     steps.erase(steps.begin(), steps.begin() + static_cast<std::ptrdiff_t>(first));
     std::map<Uuid, View> step_target_captures;
@@ -366,7 +375,7 @@ DetachedPath<ModelView<Storage>> resolve_stored_path(const ModelView<Storage> &v
         }
     }
     if (ending) {
-        return {std::move(source), std::move(steps), std::move(requested),
+        return {std::move(*source), std::move(steps), std::move(requested),
                 std::move(target_capture), std::move(step_target_captures)};
     }
     auto graph = capture_graph(authority, authority.visible_concepts());
@@ -376,7 +385,10 @@ DetachedPath<ModelView<Storage>> resolve_stored_path(const ModelView<Storage> &v
     auto effective = MigrationSchemaSnapshot{steps.back().target.id, *subject, view.version(),
                                              std::move(graph), {}};
     effective.digest = encoding::digest(encoding::graph(effective.graph));
-    return {std::move(source), std::move(steps), std::move(effective), {},
+    return {std::move(*source),
+            std::move(steps),
+            std::move(effective),
+            {},
             std::move(step_target_captures)};
 }
 } // namespace gyldan::engine::migration
