@@ -279,6 +279,18 @@ struct Shared {
 };
 } // namespace detail
 
+// Whether the lists of a handle's first change say everything that change
+// did. Root bootstrap publishes change 1 with empty lists by requirement
+// (ENG-122), so a root layer must not hold the state before it. A child's
+// first change is an ordinary commit.
+enum class FirstChange { complete, omitted };
+
+// What a stamp entitles its layer to.
+struct Claim {
+    Lineage lineage;
+    FirstChange first_change;
+};
+
 // A layer's entries, by the identities the model already uses. No lookup
 // builds a key or allocates.
 struct PropertyEntries {
@@ -401,7 +413,7 @@ class LayerIndex {
     // read through `fetch` on first use. Empty when this layer must read its
     // storage directly for this call.
     template <class At, class Fetch>
-    std::optional<typename At::Value> read(const At &at, Lineage stamp, core::ChangeNumber change,
+    std::optional<typename At::Value> read(const At &at, Claim stamp, core::ChangeNumber change,
                                            Fetch &&fetch) {
         std::unique_lock lock(mutex_);
         if (const auto refused = admit(lock, stamp, change)) {
@@ -450,7 +462,7 @@ class LayerIndex {
         core::ChangeNumber epoch;
     };
 
-    std::optional<SchemaPosition> schema_position(Lineage stamp, core::ChangeNumber change) {
+    std::optional<SchemaPosition> schema_position(Claim stamp, core::ChangeNumber change) {
         std::unique_lock lock(mutex_);
         if (admit(lock, stamp, change)) {
             return std::nullopt;
@@ -464,7 +476,7 @@ class LayerIndex {
     }
 
     // Whether the layer is served, without regard to classification.
-    bool serves(Lineage stamp, core::ChangeNumber change) {
+    bool serves(Claim stamp, core::ChangeNumber change) {
         std::unique_lock lock(mutex_);
         return !admit(lock, stamp, change).has_value();
     }
@@ -540,8 +552,9 @@ class LayerIndex {
 
     // Empty when the layer is served. Catches the range up to `change`, which
     // releases and retakes `lock` around the history fetch.
-    std::optional<Bypass> admit(std::unique_lock<std::mutex> &lock, Lineage stamp,
+    std::optional<Bypass> admit(std::unique_lock<std::mutex> &lock, Claim claim,
                                 core::ChangeNumber change) {
+        const auto stamp = claim.lineage;
         if (!shared_->is_on()) {
             return Bypass::switched_off;
         }
@@ -554,10 +567,10 @@ class LayerIndex {
         } else if (stamp < *lineage_) {
             return Bypass::older_stamp;
         }
-        // Bootstrap and first publications may carry empty change lists
-        // (ENG-122), so no range includes the state before a handle's first
-        // change.
-        if (change == core::ChangeNumber::before_first()) {
+        // A root's first change carries no lists (ENG-122), so a root's
+        // range never includes the state before it.
+        if (claim.first_change == FirstChange::omitted &&
+            change == core::ChangeNumber::before_first()) {
             return Bypass::below_range;
         }
         if (!range_) {
@@ -701,7 +714,11 @@ class Stamp {
     }
 
     Lineage lineage() const noexcept {
-        return lineage_;
+        return claim_.lineage;
+    }
+
+    Claim claim() const noexcept {
+        return claim_;
     }
 
     const std::shared_ptr<detail::Shared> &shared() const noexcept {
@@ -715,14 +732,14 @@ class Stamp {
   private:
     friend class ReadIndex;
 
-    Stamp(std::shared_ptr<LayerIndex> index, std::shared_ptr<detail::Shared> shared,
-          Lineage lineage, core::Uuid handle, core::ChangeNumber change)
-        : index_(std::move(index)), shared_(std::move(shared)), lineage_(lineage), handle_(handle),
+    Stamp(std::shared_ptr<LayerIndex> index, std::shared_ptr<detail::Shared> shared, Claim claim,
+          core::Uuid handle, core::ChangeNumber change)
+        : index_(std::move(index)), shared_(std::move(shared)), claim_(claim), handle_(handle),
           change_(change) {}
 
     std::shared_ptr<LayerIndex> index_;
     std::shared_ptr<detail::Shared> shared_;
-    Lineage lineage_ = Lineage::first();
+    Claim claim_{Lineage::first(), FirstChange::omitted};
     core::Uuid handle_{};
     core::ChangeNumber change_ = core::ChangeNumber::before_first();
 };
@@ -741,7 +758,8 @@ class ReadIndex {
     // The stamp for a layer of `handle` at `change`. The caller holds the
     // critical section in which it looked that publication up, so that the
     // lineage read here is the publication's.
-    Stamp attest(const core::Uuid &handle, core::ChangeNumber change) {
+    Stamp attest(const core::Uuid &handle, core::ChangeNumber change,
+                 FirstChange first_change = FirstChange::omitted) {
         if (read_index_build == Build::without_index) {
             return {};
         }
@@ -750,7 +768,8 @@ class ReadIndex {
         if (!record.index) {
             record.index = std::make_shared<LayerIndex>(handle, shared_);
         }
-        return Stamp(record.index, shared_, record.lineage.current(), handle, change);
+        return Stamp(record.index, shared_, {record.lineage.current(), first_change}, handle,
+                     change);
     }
 
     Lineage lineage(const core::Uuid &handle) {

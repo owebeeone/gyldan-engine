@@ -547,7 +547,7 @@ template <class Storage> class ModelView {
                                                    : std::nullopt};
         };
         if (auto *index = index_of(layer)) {
-            if (auto kept = index->read(read_index::InstanceAt{instance}, layer.stamp.lineage(),
+            if (auto kept = index->read(read_index::InstanceAt{instance}, layer.stamp.claim(),
                                         layer.change, direct)) {
                 return std::move(*kept);
             }
@@ -561,7 +561,7 @@ template <class Storage> class ModelView {
             return read_index::SlotState{found.found, found.tombstone, std::move(found.value)};
         };
         if (auto *index = index_of(layer)) {
-            if (auto kept = index->read(read_index::SlotAt{slot}, layer.stamp.lineage(),
+            if (auto kept = index->read(read_index::SlotAt{slot}, layer.stamp.claim(),
                                         layer.change, direct)) {
                 return std::move(*kept);
             }
@@ -581,7 +581,7 @@ template <class Storage> class ModelView {
         };
         if (auto *index = index_of(layer)) {
             if (auto kept = index->read(read_index::ListingAt{instance, property},
-                                        layer.stamp.lineage(), layer.change, direct)) {
+                                        layer.stamp.claim(), layer.change, direct)) {
                 return std::move(*kept);
             }
         }
@@ -591,7 +591,7 @@ template <class Storage> class ModelView {
     read_index::MemberListing layer_members(const Layer &layer, core::Uuid concept_id) const {
         const auto direct = [&] { return Layout::instances_of(layer.storage, concept_id); };
         if (auto *index = index_of(layer)) {
-            if (auto kept = index->read(read_index::MembersAt{concept_id}, layer.stamp.lineage(),
+            if (auto kept = index->read(read_index::MembersAt{concept_id}, layer.stamp.claim(),
                                         layer.change, direct)) {
                 return std::move(*kept);
             }
@@ -635,7 +635,7 @@ template <class Storage> class ModelView {
     // concept or a property definition, or an instance this view cannot
     // resolve.
     void classify(read_index::LayerIndex &index, const Layer &layer) const {
-        if (!index.serves(layer.stamp.lineage(), layer.change)) {
+        if (!index.serves(layer.stamp.claim(), layer.change)) {
             return;
         }
         const auto generation = index.generation();
@@ -661,7 +661,7 @@ template <class Storage> class ModelView {
                 }
                 classify(*index, layer);
                 const auto position =
-                    index->schema_position(layer.stamp.lineage(), layer.change);
+                    index->schema_position(layer.stamp.claim(), layer.change);
                 if (!position) {
                     return {};
                 }

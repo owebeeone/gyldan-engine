@@ -133,6 +133,29 @@ std::uint64_t pass(World &world) {
     return checksum;
 }
 
+// Equality queries alone, each one testing every instance of its concept.
+std::uint64_t query_pass(World &world) {
+    std::uint64_t matched = 0;
+    auto &handle = world.leaf();
+    for (std::size_t number = 0; number < world.concepts.size(); ++number) {
+        const auto rank = "rank" + std::to_string(number);
+        for (int value = 0; value < 7; ++value) {
+            matched += handle
+                           .find_ids(world.concepts[number],
+                                     Conditions::leaf(rank, Conditions::equals(integer(value))))
+                           .size();
+        }
+    }
+    return matched;
+}
+
+std::chrono::steady_clock::duration time_queries(World &world, std::uint64_t &matched) {
+    (void)query_pass(world);
+    const auto start = std::chrono::steady_clock::now();
+    matched = query_pass(world);
+    return std::chrono::steady_clock::now() - start;
+}
+
 struct Timed {
     std::uint64_t checksum = 0;
     std::chrono::steady_clock::duration first{};
@@ -181,13 +204,28 @@ void benchmark(Size size, bool check) {
               << milliseconds(without.repeated) << " ms\n"
               << "indexed  first " << milliseconds(with_index.first) << " ms, repeated "
               << milliseconds(with_index.repeated) << " ms\n";
+    std::uint64_t matched_indexed = 0;
+    std::uint64_t matched_direct = 0;
+    const auto indexed_queries = time_queries(indexed, matched_indexed);
+    const auto direct_queries = time_queries(direct, matched_direct);
+    require(matched_indexed == matched_direct, "indexed and direct queries disagree");
+    const auto queries = static_cast<double>(size.concepts) * 7;
+    std::cout << "equality queries, repeated: " << queries << " queries matching "
+              << matched_indexed << " instances\n"
+              << "direct   " << milliseconds(direct_queries) / queries << " ms per query\n"
+              << "indexed  " << milliseconds(indexed_queries) / queries << " ms per query\n";
 }
 } // namespace
 
 int main(int count, char **arguments) {
     try {
         const auto check = count > 1 && std::string_view(arguments[1]) == "check";
-        benchmark(check ? Size{9, 6, 2} : Size{70, 36, 4}, check);
+        // Optional arguments: concepts, instances per concept, passes.
+        Size size = check ? Size{9, 6, 2} : Size{70, 36, 4};
+        if (!check && count == 4) {
+            size = {std::stoi(arguments[1]), std::stoi(arguments[2]), std::stoi(arguments[3])};
+        }
+        benchmark(size, check);
     } catch (const std::exception &error) {
         std::cerr << error.what() << '\n';
         return 1;

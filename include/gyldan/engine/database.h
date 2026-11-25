@@ -151,7 +151,12 @@ template <class Factory> class BasicDatabase {
             if (rebuilding && std::this_thread::get_id() != rebuilder) {
                 return Layer{handle, change, std::move(storage), {}};
             }
-            auto stamp = read_index->attest(handle, change);
+            // Only the root's first change omits its lists (ENG-122). A handle
+            // is taken for the root until the root is known.
+            const auto first_change = root && root->id != handle
+                                          ? read_index::FirstChange::complete
+                                          : read_index::FirstChange::omitted;
+            auto stamp = read_index->attest(handle, change, first_change);
             return Layer{handle, change, std::move(storage), std::move(stamp)};
         }
 

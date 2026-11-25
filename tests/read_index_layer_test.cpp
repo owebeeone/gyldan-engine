@@ -109,7 +109,7 @@ struct Fixture {
                                   const std::function<void()> &during_fetch = {}) {
         auto *layer = stamp.index_for(handle, change(at));
         require(layer != nullptr, "the stamp does not attest this layer");
-        return layer->read(read_index::SlotAt{item}, stamp.lineage(), change(at), [&] {
+        return layer->read(read_index::SlotAt{item}, stamp.claim(), change(at), [&] {
             ++value_fetches;
             if (during_fetch) {
                 during_fetch();
@@ -178,8 +178,18 @@ void changes_outside_the_range_read_directly() {
     require(count(statistics.bypass_below_range) == 2, "both were counted as below the range");
 
     Fixture fresh;
-    require(!fresh.read(0, item, "zero"), "change 0 never seeds a range");
+    require(!fresh.read(0, item, "zero"), "a root's change 0 never seeds a range");
     require(!fresh.layer().range_low, "no range was seeded");
+
+    // A child's first change is an ordinary commit, so its range may start
+    // before it.
+    Fixture child;
+    const auto zero = child.index.attest(child.handle, change(0), read_index::FirstChange::complete);
+    require(held(child.read(zero, 0, item, "inherited")) == "inherited", "a child's change 0");
+    child.commit(1, {item});
+    const auto one = child.index.attest(child.handle, change(1), read_index::FirstChange::complete);
+    require(held(child.read(one, 1, item, "written")) == "written", "its first change is absorbed");
+    require(held(child.read(zero, 0, item, "wrong")) == "inherited", "and change 0 keeps its value");
 }
 
 void a_stamp_attests_one_handle_and_change() {
@@ -416,9 +426,9 @@ void schema_positions_follow_classification_in_order() {
     fixture.commit(7, {slot(2, "name")});
     fixture.commit(8, {slot(3, "name")});
     const auto at_eight = fixture.stamp(8);
-    require(!layer->schema_position(at_eight.lineage(), change(8)),
+    require(!layer->schema_position(at_eight.claim(), change(8)),
             "no position while absorbed changes are unclassified");
-    const auto base = layer->schema_position(seed.lineage(), change(5));
+    const auto base = layer->schema_position(seed.claim(), change(5));
     require(base && base->epoch == change(5), "the start of the range is the first epoch");
 
     const auto pending = layer->unclassified_through(change(8));
@@ -428,13 +438,13 @@ void schema_positions_follow_classification_in_order() {
     require(layer->unclassified_through(change(8)).size() == 3, "out of order is ignored");
     layer->classify(generation, change(6), LayerIndex::Classified::data);
     layer->classify(generation, change(7), LayerIndex::Classified::schema);
-    require(!layer->schema_position(at_eight.lineage(), change(8)), "change 8 is still open");
-    const auto at_six = layer->schema_position(fixture.stamp(6).lineage(), change(6));
-    const auto at_seven = layer->schema_position(fixture.stamp(7).lineage(), change(7));
+    require(!layer->schema_position(at_eight.claim(), change(8)), "change 8 is still open");
+    const auto at_six = layer->schema_position(fixture.stamp(6).claim(), change(6));
+    const auto at_seven = layer->schema_position(fixture.stamp(7).claim(), change(7));
     require(at_six && at_six->epoch == change(5), "a data change keeps the epoch");
     require(at_seven && at_seven->epoch == change(7), "a schema change starts an epoch");
     layer->classify(generation, change(8), LayerIndex::Classified::data);
-    const auto last = layer->schema_position(at_eight.lineage(), change(8));
+    const auto last = layer->schema_position(at_eight.claim(), change(8));
     require(last && last->epoch == change(7) && last->generation == generation, "settled");
 }
 } // namespace

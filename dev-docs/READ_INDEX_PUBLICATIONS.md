@@ -17,8 +17,8 @@ the index recognises one that is not. Line numbers are those of
 | Merge to parent (`merge_unit`) | a new change of the parent | Complete: the merged creations and the planned writes. Store-property writes are not listed, and the index holds no store properties. | Absorbed. |
 | Replayed commit (the replay receiver's publish step) | the recorded change | Complete: the candidate's creations and writes. | Absorbed. |
 | Root bootstrap, local and replayed | root change 1 | **Empty by requirement** (ENG-122), although it creates the built-in instances. | Never absorbed. See below. |
-| Root creation | root change 0 | Empty, and nothing is written. | Change 0 is in no range. |
-| Child creation, the child's publication | child change 0 | Empty, and nothing is written. | Change 0 is in no range. |
+| Root creation | root change 0 | Empty, and nothing is written. | A root's change 0 is in no range. |
+| Child creation, the child's publication | child change 0 | Empty, and nothing is written, so the lists are complete. | A child's range may start at change 0. Its change 1 is an ordinary commit. |
 | Child creation, the parent's publication | the parent's current change again | Empty. It writes the child registry, which is metadata. | Not a new change, so nothing is absorbed. |
 | Close | the unit's current change again | Empty. It writes metadata only. | Not a new change. |
 | Adoption-only replay of a child, and the replayed parent publication | a current change again | Empty, metadata only. | Not a new change. |
@@ -37,10 +37,12 @@ recognised from the publication itself, with no stored-format change.
 
 1. **Root bootstrap.** A unit with no parent, at change 1. The history source
    reports its lists as incomplete (`State::index_history`).
-2. **The state before a handle's first change.** No layer index includes
-   change 0 in its range, and a layer at change 0 reads directly
-   (`LayerIndex::admit`). A range therefore starts at change 1 or later and
-   never needs the lists of change 1.
+2. **The state before the root's first change.** A root layer's range never
+   includes change 0, and a root layer at change 0 reads directly
+   (`LayerIndex::admit`, by the stamp's `FirstChange`). A root's range
+   therefore starts at change 1 or later and never needs the lists of
+   change 1. A child's first change is an ordinary commit with complete
+   lists, so a child layer at change 0 is indexed like any other.
 3. **The oldest retained generation of a reloaded history.** When a unit is
    hydrated non-incrementally, the oldest generation found may stand in for
    one that was pruned, and its stored lists may be those of a later
