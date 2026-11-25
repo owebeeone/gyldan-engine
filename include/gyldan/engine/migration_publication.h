@@ -140,6 +140,40 @@ inline core::Version publication_anchor(const core::Version &source, Uuid publis
 }
 } // namespace publication_detail
 
+template <class View>
+bool receiving_head_conflict(const Prepared<View> &prepared, const PinnedView<View> &pin) {
+    if (!pin.affected || !pin.target) {
+        return false;
+    }
+    const auto subject = prepared.normalized.subject_concept;
+    const auto head = pin.view.resolve_slot(subject, migration_head_property, Key::none());
+    if (publication_detail::shadows_publisher(pin.view, head.layer, prepared.publisher)) {
+        return true;
+    }
+    const auto &graph = pin.target->graph;
+    // The live reader requires one migration subject per actual concept.
+    // The proposed head must not leave an actual concept with two paths.
+    return std::ranges::any_of(graph, [&](const auto &other) {
+        if (other.concept_id == subject || !migration_head(pin.view, other.concept_id)) {
+            return false;
+        }
+        return std::ranges::any_of(graph, [&](const auto &actual) {
+            return derives_from(graph, actual.concept_id, subject) &&
+                   derives_from(graph, actual.concept_id, other.concept_id);
+        });
+    });
+}
+
+template <class View> void check_receiving_heads(Prepared<View> &prepared) {
+    for (auto &pin : prepared.views) {
+        if (receiving_head_conflict(prepared, pin)) {
+            pin.issues.push_back(report_row(prepared, pin, MigrationOutcome::repair_required,
+                                            "migration_conflict", true, {},
+                                            prepared.normalized.subject_concept));
+        }
+    }
+}
+
 // The actor has already checked the live authorities and committed pins. Compare
 // the caller's pending effects without executing the assessed script again.
 template <class View>
@@ -170,7 +204,7 @@ void require_publication_source(const Prepared<View> &prepared, const Assessment
         if (!pin.affected) {
             continue;
         }
-        if (!pin.source || !pin.target) {
+        if (!pin.source || !pin.target || receiving_head_conflict(prepared, pin)) {
             stale();
         }
         affected.emplace(pin.topology.handle, &pin);
@@ -304,7 +338,7 @@ template <class View> bool proves_compatible_tail(const View &before, const View
 // An ancestor's new binding can introduce unsafe fallback even when a closer
 // overlay already has a different binding and its own graph does not change.
 template <class View>
-void require_direct_tail(Uuid publisher, const View &pending,
+bool require_direct_tail(Uuid publisher, const View &pending,
                          const std::vector<PinnedView<View>> &pins, const SchemaEffects &effects) {
     struct Graphs {
         Graph before;
@@ -333,6 +367,7 @@ void require_direct_tail(Uuid publisher, const View &pending,
             graphs.after = graphs.before;
         }
     }
+    bool needs_authority = false;
     for (const auto &pin : pins) {
         if (!pin.affected) {
             continue;
@@ -349,6 +384,7 @@ void require_direct_tail(Uuid publisher, const View &pending,
                 throw core::StateError(core::StateFault::schema_changed);
             }
             const auto *next = descriptor(graphs.after, old.concept_id);
+            needs_authority = needs_authority || next->properties.size() != old.properties.size();
             const auto &layers = pin.view.layers();
             for (std::size_t index = 1; index < layers.size(); ++index) {
                 if (by_unit.at(layers[index - 1].handle).cow) {
@@ -361,6 +397,9 @@ void require_direct_tail(Uuid publisher, const View &pending,
                     const auto *new_parent = binding(parent_after, property.name);
                     const auto *old_parent = binding(parent_before, property.name);
                     const auto *old_local = binding(&old, property.name);
+                    needs_authority = needs_authority ||
+                                      (old_parent && (!new_parent || *old_parent != *new_parent)) ||
+                                      (new_parent && !old_parent);
                     if (new_parent && !copy_compatible(&property, new_parent) &&
                         (!old_parent || !old_local || copy_compatible(old_local, old_parent))) {
                         throw core::ValueError(core::ValueFault::migration_conflict);
@@ -369,5 +408,6 @@ void require_direct_tail(Uuid publisher, const View &pending,
             }
         }
     }
+    return needs_authority;
 }
 } // namespace gyldan::engine::migration

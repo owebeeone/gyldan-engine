@@ -1982,10 +1982,14 @@ template <class Factory> class BasicDatabase {
                 return result;
             }
 
+            enum class MigrationCapture { assessment, direct_probe, direct_recheck };
+
             // Build pins under the metadata mutex, then release it before
             // compiling the candidate graph or running any report/converter.
-            void capture_migration_views(migration::Prepared<View> &result,
-                                         const View *active_base = nullptr) const {
+            void
+            capture_migration_views(migration::Prepared<View> &result,
+                                    const View *active_base = nullptr,
+                                    MigrationCapture capture = MigrationCapture::assessment) const {
                 auto &database = *session_->database;
                 const std::lock_guard lock(database.metadata);
                 if (!active_base) {
@@ -2030,13 +2034,16 @@ template <class Factory> class BasicDatabase {
                             if (!birth || birth->parent != parent.handle) {
                                 throw core::StateError(core::StateFault::migration_scan_incomplete);
                             }
+                            const auto overlay = birth->mode == core::HandleMode::overlay;
+                            if (!overlay && capture != MigrationCapture::assessment) {
+                                continue;
+                            }
                             auto storage = migration_participant_storage_unlocked(id);
                             const auto saved = UnitMetadata<Storage>::require(storage);
                             if (saved.definition != *birth ||
                                 saved.database_uuid != database.logical) {
                                 throw core::StateError(core::StateFault::migration_scan_incomplete);
                             }
-                            const auto overlay = birth->mode == core::HandleMode::overlay;
                             auto ancestry = overlay ? base : migration_birth_layers(base, *birth);
                             std::vector<Layer> child_layers{{id, saved.change, std::move(storage)}};
                             child_layers.insert(child_layers.end(), ancestry.begin(),
@@ -2049,6 +2056,9 @@ template <class Factory> class BasicDatabase {
                         }
                     };
                     descendants(descendants, layers);
+                }
+                if (capture != MigrationCapture::direct_probe && !fixed_ && !session_->stale &&
+                    !unit_->closed) {
                     // Check the same live frontier after the descendant reads
                     // so newer child state cannot certify an older parent.
                     for (const auto &layer : layers) {
@@ -2100,12 +2110,13 @@ template <class Factory> class BasicDatabase {
                 return {units.begin(), units.end()};
             }
 
-            void require_publication_pins(const migration::Prepared<View> &prepared,
-                                          const View &committed) const {
+            void require_publication_pins(
+                const migration::Prepared<View> &prepared, const View &committed,
+                MigrationCapture capture = MigrationCapture::assessment) const {
                 migration::Prepared<View> observed(session_->database->identity);
                 try {
                     session_->with_storage_admission(
-                        [&] { capture_migration_views(observed, &committed); });
+                        [&] { capture_migration_views(observed, &committed, capture); });
                 } catch (const core::StateError &error) {
                     if (error.reason() == core::StateFault::migration_capture_changed) {
                         throw core::StateError(core::StateFault::migration_token_stale);
@@ -2130,13 +2141,17 @@ template <class Factory> class BasicDatabase {
             std::shared_ptr<const void> guard_direct_migration_tail(const Txn &txn) const {
                 const auto pending = txn.view();
                 const auto effects = migration::pending_schema_effects(pending);
-                if (effects.slots.empty() && effects.definitions.empty() &&
-                    effects.concepts.empty()) {
+                // Defining a new concept and its own properties cannot alter
+                // a previously visible binding. Ordinary commit validates it.
+                if (std::ranges::all_of(effects.slots, [&](const auto &edit) {
+                        const auto id = std::get<0>(edit.first);
+                        return effects.concepts.contains(id) || effects.definitions.contains(id);
+                    })) {
                     return {};
                 }
                 const auto &committed = txn.base_view();
                 migration::Prepared<View> initial(session_->database->identity);
-                capture_migration_views(initial, &committed);
+                capture_migration_views(initial, &committed, MigrationCapture::direct_probe);
                 if (std::ranges::none_of(initial.views, [](const auto &pin) {
                         return pin.affected &&
                                std::ranges::any_of(pin.view.visible_concepts(), [&](const auto id) {
@@ -2145,11 +2160,13 @@ template <class Factory> class BasicDatabase {
                     })) {
                     return {};
                 }
+                if (!migration::require_direct_tail(unit_->id, pending, initial.views, effects)) {
+                    return {};
+                }
                 auto holds = session_->reserve_publication_units(
                     publication_units(initial.views, committed));
                 try {
-                    require_publication_pins(initial, committed);
-                    migration::require_direct_tail(unit_->id, pending, initial.views, effects);
+                    require_publication_pins(initial, committed, MigrationCapture::direct_recheck);
                 } catch (const core::StateError &error) {
                     if (error.reason() == core::StateFault::migration_token_stale) {
                         throw core::StateError(core::StateFault::schema_changed);
@@ -2646,6 +2663,7 @@ template <class Factory> class BasicDatabase {
                         }
                     }
                 });
+                migration::check_receiving_heads(*result);
                 return core::PreparedMigration(std::move(result));
             }
 

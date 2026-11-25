@@ -309,6 +309,114 @@ void complete_capture_replays_without_historical_source_draws() {
             "replayed database cannot continue with explicit source");
 }
 
+void ordinary_overlay_schema_commit_keeps_its_ancestor_capture() {
+    engine::BasicDatabase<Factory> database(database_id, {});
+    auto storage = database.open(base::CountingUuidSource{});
+    auto root = storage->get_handle("main");
+    const auto fixture = populate(root);
+    auto overlay = root.create_handle(core::HandleMode::overlay);
+    const auto before = overlay.version();
+    overlay.start_transaction();
+    overlay.create_property_definition(
+        fixture.concept_id, "overlay_note",
+        {{"property_type", core::Key::none(), core::Value::string("string")}});
+    const auto note = core::Value::string("local");
+    overlay.set(fixture.instance, "overlay_note", core::Key::none(), note);
+    root.start_transaction();
+    root.set(fixture.instance, "payload", core::Key::none(), integer(17));
+    root.commit();
+    const auto change = overlay.commit();
+    const auto captured = overlay.at(change);
+    require(captured.version().layers().back() == before.layers().back() &&
+                !captured.try_get(fixture.instance, "payload") &&
+                captured.get(fixture.instance, "overlay_note") == note &&
+                overlay.get(fixture.instance, "payload") == integer(17) &&
+                overlay.get(fixture.instance, "overlay_note") == note,
+            "ordinary overlay schema commit lost its pinned base or local values");
+}
+
+void guarded_publication_refuses_a_shadowing_overlay_head() {
+    engine::BasicDatabase<Factory> database(database_id, {});
+    auto storage = database.open(base::CountingUuidSource{});
+    auto root = storage->get_handle("main");
+    const auto fixture = populate(root);
+    root.start_transaction();
+    root.install_migrations();
+    root.set(fixture.instance, "payload", core::Key::none(), integer(125));
+    root.commit();
+    auto overlay = root.create_handle(core::HandleMode::overlay);
+    const auto proposal = [&](std::string name, std::string_view definition) {
+        const auto added = core::Uuid::parse(definition);
+        core::ConceptDescriptor target{
+            fixture.concept_id,
+            "Thing",
+            {},
+            {{fixture.definition, "payload", core::PropertyType::unknown, core::Required::optional},
+             {added, name, core::PropertyType::string, core::Required::optional}}};
+        return core::MigrationProposal{fixture.concept_id,
+                                       std::move(name),
+                                       {std::move(target)},
+                                       {},
+                                       {},
+                                       {},
+                                       {added},
+                                       core::ValidatorRetention::require_repair};
+    };
+    const auto child_plan = overlay.prepare_schema_change(
+        proposal("overlay_note", "00000000-0000-4000-8000-000000000771"));
+    std::string failure;
+    const auto child_check = overlay.check_migrations(child_plan, [&](const auto &row) {
+        if (row.blocks_publication) {
+            failure.append(" " + row.reason + " " + row.property);
+        }
+        return true;
+    });
+    if (!child_check.eligible()) {
+        throw std::runtime_error("independent overlay proposal was ineligible:" + failure);
+    }
+    overlay.start_transaction();
+    overlay.stage_schema_change(overlay.transaction_info()->attempt, child_plan, child_check);
+    const auto note = core::Value::string("local");
+    overlay.set(fixture.instance, "overlay_note", core::Key::none(), note);
+    overlay.commit();
+    const auto child_head = overlay.get(fixture.concept_id, "migration_head");
+    const auto root_before = root.version();
+    const auto child_before = overlay.fixed();
+    const auto parent_plan = root.prepare_schema_change(
+        proposal("parent_label", "00000000-0000-4000-8000-000000000772"));
+    bool found_conflict = false;
+    const auto parent_check =
+        root.check_migrations(parent_plan, [&](const core::MigrationReportRow &row) {
+            found_conflict =
+                found_conflict || (row.handle == overlay.uuid() &&
+                                   row.reason == "migration_conflict" && row.blocks_publication);
+            return true;
+        });
+    require(parent_check.complete() && !parent_check.eligible() && found_conflict,
+            "assessed an overlay whose local head would shadow the parent migration");
+    root.start_transaction();
+    refuses<core::StateError>(core::StateFault::migration_token_stale, [&] {
+        root.stage_schema_change(root.transaction_info()->attempt, parent_plan, parent_check);
+    });
+    root.rollback();
+    require(root.version() == root_before && overlay.version() == child_before.version() &&
+                !root.try_get(fixture.concept_id, "migration_head") &&
+                overlay.get(fixture.concept_id, "migration_head") == child_head &&
+                child_before.get(fixture.instance, "overlay_note") == note &&
+                !overlay.property_definition(fixture.concept_id, "parent_label"),
+            "refused parent publication changed an existing overlay capture");
+
+    root.start_transaction();
+    root.create_property_definition(
+        fixture.concept_id, "overlay_note",
+        {{"property_type", core::Key::none(), core::Value::string("number")}});
+    refuses<core::ValueError>(core::ValueFault::migration_conflict, [&] { root.commit(); });
+    require(root.version() == root_before && !root.transaction_info() &&
+                !root.property_definition(fixture.concept_id, "overlay_note") &&
+                overlay.get(fixture.instance, "overlay_note") == note,
+            "ordinary commit exposed incompatible fallback through a protected overlay binding");
+}
+
 void guarded_publication_uses_one_caller_attempt_and_replays() {
     using Database = engine::BasicDatabase<Factory>;
     Database database(database_id, {});
@@ -328,7 +436,7 @@ void guarded_publication_uses_one_caller_attempt_and_replays() {
         fixture.concept_id,
         "Thing",
         {},
-        {{fixture.definition, "payload", core::PropertyType::unknown},
+        {{fixture.definition, "payload", core::PropertyType::unknown, core::Required::optional},
          {added, "added", core::PropertyType::string, core::Required::optional, value}}};
     const auto prepared = root.prepare_schema_change({fixture.concept_id,
                                                       "add_default",
@@ -2261,6 +2369,8 @@ int main(int argc, char **argv) {
         layered_modes_merge_store_and_history();
         distinct_sessions_and_shared_handle_copies();
         complete_capture_replays_without_historical_source_draws();
+        ordinary_overlay_schema_commit_keeps_its_ancestor_capture();
+        guarded_publication_refuses_a_shadowing_overlay_head();
         guarded_publication_uses_one_caller_attempt_and_replays();
         live_migration_commits_exact_values_and_replays_without_a_runner();
         live_and_replayed_publications_are_byte_identical_and_pool_free();
