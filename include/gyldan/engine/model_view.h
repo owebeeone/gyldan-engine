@@ -211,7 +211,30 @@ template <class Storage> class ModelView {
 
     ModelView with_staged_schema(std::shared_ptr<const ModelView> schema) && {
         staged_schema_ = std::move(schema);
+        selection_.reset();
         return std::move(*this);
+    }
+
+    // The derived schema facts this view may share with every other view in
+    // the same schema state, or null when it computes them itself: a view
+    // with pending writes or a staged schema, or with a layer its index does
+    // not serve (ENG-48).
+    read_index::DerivedSet *derived_set() const {
+        if (!selection_) {
+            return nullptr;
+        }
+        std::call_once(selection_->once, [&] { selection_->set = select_derived(); });
+        return selection_->set.get();
+    }
+
+    void report_derived(read_index::DerivedSet::Source source) const {
+        if (counters_) {
+            if (source == read_index::DerivedSet::Source::kept) {
+                counters_->counters.derived_hits.add();
+            } else {
+                counters_->counters.derived_computed.add();
+            }
+        }
     }
 
     ModelView class_schema() const {
@@ -239,6 +262,7 @@ template <class Storage> class ModelView {
             delta = delta.with_slot(change.slot, change.value);
         }
         result.pending_ = std::make_shared<const PendingDelta>(std::move(delta));
+        result.selection_.reset();
         return result;
     }
 
@@ -247,6 +271,7 @@ template <class Storage> class ModelView {
         auto delta = pending_ ? *pending_ : PendingDelta{};
         result.pending_ = std::make_shared<const PendingDelta>(
             delta.with_instance(item.instance, item.concept_id));
+        result.selection_.reset();
         return result;
     }
 
@@ -596,6 +621,67 @@ template <class Storage> class ModelView {
     core::DatabaseIdentity database_;
     std::shared_ptr<const PendingDelta> pending_;
     std::shared_ptr<const ModelView> staged_schema_;
+
+    // A view's choice of derived set, made once on first use and shared by
+    // its copies. Only a committed view whose layers are all stamped has one.
+    struct Selection {
+        std::once_flag once;
+        std::shared_ptr<read_index::DerivedSet> set;
+    };
+
+    bool may_select() const {
+        return (!pending_ || pending_->empty()) && !staged_schema_ && counters_ &&
+               std::ranges::all_of(layers_,
+                                   [](const Layer &layer) { return layer.stamp.present(); });
+    }
+
+    // Classifies the layer's absorbed changes through this view's change as
+    // schema or data. A change is schema-touching if it touched or created a
+    // concept or a property definition, or an instance this view cannot
+    // resolve.
+    void classify(read_index::LayerIndex &index, const Layer &layer) const {
+        if (!index.serves(layer.stamp.lineage(), layer.change)) {
+            return;
+        }
+        const auto generation = index.generation();
+        for (const auto &pending : index.unclassified_through(layer.change)) {
+            const auto schema = std::ranges::any_of(pending.instances, [&](core::Uuid instance) {
+                const auto origin = instance_origin(instance);
+                return !origin || origin->first == core::builtins::concept_id ||
+                       origin->first == core::builtins::property_id;
+            });
+            index.classify(generation, pending.change,
+                           schema ? read_index::LayerIndex::Classified::schema
+                                  : read_index::LayerIndex::Classified::data);
+        }
+    }
+
+    std::shared_ptr<read_index::DerivedSet> select_derived() const {
+        try {
+            typename decltype(counters_->derived)::State state;
+            for (const auto &layer : layers_) {
+                auto *index = layer.stamp.index_for(layer.handle, layer.change);
+                if (!index) {
+                    return {};
+                }
+                classify(*index, layer);
+                const auto position =
+                    index->schema_position(layer.stamp.lineage(), layer.change);
+                if (!position) {
+                    return {};
+                }
+                state.push_back({layer.handle, position->generation, position->epoch});
+            }
+            return counters_->derived.select(state);
+        } catch (...) {
+            // Selection is an optimisation. A view that cannot select reads
+            // every fact directly and reports whatever that read finds.
+            return {};
+        }
+    }
+
+    std::shared_ptr<Selection> selection_ =
+        may_select() ? std::make_shared<Selection>() : nullptr;
     std::shared_ptr<ConceptDescendants> descendants_;
     std::optional<core::Uuid> pending_revision_;
     std::optional<core::Uuid> transaction_uuid_;

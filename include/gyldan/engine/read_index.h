@@ -28,6 +28,7 @@
 #include <gyldan/core/definition.h>
 #include <gyldan/core/value.h>
 #include <gyldan/engine/read_index_default.h>
+#include <gyldan/engine/read_index_derived.h>
 #include <gyldan/engine/read_index_entry.h>
 
 namespace gyldan::engine::read_index {
@@ -276,6 +277,7 @@ struct Shared {
     Counters counters;
     std::atomic<bool> on{read_index_default == Switch::on};
     ChangeGap gap_limit = ChangeGap::standard();
+    DerivedStore<RestartGeneration> derived;
 
     bool is_on() const noexcept {
         return on.load(std::memory_order_acquire);
@@ -354,9 +356,29 @@ class LayerIndex {
         return value;
     }
 
-    // Whether a layer stamped `stamp` at `change` is served by this index now,
-    // catching up as a lookup would. A derived set may be selected only if
-    // every layer of the view is.
+    // Where a layer stamped `stamp` at `change` stands in this index's schema
+    // history, catching up as a lookup would. Empty when the layer is not
+    // served, or when a change at or below `change` is still unclassified. A
+    // view may select a derived set only if every one of its layers has one.
+    struct SchemaPosition {
+        RestartGeneration generation;
+        core::ChangeNumber epoch;
+    };
+
+    std::optional<SchemaPosition> schema_position(Lineage stamp, core::ChangeNumber change) {
+        std::unique_lock lock(mutex_);
+        if (admit(lock, stamp, change)) {
+            return std::nullopt;
+        }
+        if (!unclassified_.empty() && unclassified_.front().change <= change) {
+            return std::nullopt;
+        }
+        const auto after = std::ranges::upper_bound(schema_changes_, change);
+        return SchemaPosition{generation_,
+                              after == schema_changes_.begin() ? range_->low : *(after - 1)};
+    }
+
+    // Whether the layer is served, without regard to classification.
     bool serves(Lineage stamp, core::ChangeNumber change) {
         std::unique_lock lock(mutex_);
         return !admit(lock, stamp, change).has_value();
@@ -365,17 +387,6 @@ class LayerIndex {
     RestartGeneration generation() const {
         const std::lock_guard lock(mutex_);
         return generation_;
-    }
-
-    // The latest schema-touching change at or below `change`, inside the
-    // absorbed range. Phase 3 fills schema_changes_.
-    core::ChangeNumber schema_epoch(core::ChangeNumber change) const {
-        const std::lock_guard lock(mutex_);
-        const auto after = std::ranges::upper_bound(schema_changes_, change);
-        if (after == schema_changes_.begin()) {
-            return range_ ? range_->low : change;
-        }
-        return *(after - 1);
     }
 
     // Changes absorbed but not yet classified as schema or data, oldest first,
@@ -675,6 +686,7 @@ class ReadIndex {
     void set(Switch state) {
         shared_->on.store(state == Switch::on, std::memory_order_release);
         if (state == Switch::off) {
+            shared_->derived.clear();
             const std::lock_guard lock(registry_);
             for (auto &record : records_) {
                 if (record.second.index) {

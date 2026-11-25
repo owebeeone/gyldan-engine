@@ -97,6 +97,10 @@ Observation observe(const core::Handle &handle, const std::vector<Uuid> &probes 
                 const auto single = handle.property_definition(concept_id, definition.name);
                 seen.definitions.push_back(single ? std::vector{*single}
                                                   : std::vector<core::PropertyDefinition>{});
+                seen.ids.push_back(handle.find_ids(
+                    concept_id,
+                    core::Conditions::leaf(definition.name, core::Conditions::any_entry(),
+                                           core::Conditions::exists())));
             }
             for (const auto member : members) {
                 seen.ids.push_back({handle.concept_of(member)});

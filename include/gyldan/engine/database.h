@@ -2948,6 +2948,14 @@ template <class Factory> class BasicDatabase {
 
             std::optional<core::Uuid> try_find_concept(std::string_view name) const override {
                 const auto view = current();
+                return read_index::derived_fact(view, view.derived_set(),
+                                                read_index::DerivedSet::concepts_by_name(),
+                                                std::string(name),
+                                                [&] { return find_concept(view, name); });
+            }
+
+            static std::optional<core::Uuid> find_concept(const View &view,
+                                                          std::string_view name) {
                 for (const auto id : view.visible_concepts()) {
                     const auto value = view.try_get(id, "name");
                     if (value && value->is_string() && value->as_string() == name) {

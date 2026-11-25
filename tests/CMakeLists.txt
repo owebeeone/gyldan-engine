@@ -18,6 +18,16 @@ add_test(NAME engine.commit_schema COMMAND gyldan_engine_database_test commit-sc
 add_test(NAME engine.property_definition COMMAND gyldan_engine_database_test property-definition)
 add_test(NAME engine.repeated_close COMMAND gyldan_engine_database_test repeated-close)
 add_test(NAME engine.registry_concurrency COMMAND gyldan_engine_database_test registry-concurrency)
+add_executable(gyldan_engine_read_index_benchmark read_index_benchmark.cpp)
+target_link_libraries(gyldan_engine_read_index_benchmark PRIVATE gyldan::engine)
+if(MSVC)
+    target_compile_options(gyldan_engine_read_index_benchmark PRIVATE /W4 /WX /permissive-
+        /Zc:__cplusplus /bigobj)
+else()
+    target_compile_options(gyldan_engine_read_index_benchmark PRIVATE -Wall -Wextra -Wpedantic
+        -Wconversion -Wsign-conversion -Werror)
+endif()
+add_test(NAME engine.read_index_benchmark COMMAND gyldan_engine_read_index_benchmark check)
 add_subdirectory(composition)
 include("${PROJECT_SOURCE_DIR}/cmake/EngineTesting.cmake")
 gyldan_engine_register_package_checks()

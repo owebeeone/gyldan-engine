@@ -1,0 +1,134 @@
+// Derived schema facts of the read index (ENG-48, READ_INDEX_DESIGN.md).
+//
+// A fact here depends only on concept and property-definition instances, so
+// it is the same for every view whose layers are in the same schema state.
+// A commit that changes only data leaves the state, and every fact, as it was.
+#pragma once
+#include <compare>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <optional>
+#include <string>
+#include <unordered_map>
+#include <utility>
+#include <vector>
+#include <gyldan/core/definition.h>
+#include <gyldan/core/identities.h>
+#include <gyldan/core/numbers.h>
+
+namespace gyldan::engine::read_index {
+class DerivedSet {
+  public:
+    template <class Value> using ByConcept = std::unordered_map<core::Uuid, Value>;
+
+    static constexpr ByConcept<std::vector<core::Uuid>> DerivedSet::*ancestry() noexcept {
+        return &DerivedSet::ancestry_;
+    }
+
+    static constexpr ByConcept<std::vector<std::pair<std::string, core::Uuid>>> DerivedSet::*
+    definition_refs() noexcept {
+        return &DerivedSet::definition_refs_;
+    }
+
+    static constexpr ByConcept<std::vector<core::PropertyDefinition>> DerivedSet::*
+    definitions() noexcept {
+        return &DerivedSet::definitions_;
+    }
+
+    static constexpr std::unordered_map<std::string, std::optional<core::Uuid>> DerivedSet::*
+    concepts_by_name() noexcept {
+        return &DerivedSet::concepts_by_name_;
+    }
+
+    enum class Source { kept, computed };
+
+    // The kept fact for `key`, or the result of `compute`, which is then kept.
+    // A computation that throws keeps nothing. Two readers may compute one
+    // fact at once; they compute the same value and the first is kept.
+    template <class Map, class Key, class Compute, class Report>
+    auto fact(Map DerivedSet::*table, const Key &key, Compute &&compute, Report &&report) {
+        {
+            const std::lock_guard lock(mutex_);
+            const auto found = (this->*table).find(key);
+            if (found != (this->*table).end()) {
+                report(Source::kept);
+                return found->second;
+            }
+        }
+        auto value = compute();
+        report(Source::computed);
+        const std::lock_guard lock(mutex_);
+        return (this->*table).try_emplace(key, std::move(value)).first->second;
+    }
+
+  private:
+    std::mutex mutex_;
+    ByConcept<std::vector<core::Uuid>> ancestry_;
+    ByConcept<std::vector<std::pair<std::string, core::Uuid>>> definition_refs_;
+    ByConcept<std::vector<core::PropertyDefinition>> definitions_;
+    std::unordered_map<std::string, std::optional<core::Uuid>> concepts_by_name_;
+};
+
+// One layer's part of a schema state. `generation` is the layer index's
+// restart generation as a comparable token, and `epoch` the layer's latest
+// schema-touching change at or below the view's change.
+template <class Generation> struct LayerSchemaState {
+    core::Uuid handle;
+    Generation generation;
+    core::ChangeNumber epoch;
+
+    friend auto operator<=>(const LayerSchemaState &, const LayerSchemaState &) = default;
+};
+
+template <class Generation> class DerivedStore {
+  public:
+    using State = std::vector<LayerSchemaState<Generation>>;
+
+    std::shared_ptr<DerivedSet> select(const State &state) {
+        const std::lock_guard lock(mutex_);
+        auto &set = sets_[state];
+        if (!set) {
+            set = std::make_shared<DerivedSet>();
+        }
+        return set;
+    }
+
+    void clear() {
+        const std::lock_guard lock(mutex_);
+        sets_.clear();
+    }
+
+  private:
+    std::mutex mutex_;
+    std::map<State, std::shared_ptr<DerivedSet>> sets_;
+};
+
+// The derived set a reader selected, if it has one. Readers without a read
+// index, and views that selected none, compute every fact directly.
+template <class Reader> DerivedSet *derived_of(const Reader &view) {
+    if constexpr (requires { view.derived_set(); }) {
+        return view.derived_set();
+    } else {
+        return nullptr;
+    }
+}
+
+template <class Reader> void report_derived(const Reader &view, DerivedSet::Source source) {
+    if constexpr (requires { view.report_derived(source); }) {
+        view.report_derived(source);
+    }
+}
+
+// The fact for `key` in the reader's derived set, or computed directly when
+// `set` is null.
+template <class Reader, class Map, class Key, class Compute>
+auto derived_fact(const Reader &view, DerivedSet *set, Map DerivedSet::*table, const Key &key,
+                  Compute &&compute) {
+    if (!set) {
+        return compute();
+    }
+    return set->fact(table, key, compute,
+                     [&](DerivedSet::Source source) { report_derived(view, source); });
+}
+} // namespace gyldan::engine::read_index

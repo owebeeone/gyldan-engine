@@ -14,6 +14,7 @@
 #include <gyldan/core/builtins.h>
 #include <gyldan/core/definition.h>
 #include <gyldan/validator/validator.h>
+#include <gyldan/engine/read_index_derived.h>
 
 namespace gyldan::engine::schema {
 using core::Key;
@@ -97,7 +98,19 @@ template <class Reader> std::vector<Uuid> parents(const Reader &view, Uuid id) {
     return result;
 }
 
+template <class Reader>
+std::vector<Uuid> ancestry_direct(const Reader &view, Uuid id, Purpose purpose);
+
+// Reading derivations are kept in the reader's derived set, when it has one
+// (ENG-48). Checks made for a write are always computed.
 template <class Reader> std::vector<Uuid> ancestry(const Reader &view, Uuid id, Purpose purpose) {
+    return read_index::derived_fact(
+        view, purpose == Purpose::reading ? read_index::derived_of(view) : nullptr,
+        read_index::DerivedSet::ancestry(), id, [&] { return ancestry_direct(view, id, purpose); });
+}
+
+template <class Reader>
+std::vector<Uuid> ancestry_direct(const Reader &view, Uuid id, Purpose purpose) {
     require_concept(view, id);
 
     struct Frame {
@@ -334,8 +347,21 @@ inline bool builtin_validator_type(Uuid id) {
 }
 
 template <class Reader>
+std::vector<std::pair<std::string, Uuid>> definition_refs_direct(const Reader &view, Uuid id,
+                                                                 Purpose purpose);
+
+template <class Reader>
 std::vector<std::pair<std::string, Uuid>> definition_refs(const Reader &view, Uuid id,
                                                           Purpose purpose) {
+    return read_index::derived_fact(
+        view, purpose == Purpose::reading ? read_index::derived_of(view) : nullptr,
+        read_index::DerivedSet::definition_refs(), id,
+        [&] { return definition_refs_direct(view, id, purpose); });
+}
+
+template <class Reader>
+std::vector<std::pair<std::string, Uuid>> definition_refs_direct(const Reader &view, Uuid id,
+                                                                 Purpose purpose) {
     std::vector<std::pair<std::string, Uuid>> result;
     for (const auto ancestor : ancestry(view, id, purpose)) {
         for (auto [name, reference] : own_refs(view, ancestor)) {
@@ -354,8 +380,22 @@ std::vector<std::pair<std::string, Uuid>> definition_refs(const Reader &view, Uu
 }
 
 template <class Reader>
+std::vector<PropertyDefinition> definitions_direct(const Reader &view, Uuid id, Purpose purpose,
+                                                   bool for_write);
+
+template <class Reader>
 std::vector<PropertyDefinition> definitions(const Reader &view, Uuid id, Purpose purpose,
                                             bool for_write = false) {
+    return read_index::derived_fact(
+        view,
+        purpose == Purpose::reading && !for_write ? read_index::derived_of(view) : nullptr,
+        read_index::DerivedSet::definitions(), id,
+        [&] { return definitions_direct(view, id, purpose, for_write); });
+}
+
+template <class Reader>
+std::vector<PropertyDefinition> definitions_direct(const Reader &view, Uuid id, Purpose purpose,
+                                                   bool for_write) {
     std::vector<PropertyDefinition> result;
     for (auto [name, reference] : definition_refs(view, id, purpose)) {
         result.push_back(definition(view, reference, std::move(name), for_write));
@@ -422,7 +462,27 @@ template <class Reader>
 std::optional<PropertyDefinition> property_definition(const Reader &view, Uuid id,
                                                       std::string_view name) {
     core::require_property_name(name);
-    for (auto [slot, reference] : detail::definition_refs(view, id, detail::Purpose::reading)) {
+    if (read_index::derived_of(view)) {
+        // The concept's whole definition list is kept once. If a sibling
+        // definition is damaged the list cannot be computed; nothing is kept
+        // and this property is resolved alone, as it is without the index.
+        std::optional<std::vector<PropertyDefinition>> all;
+        try {
+            all = detail::definitions(view, id, detail::Purpose::reading);
+        } catch (...) {
+            all.reset();
+        }
+        if (all) {
+            for (auto &definition : *all) {
+                if (definition.name == name) {
+                    return std::move(definition);
+                }
+            }
+            return std::nullopt;
+        }
+    }
+    for (auto [slot, reference] :
+         detail::definition_refs_direct(view, id, detail::Purpose::reading)) {
         if (slot == name) {
             return detail::definition(view, reference, std::move(slot));
         }
