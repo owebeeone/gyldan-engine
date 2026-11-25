@@ -226,6 +226,7 @@ struct SchemaEffects {
     std::set<Uuid> definitions;
     Slots slots;
     std::set<std::string> changed_names;
+    std::set<Uuid> concepts;
 };
 
 // An ordinary schema delta over one layer of a pinned Version. In an overlay,
@@ -238,6 +239,9 @@ template <class View> class CandidateSchema {
     Uuid concept_of(Uuid record) const {
         if (effects_.definitions.contains(record)) {
             return core::builtins::property_id;
+        }
+        if (effects_.concepts.contains(record)) {
+            return core::builtins::concept_id;
         }
         return view_.concept_of(record);
     }
@@ -252,8 +256,9 @@ template <class View> class CandidateSchema {
     }
 
     std::vector<Key> keys(Uuid record, std::string_view property) const {
-        auto result = effects_.definitions.contains(record) ? std::vector<Key>{}
-                                                            : view_.keys(record, property);
+        auto result = effects_.definitions.contains(record) || effects_.concepts.contains(record)
+                          ? std::vector<Key>{}
+                          : view_.keys(record, property);
         auto next = effects_.slots.lower_bound({record, std::string(property), Key::none()});
         while (next != effects_.slots.end()) {
             const auto &[instance, name, key] = next->first;
@@ -473,6 +478,7 @@ template <class View> class Assessment final : public core::MigrationAssessment:
 
     std::shared_ptr<const Prepared<View>> prepared;
     std::optional<core::MigrationDigest> runtime;
+    std::string runtime_manifest;
     core::MigrationDigest read_hash;
     core::MigrationDigest assessment_hash;
     core::MigrationCounts results = migration::counts();
@@ -750,6 +756,7 @@ template <class View> struct PriorAssessmentInput {
     ProjectedRecord<View> projected;
     std::span<const core::MigrationReadEvidence> reads;
     std::optional<core::MigrationDigest> runtime;
+    std::string_view runtime_manifest{};
 };
 
 template <class View> using PriorAssessmentReader = std::function<PriorAssessmentInput<View>(Uuid)>;
@@ -1646,6 +1653,9 @@ template <class View> class TrialScan {
             const auto old = read_prior(record);
             auto context = with_data(*old.physical);
             result = evaluate_step(context, record, *old.slots, resolve_target_, resolve_source_);
+            if (result.runtime) {
+                remember_runtime(*result.runtime, context.script->runtime_manifest);
+            }
             if (std::ranges::none_of(result.issues,
                                      &core::MigrationReportRow::blocks_publication)) {
                 const auto *actual =
@@ -1667,13 +1677,21 @@ template <class View> class TrialScan {
                 callback_reason(error.reason()), true, record, pin_.view.concept_of(record)));
         }
         std::move(result.reads.begin(), result.reads.end(), std::back_inserter(reads_));
-        if (result.runtime) {
-            assessment_.runtime = result.runtime;
-        }
         return completed_.emplace(record, std::move(result)).first->second;
     }
 
   private:
+    void remember_runtime(const core::MigrationDigest &digest, std::string_view manifest) {
+        if (assessment_.runtime) {
+            if (assessment_.runtime != digest) {
+                throw core::StateError(core::StateFault::migration_dependency_changed);
+            }
+            return;
+        }
+        assessment_.runtime = digest;
+        assessment_.runtime_manifest = manifest;
+    }
+
     TrialContext<View> with_data(const View &data) const {
         return {data,
                 context_.receiving,
@@ -1704,7 +1722,7 @@ template <class View> class TrialScan {
             reads_.insert(reads_.end(), selected.reads.begin(), selected.reads.end());
         }
         if (selected.runtime) {
-            assessment_.runtime = selected.runtime;
+            remember_runtime(*selected.runtime, selected.runtime_manifest);
         }
         return selected.projected;
     }

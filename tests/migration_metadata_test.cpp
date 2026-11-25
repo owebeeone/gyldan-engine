@@ -1,6 +1,6 @@
 #include <iostream>
 #include <stdexcept>
-#include <gyldan/engine/migration_metadata.h>
+#include <gyldan/engine/migration_publication.h>
 
 namespace {
 using namespace gyldan;
@@ -342,6 +342,167 @@ void conflicts_and_noncanonical_metadata_refuse() {
             [&](const auto &version) { return false_target.at(version); });
     });
 }
+
+void guarded_publication_preserves_exact_schema_bindings_and_pending_work() {
+    class RunPreflight final : public core::MigrationRunner {
+      public:
+        std::string runtime_manifest() const override {
+            return std::string(::runtime_manifest);
+        }
+
+        void invoke(const core::MigrationInvocation &, const core::MigrationRecordReader &,
+                    core::MigrationRecordTarget &) override {
+            ++calls;
+        }
+
+        int calls = 0;
+    };
+
+    Fixture fixture;
+    fixture.commit(migration::vocabulary_batch(fixture.latest()));
+    const auto other_concept = id(8);
+    const auto other_record = id(9);
+    const auto new_definition = id(13);
+    migration::MetadataBatch initial;
+    initial.instances.push_back({other_concept, core::builtins::concept_id});
+    initial.put(other_concept, "name", Value::string("Settings"));
+    initial.instances.push_back({other_record, other_concept});
+    add_optional_field(initial, other_concept, id(10), "note");
+    add_optional_field(initial, fixture.subject, id(11), "label");
+    add_optional_field(initial, fixture.subject, id(12), "tags");
+    initial.put(id(12), "shape", Value::string("map"));
+    initial.put(fixture.record, "label", Value::string("original"));
+    fixture.commit(initial);
+
+    const auto owner = fixture.latest();
+    const auto overlay_id = id(4);
+    const auto cow_id = id(5);
+    Storage child(std::make_shared<Store>());
+    const auto capture_child = [&](Uuid handle) {
+        auto layers = owner.layers();
+        layers.insert(layers.begin(), {handle, core::ChangeNumber::first(), child.latest()});
+        return View(std::move(layers), fixture.database);
+    };
+    const auto overlay = capture_child(overlay_id);
+    const auto cow = capture_child(cow_id);
+
+    auto prepared = std::make_shared<migration::Prepared<View>>(fixture.database);
+    prepared->database = id(80);
+    prepared->publisher = fixture.owner;
+    const auto runner = std::make_shared<RunPreflight>();
+    prepared->runner = runner;
+    prepared->views = {{{fixture.owner, {}, "root", false, owner.version()},
+                        "main",
+                        owner,
+                        true,
+                        true,
+                        {},
+                        {},
+                        {}},
+                       {{overlay_id, fixture.owner, "overlay", false, overlay.version()},
+                        "main.1",
+                        overlay,
+                        true,
+                        true,
+                        {},
+                        {},
+                        {}},
+                       {{cow_id, fixture.owner, "cow", true, cow.version()},
+                        "main.2",
+                        cow,
+                        false,
+                        true,
+                        {},
+                        {},
+                        {}}};
+    auto subject = migration::capture_graph(owner, {fixture.subject}).front();
+    subject.properties.push_back({new_definition,
+                                  "added",
+                                  core::PropertyType::string,
+                                  core::Required::optional,
+                                  Value::string("default"),
+                                  {}});
+    unsigned sequence = 90;
+    const auto next_id = [&] { return id(++sequence); };
+    const core::PythonMigrationScript script{std::string(python_source), "Convert",
+                                             std::string(runtime_manifest),
+                                             migration::encoding::digest(python_source)};
+    migration::build(*prepared,
+                     {fixture.subject,
+                      "add_default",
+                      {subject},
+                      script,
+                      {},
+                      {},
+                      {},
+                      core::ValidatorRetention::retain_existing},
+                     next_id);
+    const auto assessment = migration::assess<View>(prepared, {});
+    const auto token =
+        std::dynamic_pointer_cast<const migration::Assessment<View>>(assessment.state());
+    require(token && token->eligible() && token->scans.size() == 3 && runner->calls == 2,
+            "fixture did not assess the affected and retained captures");
+
+    const auto project = [&](const engine::SlotDelta &write) {
+        return owner.project_slots(std::span(&write, 1));
+    };
+    const auto stale = [&](const auto &candidate) {
+        try {
+            migration::require_publication_source(*prepared, *token, candidate);
+        } catch (const core::StateError &error) {
+            require(error.reason() == core::StateFault::migration_token_stale,
+                    "pending assessed change returned the wrong fault");
+            return;
+        }
+        throw std::runtime_error("pending assessed change was authorized");
+    };
+    stale(project({{fixture.record, "label", Key::none()}, Value::string("changed")}));
+    stale(project({{fixture.record, "tags", Key::text("new")}, Value::string("changed")}));
+    stale(owner.project_instance({id(81), fixture.subject}));
+
+    const auto pending = project({{other_record, "note", Key::none()}, Value::string("keep")});
+    migration::require_publication_source(*prepared, *token, pending);
+    const auto next_change = owner.version().layers().front().change.next();
+    auto batch = migration::publication_batch(*prepared, *token, pending, next_change, next_id);
+    auto projected = pending.project_slots(batch.slots);
+    for (const auto &created : batch.instances) {
+        projected = projected.project_instance(created);
+    }
+    migration::require_publication_target(*prepared, projected);
+    require(projected.try_get(other_record, "note") == Value::string("keep") &&
+                migration::proves_compatible_tail(owner, projected),
+            "prospective publication lost unrelated work or rejected an additive tail");
+    const auto with_unbound_slot =
+        project({{fixture.record, "added", Key::none()}, Value::string("old physical")});
+    require(!migration::proves_compatible_tail(with_unbound_slot, projected),
+            "ordinary tail gave an old physical slot a new binding");
+
+    batch.put(other_record, "note", Value::string("keep"));
+    fixture.commit(batch);
+    const auto published = fixture.latest();
+    const auto saved = migration::read_transition(published, prepared->migration);
+    migration::validate_snapshot_view(saved.source, owner);
+    migration::validate_snapshot_view(saved.target, published);
+    require(saved.assessment_digest == token->assessment_hash && saved.bindings.size() == 3 &&
+                migration::migration_head(published, fixture.subject) == saved.id &&
+                published.try_get(other_record, "note") == Value::string("keep") &&
+                !migration::migration_head(owner, fixture.subject) && saved.script &&
+                saved.script->source == script.source && saved.script->class_name == "Convert" &&
+                saved.script->source_digest == script.source_digest && runner->calls == 2,
+            "ordinary batch lost assessment, pending work or fixed history");
+    const auto &inherited = saved.bindings.at(1);
+    const auto &retained = saved.bindings.at(2);
+    require(inherited.role == migration::BindingRole::overlay &&
+                inherited.source.anchor == overlay.version() &&
+                inherited.target.anchor.layers().front() == overlay.version().layers().front() &&
+                inherited.target.anchor.layers().back().change == next_change &&
+                inherited.scan_digest == token->scans.at(1).second &&
+                retained.role == migration::BindingRole::cow_retained && retained.closed &&
+                retained.source.anchor == cow.version() &&
+                retained.target.id == retained.source.id &&
+                retained.scan_digest == token->scans.at(2).second,
+            "overlay pin or retained COW assessment binding advanced the wrong layers");
+}
 } // namespace
 
 int main() {
@@ -349,6 +510,7 @@ int main() {
         installed_vocabulary_and_committed_chain_have_ordinary_visibility();
         conflicts_and_noncanonical_metadata_refuse();
         patch_digest_retains_canonical_slot_and_owner_identity();
+        guarded_publication_preserves_exact_schema_bindings_and_pending_work();
         return 0;
     } catch (const std::exception &error) {
         std::cerr << error.what() << '\n';

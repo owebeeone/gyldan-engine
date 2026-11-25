@@ -52,7 +52,7 @@ struct MigrationFixtureAccess {
         using Txn = std::remove_reference_t<decltype(transaction)>;
         transaction.attach_migration_batch(batch.instances, batch.slots, batch.stores,
                                            Txn::MigrationBatchKind::logical);
-        session->commit(unit, endpoint);
+        session->commit(unit, endpoint, [](const auto &) { return std::shared_ptr<const void>{}; });
         session->close_session();
         return {step.id, target.id};
     }
@@ -307,6 +307,76 @@ void complete_capture_replays_without_historical_source_draws() {
     after.commit();
     require(after.get(fixture.instance, "payload") == integer(3),
             "replayed database cannot continue with explicit source");
+}
+
+void guarded_publication_uses_one_caller_attempt_and_replays() {
+    using Database = engine::BasicDatabase<Factory>;
+    Database database(database_id, {});
+    engine::CaptureJournal journal;
+    auto storage = database.open(base::CountingUuidSource{}, journal);
+    auto root = storage->get_handle("main");
+    const auto fixture = populate(root);
+    root.start_transaction();
+    root.install_migrations();
+    root.set(fixture.instance, "payload", core::Key::none(), integer(5));
+    root.commit();
+    const auto child = root.create_handle(core::HandleMode::overlay);
+    const auto before = root.fixed();
+    const auto added = core::Uuid::parse("00000000-0000-4000-8000-000000000777");
+    const auto value = core::Value::string("default");
+    const core::ConceptDescriptor target{
+        fixture.concept_id,
+        "Thing",
+        {},
+        {{fixture.definition, "payload", core::PropertyType::unknown},
+         {added, "added", core::PropertyType::string, core::Required::optional, value}}};
+    const auto prepared = root.prepare_schema_change({fixture.concept_id,
+                                                      "add_default",
+                                                      {target},
+                                                      {},
+                                                      {},
+                                                      {},
+                                                      {added},
+                                                      core::ValidatorRetention::require_repair});
+    const auto checked = root.check_migrations(prepared, {});
+    require(checked.complete() && checked.eligible() && !root.transaction_info(),
+            "preflight opened a transaction or refused a default-only proposal");
+    root.start_transaction();
+    const auto rolled_back = root.transaction_info()->attempt;
+    root.stage_schema_change(rolled_back, prepared, checked);
+    require(root.reading(fixture.instance, "added").default_value == value &&
+                root.transaction_info()->attempt == rolled_back &&
+                !before.reading(fixture.instance, "added").definition &&
+                !child.reading(fixture.instance, "added").definition,
+            "staging lost the caller transaction or leaked its schema to a fixed view or child");
+    const auto affected = root.instances_of(fixture.concept_id).next();
+    const auto unrelated = root.instances_of(core::builtins::property_id).next();
+    require(affected && affected->metadata().schema_view().transaction_uuid == rolled_back &&
+                unrelated && unrelated->metadata().schema_view().version == before.version() &&
+                !unrelated->metadata().schema_view().transaction_uuid,
+            "cursor applied the staged class exception outside the affected concept");
+    root.rollback();
+    require(!root.reading(fixture.instance, "added").definition && !root.transaction_info(),
+            "rollback left a staging schema or conversion in the current view");
+    root.start_transaction();
+    refuses<core::StateError>(core::StateFault::migration_token_stale,
+                              [&] { root.stage_schema_change(rolled_back, prepared, checked); });
+    root.stage_schema_change(root.transaction_info()->attempt, prepared, checked);
+    const auto edited = core::Value::string("committed value");
+    root.set(fixture.instance, "added", core::Key::none(), edited);
+    root.commit();
+    require(root.get(fixture.instance, "added") == edited &&
+                child.get(fixture.instance, "added") == edited && !root.transaction_info(),
+            "published record and schema did not commit in one attempt");
+    auto recovered = engine::replay_changes(
+        typename Database::ReplayReceiver(Database(database_id, {})), journal.snapshot());
+    auto reopened = recovered.open(base::CountingUuidSource{});
+    const auto after = reopened->get_handle("main");
+    require(after.get(fixture.instance, "added") == edited &&
+                after.concept_of(fixture.instance) == fixture.concept_id &&
+                !after.transaction_info() &&
+                !after.at(before.version()).reading(fixture.instance, "added").definition,
+            "replay changed record identity, the accepted patch or fixed history");
 }
 
 void live_migration_commits_exact_values_and_replays_without_a_runner() {
@@ -2191,6 +2261,7 @@ int main(int argc, char **argv) {
         layered_modes_merge_store_and_history();
         distinct_sessions_and_shared_handle_copies();
         complete_capture_replays_without_historical_source_draws();
+        guarded_publication_uses_one_caller_attempt_and_replays();
         live_migration_commits_exact_values_and_replays_without_a_runner();
         live_and_replayed_publications_are_byte_identical_and_pool_free();
         overlay_name_collisions_replay_effects_and_rename();

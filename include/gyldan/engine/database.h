@@ -16,6 +16,7 @@
 #include <gyldan/base/uuid_source.h>
 #include <gyldan/core/storage.h>
 #include <gyldan/engine/merge.h>
+#include <gyldan/engine/migration_publication.h>
 #include <gyldan/engine/migration_resolution.h>
 #include <gyldan/engine/query.h>
 #include <gyldan/engine/transaction.h>
@@ -500,12 +501,18 @@ template <class Factory> class BasicDatabase {
             std::map<core::Uuid, AcceptedPrefix> prefixes;
         };
 
+        struct PublicationSeal {
+            std::shared_ptr<const migration::Assessment<View>> assessed;
+            std::shared_ptr<const void> authorities;
+        };
+
         struct Open {
             std::unique_ptr<typename Storage::Writer> writer;
             std::unique_ptr<Txn> logical;
             base::Bytes prior;
             core::TransactionOrigin origin;
             std::map<core::Uuid, MaterializedRecord> materialized;
+            std::optional<PublicationSeal> publication;
 
             Open(std::unique_ptr<typename Storage::Writer> storage,
                  std::unique_ptr<Txn> transaction, base::Bytes mark,
@@ -955,6 +962,25 @@ template <class Factory> class BasicDatabase {
             }
         }
 
+        std::shared_ptr<const void> reserve_publication_units(std::span<const core::Uuid> units) {
+            if (units.empty()) {
+                return {};
+            }
+            if constexpr (requires { database->factory.reserve_migration_units(units); }) {
+                auto holds = database->factory.reserve_migration_units(units);
+                return std::make_shared<decltype(holds)>(std::move(holds));
+            } else {
+                auto holds = std::make_shared<std::vector<std::unique_ptr<PrivateWriter>>>();
+                holds->reserve(units.size());
+                for (const auto id : units) {
+                    auto hold = std::make_unique<PrivateWriter>();
+                    hold->writer = begin_writer(registered_unit(id));
+                    holds->push_back(std::move(hold));
+                }
+                return holds;
+            }
+        }
+
         void prepare_publication(const std::shared_ptr<Unit> &unit,
                                  const std::shared_ptr<Publication> &publication) {
             std::lock_guard lock(database->metadata);
@@ -1107,8 +1133,10 @@ template <class Factory> class BasicDatabase {
             }
         }
 
+        template <class DirectGuard>
         core::ChangeNumber commit(const std::shared_ptr<Unit> &unit,
-                                  const std::shared_ptr<Endpoint> &endpoint) {
+                                  const std::shared_ptr<Endpoint> &endpoint,
+                                  DirectGuard &&guard_direct_schema) {
             check(true);
             if (!endpoint->transaction) {
                 throw core::StateError(core::StateFault::no_transaction);
@@ -1118,7 +1146,21 @@ template <class Factory> class BasicDatabase {
             const auto before = logical.base_view().layers().front().change;
             std::optional<core::ChangeNumber> change;
             JournalResult durable{Durability::refused, JournalFailure::ordinary};
+            std::shared_ptr<const void> direct_authorities;
             try {
+                if (open.publication) {
+                    try {
+                        migration::require_publication_target(*open.publication->assessed->prepared,
+                                                              logical.view());
+                    } catch (const core::StateError &error) {
+                        if (error.reason() == core::StateFault::migration_token_stale) {
+                            throw core::StateError(core::StateFault::schema_changed);
+                        }
+                        throw;
+                    }
+                } else {
+                    direct_authorities = guard_direct_schema(logical);
+                }
                 finalize_receipts(open);
                 const auto prepared = logical.prepare(before);
                 if (!prepared.change) {
@@ -1857,10 +1899,11 @@ template <class Factory> class BasicDatabase {
                     txn.create(id, concept_id, name, initial);
                     return;
                 }
-                const auto path = migration::visible_path(
-                    view, *subject, [&](const core::Version &coordinate) {
-                        return migration::pinned_version(view, coordinate);
-                    });
+                const auto path =
+                    migration::visible_path(migration::migration_authority(view), *subject,
+                                            [&](const core::Version &coordinate) {
+                                                return migration::pinned_version(view, coordinate);
+                                            });
                 const auto target = migration::receiving_step(path.back(), view).target.id;
                 const InstanceDelta instance{id, concept_id};
                 const migration::AppliedReceipt receipt{
@@ -1941,12 +1984,16 @@ template <class Factory> class BasicDatabase {
 
             // Build pins under the metadata mutex, then release it before
             // compiling the candidate graph or running any report/converter.
-            void capture_migration_views(migration::Prepared<View> &result) const {
+            void capture_migration_views(migration::Prepared<View> &result,
+                                         const View *active_base = nullptr) const {
                 auto &database = *session_->database;
                 const std::lock_guard lock(database.metadata);
-                require_idle_migration_endpoint_unlocked();
+                if (!active_base) {
+                    require_idle_migration_endpoint_unlocked();
+                }
                 result.runner = fixed_ ? fixed_runner_ : endpoint_->migration_runner;
-                const auto selected = fixed_
+                const auto selected = active_base ? *active_base
+                                      : fixed_
                                           ? fixed_->committed()
                                           : session_->read_unlocked(unit_, *endpoint_).committed();
                 const auto add = [&](const UnitDefinition &unit, bool closed, const View &view,
@@ -1966,8 +2013,8 @@ template <class Factory> class BasicDatabase {
                 add(definition(unit_), unit_->closed, selected, true, true);
                 const auto &layers = selected.layers();
                 for (auto from = layers.begin() + 1; from != layers.end(); ++from) {
-                    const auto ancestor = database.units.at(from->handle);
-                    add(definition(ancestor), ancestor->closed,
+                    const auto ancestor = UnitMetadata<Storage>::require(from->storage);
+                    add(ancestor.definition, ancestor.closed,
                         View(std::vector<Layer>(from, layers.end()), database.identity), false,
                         false);
                 }
@@ -2029,6 +2076,131 @@ template <class Factory> class BasicDatabase {
                 });
             }
 
+            std::vector<core::Uuid>
+            publication_units(const std::vector<migration::PinnedView<View>> &pins,
+                              const View &base) const {
+                std::set<core::Uuid> units;
+                for (const auto &layer : base.layers()) {
+                    if (layer.handle != unit_->id) {
+                        units.insert(layer.handle);
+                    }
+                    if (UnitMetadata<Storage>::require(layer.storage).definition.mode ==
+                        core::HandleMode::cow) {
+                        break;
+                    }
+                }
+                for (const auto &pin : pins) {
+                    if (pin.topology.handle != unit_->id &&
+                        std::ranges::any_of(pin.view.layers(), [&](const auto &layer) {
+                            return layer.handle == unit_->id;
+                        })) {
+                        units.insert(pin.topology.handle);
+                    }
+                }
+                return {units.begin(), units.end()};
+            }
+
+            void require_publication_pins(const migration::Prepared<View> &prepared,
+                                          const View &committed) const {
+                migration::Prepared<View> observed(session_->database->identity);
+                try {
+                    session_->with_storage_admission(
+                        [&] { capture_migration_views(observed, &committed); });
+                } catch (const core::StateError &error) {
+                    if (error.reason() == core::StateFault::migration_capture_changed) {
+                        throw core::StateError(core::StateFault::migration_token_stale);
+                    }
+                    throw;
+                } catch (const base::Damaged &) {
+                    throw core::StateError(core::StateFault::migration_scan_incomplete);
+                }
+                const auto same = [](const auto &before, const auto &after) {
+                    const auto &a = before.topology;
+                    const auto &b = after.topology;
+                    return a.handle == b.handle && a.parent == b.parent && a.mode == b.mode &&
+                           a.closed == b.closed && a.version == b.version &&
+                           before.view.layers().front().storage.generation() ==
+                               after.view.layers().front().storage.generation();
+                };
+                if (!std::ranges::equal(prepared.views, observed.views, same)) {
+                    throw core::StateError(core::StateFault::migration_token_stale);
+                }
+            }
+
+            std::shared_ptr<const void> guard_direct_migration_tail(const Txn &txn) const {
+                const auto pending = txn.view();
+                const auto effects = migration::pending_schema_effects(pending);
+                if (effects.slots.empty() && effects.definitions.empty() &&
+                    effects.concepts.empty()) {
+                    return {};
+                }
+                const auto &committed = txn.base_view();
+                migration::Prepared<View> initial(session_->database->identity);
+                capture_migration_views(initial, &committed);
+                if (std::ranges::none_of(initial.views, [](const auto &pin) {
+                        return pin.affected &&
+                               std::ranges::any_of(pin.view.visible_concepts(), [&](const auto id) {
+                                   return migration::migration_head(pin.view, id).has_value();
+                               });
+                    })) {
+                    return {};
+                }
+                auto holds = session_->reserve_publication_units(
+                    publication_units(initial.views, committed));
+                try {
+                    require_publication_pins(initial, committed);
+                    migration::require_direct_tail(unit_->id, pending, initial.views, effects);
+                } catch (const core::StateError &error) {
+                    if (error.reason() == core::StateFault::migration_token_stale) {
+                        throw core::StateError(core::StateFault::schema_changed);
+                    }
+                    throw;
+                }
+                return holds;
+            }
+
+            static void attest_publication_runtime(const migration::Prepared<View> &prepared,
+                                                   const migration::Assessment<View> &assessment) {
+                const auto &script = prepared.normalized.script;
+                if (!script && !assessment.runtime) {
+                    return;
+                }
+                if (!prepared.runner) {
+                    throw core::StateError(core::StateFault::migration_runner_unavailable);
+                }
+                const core::MigrationCallbackScope callback;
+                const auto &manifest =
+                    script ? script->runtime_manifest : assessment.runtime_manifest;
+                const auto expected =
+                    script ? *prepared.script_manifest : migration::validate_manifest(manifest);
+                const auto attestation = migration::attest_runtime(
+                    expected, manifest, prepared.runner->runtime_manifest());
+                if (assessment.runtime && attestation != *assessment.runtime) {
+                    throw core::StateError(core::StateFault::migration_runtime_mismatch);
+                }
+            }
+
+            void attest_sealed_publication() {
+                const auto &open = endpoint_->transaction;
+                if (!open || !open->publication) {
+                    return;
+                }
+                const auto attempt = open->logical->attempt_id();
+                const auto assessed = open->publication->assessed;
+                try {
+                    attest_publication_runtime(*assessed->prepared, *assessed);
+                } catch (...) {
+                    if (open && open->logical->attempt_id() == attempt) {
+                        open->logical->rollback();
+                        session_->release(unit_, endpoint_, true);
+                    }
+                    throw;
+                }
+                if (transaction().attempt_id() != attempt) {
+                    throw core::StateError(core::StateFault::migration_token_stale);
+                }
+            }
+
             core::Handle capture_for_read(core::SnapshotState state) const override {
                 const auto selected = snapshot_view(state);
                 auto captured = std::make_shared<Handle>(session_, unit_, selected,
@@ -2039,6 +2211,42 @@ template <class Factory> class BasicDatabase {
                                                             : migration_read(selected, true);
                 }
                 return core::Handle(std::move(captured));
+            }
+
+            core::Handle capture_schema_for_read(const core::Uuid &actual) const override {
+                const auto view = current();
+                auto schema = view.committed();
+                if (receives_staged_schema(view, schema, actual)) {
+                    schema = view.class_schema();
+                }
+                return core::Handle(std::make_shared<Handle>(session_, unit_, std::move(schema),
+                                                             descendants_, migration_runner()));
+            }
+
+            static bool receives_staged_schema(const View &view, const View &committed,
+                                               core::Uuid actual) {
+                if (!view.staged_schema() || !committed.instance_origin(actual)) {
+                    return false;
+                }
+                const auto &target = *view.staged_schema();
+                const auto subject = migration::migration_subject(target, actual);
+                return subject && migration::migration_head(target, *subject) !=
+                                      migration::migration_head(committed, *subject);
+            }
+
+            static View class_schema_for_query(const View &view, core::Uuid selected) {
+                auto committed = view.committed();
+                if (!view.staged_schema() || !committed.instance_origin(selected)) {
+                    return committed;
+                }
+                const auto &target = *view.staged_schema();
+                if (std::ranges::any_of(target.visible_concepts(), [&](const auto actual) {
+                        return schema::concept_is_a(target, actual, selected) &&
+                               receives_staged_schema(view, committed, actual);
+                    })) {
+                    return view.class_schema();
+                }
+                return committed;
             }
 
             void materialize_for_read(const core::Uuid &instance) const override {
@@ -2365,7 +2573,10 @@ template <class Factory> class BasicDatabase {
                     session_->acknowledge(unit_, endpoint_);
                 }
                 writable();
-                return session_->commit(unit_, endpoint_);
+                attest_sealed_publication();
+                return session_->commit(unit_, endpoint_, [&](const Txn &txn) {
+                    return guard_direct_migration_tail(txn);
+                });
             }
 
             void rollback() override {
@@ -2466,6 +2677,70 @@ template <class Factory> class BasicDatabase {
                             return prior->projected(record);
                         };
                     });
+            }
+
+            void stage_schema_change(core::Uuid expected_attempt,
+                                     const core::PreparedMigration &prepared,
+                                     const core::MigrationAssessment &assessment) override {
+                const auto selected =
+                    std::dynamic_pointer_cast<const migration::Prepared<View>>(prepared.state());
+                const auto checked = std::dynamic_pointer_cast<const migration::Assessment<View>>(
+                    assessment.state());
+                const auto require_attempt = [&]() -> Txn & {
+                    auto &txn = transaction();
+                    if (txn.attempt_id() != expected_attempt ||
+                        endpoint_->transaction->publication) {
+                        throw core::StateError(core::StateFault::migration_token_stale);
+                    }
+                    return txn;
+                };
+                auto &initial = require_attempt();
+                if (!selected || !checked || checked->prepared != selected ||
+                    selected->endpoint != migration_endpoint() ||
+                    selected->publisher != unit_->id ||
+                    selected->database_identity != session_->database->identity ||
+                    selected->runner != migration_runner()) {
+                    throw core::StateError(core::StateFault::migration_token_stale);
+                }
+                const auto &source = migration::publication_detail::publisher_pin(*selected);
+                if (initial.base_view().version() != source.topology.version) {
+                    throw core::StateError(core::StateFault::migration_token_stale);
+                }
+                if (!checked->complete()) {
+                    throw core::StateError(core::StateFault::migration_scan_incomplete);
+                }
+                if (!checked->eligible()) {
+                    throw core::StateError(core::StateFault::migration_token_stale);
+                }
+                attest_publication_runtime(*selected, *checked);
+                auto &txn = require_attempt();
+                const auto &committed = txn.base_view();
+                auto authorities = session_->with_storage_admission([&] {
+                    return session_->reserve_publication_units(
+                        publication_units(selected->views, committed));
+                });
+                require_publication_pins(*selected, committed);
+                const auto pending = txn.view();
+                migration::require_publication_source(*selected, *checked, pending);
+                for (const auto &[record, materialized] : endpoint_->transaction->materialized) {
+                    (void)materialized;
+                    if (schema::concept_is_a(pending, pending.concept_of(record),
+                                             selected->normalized.subject_concept)) {
+                        throw core::StateError(core::StateFault::migration_token_stale);
+                    }
+                }
+                const auto next_change = committed.layers().front().change.next();
+                const auto batch = migration::publication_batch(
+                    *selected, *checked, pending, next_change, [&] { return session_->next(); });
+                auto target = std::make_shared<const View>(committed.prospective_publication(
+                    next_change, batch.instances, batch.slots, batch.stores));
+                mutate_in(txn, endpoint_, [&](Txn &active) {
+                    active.attach_migration_batch(batch.instances, batch.slots, batch.stores,
+                                                  Txn::MigrationBatchKind::logical);
+                });
+                txn.set_staged_schema(std::move(target));
+                endpoint_->transaction->publication.emplace(
+                    PublicationSeal{checked, std::move(authorities)});
             }
 
             core::Uuid concept_of(const core::Uuid &instance) const override {
@@ -2604,15 +2879,15 @@ template <class Factory> class BasicDatabase {
 
             core::InstanceCursor instances_of(const core::Uuid &id) const override {
                 const auto view = listing();
-                return make_query_cursor(query_read(view), view.committed(), id, std::nullopt,
-                                         session_->guard());
+                return make_query_cursor(query_read(view), class_schema_for_query(view, id), id,
+                                         std::nullopt, session_->guard());
             }
 
             core::InstanceCursor find(const core::Uuid &id,
                                       const core::Condition &condition) const override {
                 const auto view = listing();
-                return make_query_cursor(query_read(view), view.committed(), id, condition,
-                                         session_->guard());
+                return make_query_cursor(query_read(view), class_schema_for_query(view, id), id,
+                                         condition, session_->guard());
             }
 
             std::vector<core::Uuid> instance_ids(const core::Uuid &id) const override {

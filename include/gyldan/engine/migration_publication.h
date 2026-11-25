@@ -1,0 +1,373 @@
+// Pure publication certificates and journal batch construction.
+#pragma once
+
+#include <gyldan/engine/migration_metadata.h>
+
+namespace gyldan::engine::migration {
+
+template <class View> SchemaEffects pending_schema_effects(const View &view) {
+    SchemaEffects effects;
+    if (const auto &pending = view.pending()) {
+        for (const auto &created : pending->creation_order()) {
+            if (created.concept_id == core::builtins::property_id) {
+                effects.definitions.insert(created.instance);
+            } else if (created.concept_id == core::builtins::concept_id) {
+                effects.concepts.insert(created.instance);
+            }
+        }
+        pending->slots.for_each([&](const SlotDelta &write) {
+            const auto kind = view.concept_of(write.slot.instance);
+            if (kind == core::builtins::concept_id || kind == core::builtins::property_id) {
+                effects.slots.emplace(
+                    SlotAddress{write.slot.instance, write.slot.property, write.slot.key},
+                    write.value);
+            }
+        });
+    }
+    return effects;
+}
+
+namespace publication_detail {
+[[noreturn]] inline void stale() {
+    throw core::StateError(core::StateFault::migration_token_stale);
+}
+
+template <class View> const PinnedView<View> &publisher_pin(const Prepared<View> &prepared) {
+    const auto owner = std::ranges::find_if(
+        prepared.views, [&](const auto &pin) { return pin.topology.handle == prepared.publisher; });
+    if (owner == prepared.views.end() || !owner->affected || !owner->scan || !owner->source ||
+        !owner->target) {
+        stale();
+    }
+    return *owner;
+}
+
+template <class View>
+const PinnedView<View> &bound_assessment(const Prepared<View> &prepared,
+                                         const Assessment<View> &assessment, const View &pending) {
+    const auto &owner = publisher_pin(prepared);
+    if (assessment.prepared.get() != &prepared || !assessment.eligible() ||
+        pending.database_identity() != prepared.database_identity ||
+        pending.version() != owner.topology.version) {
+        stale();
+    }
+    return owner;
+}
+
+template <class View> std::vector<Uuid> record_set(const View &view, Uuid subject) {
+    auto records = view.instances_of(subject);
+    std::ranges::sort(records);
+    records.erase(std::unique(records.begin(), records.end()), records.end());
+    return records;
+}
+
+template <class View>
+bool shadows_publisher(const View &view, std::optional<Uuid> layer, Uuid publisher) {
+    for (const auto &entry : view.layers()) {
+        if (entry.handle == publisher) {
+            return false;
+        }
+        if (entry.handle == layer) {
+            return true;
+        }
+    }
+    stale();
+}
+
+template <class View>
+bool changed_observation(const View &view, const PendingDelta &pending, Uuid publisher,
+                         const core::MigrationReadEvidence &read) {
+    if (read.kind == "existence" || read.kind == "schema") {
+        const auto before = view.instance_origin(read.record);
+        const auto created =
+            pending.instances.find(model_detail::pending_instance_key(read.record));
+        return created &&
+               !shadows_publisher(view, before ? std::optional(before->second) : std::nullopt,
+                                  publisher) &&
+               before != std::pair{created->concept_id, publisher};
+    }
+    if (read.kind == "slot") {
+        const auto changed = pending.slots.find(
+            model_detail::pending_slot_key({read.record, read.property, read.key}));
+        if (!changed) {
+            return false;
+        }
+        const auto before = view.resolve_slot(read.record, read.property, read.key);
+        return !shadows_publisher(view, before.layer, publisher) &&
+               (before.value != changed->value || before.layer != publisher);
+    }
+    if (read.kind == "keys") {
+        bool changed = false;
+        const auto prefix = model_detail::pending_slot_prefix(read.record, read.property);
+        pending.slots.for_prefix(prefix, [&](const SlotDelta &write) {
+            if (changed || write.slot.key.is_none()) {
+                return;
+            }
+            const auto before = view.resolve_slot(read.record, read.property, write.slot.key);
+            changed = !shadows_publisher(view, before.layer, publisher) &&
+                      (before.value.has_value() != write.value.has_value() ||
+                       (before.value && before.layer != publisher));
+        });
+        return changed;
+    }
+    stale();
+}
+
+template <class Reader>
+void require_graph(const MigrationSchemaSnapshot &snapshot, const Reader &actual,
+                   const std::vector<Uuid> &concepts) {
+    try {
+        if (encoding::digest(encoding::graph(capture_graph(actual, concepts))) == snapshot.digest) {
+            return;
+        }
+    } catch (const core::KeyError &) {
+        stale();
+    } catch (const core::ValueError &) {
+        stale();
+    }
+    stale();
+}
+
+inline core::Version publication_anchor(const core::Version &source, Uuid publisher,
+                                        core::ChangeNumber change) {
+    auto layers = source.layers();
+    const auto layer = std::ranges::find(layers, publisher, &core::LayerChange::handle);
+    if (layer == layers.end() || layer->change.next() != change) {
+        stale();
+    }
+    layer->change = change;
+    return core::Version(std::move(layers));
+}
+} // namespace publication_detail
+
+// The actor has already checked the live authorities and committed pins. Compare
+// the caller's pending effects without executing the assessed script again.
+template <class View>
+void require_publication_source(const Prepared<View> &prepared, const Assessment<View> &assessment,
+                                const View &pending) {
+    using namespace publication_detail;
+    const auto &owner = bound_assessment(prepared, assessment, pending);
+    require_graph(*owner.source, pending, pending.visible_concepts());
+    const auto subject = prepared.normalized.subject_concept;
+    if (record_set(pending, subject) != record_set(owner.view, subject)) {
+        stale();
+    }
+    for (const auto definition : prepared.effects.definitions) {
+        if (pending.instance_origin(definition)) {
+            stale();
+        }
+    }
+
+    const auto pending_effects = pending_schema_effects(pending);
+    auto prospective = pending_effects;
+    prospective.definitions.insert(prepared.effects.definitions.begin(),
+                                   prepared.effects.definitions.end());
+    for (const auto &[address, value] : prepared.effects.slots) {
+        prospective.slots.insert_or_assign(address, value);
+    }
+    std::map<Uuid, const PinnedView<View> *> affected;
+    for (const auto &pin : prepared.views) {
+        if (!pin.affected) {
+            continue;
+        }
+        if (!pin.source || !pin.target) {
+            stale();
+        }
+        affected.emplace(pin.topology.handle, &pin);
+        const auto concepts = pin.view.visible_concepts();
+        if (pin.topology.handle != prepared.publisher) {
+            require_graph(*pin.source,
+                          CandidateSchema(pin.view, prepared.publisher, pending_effects), concepts);
+        }
+        require_graph(*pin.target, CandidateSchema(pin.view, prepared.publisher, prospective),
+                      concepts);
+    }
+    if (!pending.pending()) {
+        return;
+    }
+    for (const auto &read : assessment.reads) {
+        const auto pin = affected.find(read.handle);
+        if (pin == affected.end() || read.version != pin->second->topology.version ||
+            changed_observation(pin->second->view, *pending.pending(), prepared.publisher, read)) {
+            stale();
+        }
+    }
+}
+
+template <class View, class Next>
+MetadataBatch publication_batch(const Prepared<View> &prepared, const Assessment<View> &assessment,
+                                const View &pending, core::ChangeNumber next_change,
+                                Next &&next_id) {
+    using namespace publication_detail;
+    const auto &owner = bound_assessment(prepared, assessment, pending);
+    const auto &proposal = prepared.normalized;
+    auto target = *owner.target;
+    target.anchor = publication_anchor(target.anchor, prepared.publisher, next_change);
+    StoredTransition step{prepared.migration,
+                          proposal.subject_concept,
+                          proposal.name,
+                          *owner.source,
+                          std::move(target),
+                          proposal.script,
+                          proposal.depends_on,
+                          proposal.input_definitions,
+                          proposal.output_definitions,
+                          proposal.validator_policy,
+                          {},
+                          assessment.assessment_hash};
+    for (const auto &pin : prepared.views) {
+        if (!pin.scan) {
+            continue;
+        }
+        const auto scan = std::ranges::find_if(assessment.scans, [&](const auto &entry) {
+            return entry.first == pin.topology.handle;
+        });
+        if (scan == assessment.scans.end() || !pin.source || !pin.target) {
+            stale();
+        }
+        auto binding_target = *pin.target;
+        auto role = BindingRole::cow_retained;
+        if (pin.affected) {
+            role = pin.topology.handle == prepared.publisher ? BindingRole::publisher
+                                                             : BindingRole::overlay;
+            binding_target.anchor =
+                publication_anchor(binding_target.anchor, prepared.publisher, next_change);
+        }
+        step.bindings.push_back({next_id(), pin.topology.handle, *pin.source,
+                                 std::move(binding_target), pin.topology.version, role,
+                                 pin.topology.closed, prepared.topology_hash, scan->second});
+    }
+
+    auto batch = transition_batch(pending, step);
+    for (const auto definition : prepared.effects.definitions) {
+        if (pending.instance_origin(definition) ||
+            std::ranges::find(batch.instances, definition, &InstanceDelta::instance) !=
+                batch.instances.end()) {
+            stale();
+        }
+        batch.instances.push_back({definition, core::builtins::property_id});
+    }
+    for (const auto &[address, value] : prepared.effects.slots) {
+        const auto &[record, property, key] = address;
+        batch.slots.push_back({{record, property, key}, value});
+    }
+    return batch;
+}
+
+template <class View>
+void require_publication_target(const Prepared<View> &prepared, const View &actual) {
+    using namespace publication_detail;
+    if (actual.database_identity() != prepared.database_identity ||
+        actual.layers().front().handle != prepared.publisher) {
+        stale();
+    }
+    require_graph(*publisher_pin(prepared).target, actual, actual.visible_concepts());
+    const auto effects = pending_schema_effects(actual);
+    for (const auto &pin : prepared.views) {
+        if (pin.affected && pin.topology.handle != prepared.publisher) {
+            require_graph(*pin.target, CandidateSchema(pin.view, prepared.publisher, effects),
+                          pin.view.visible_concepts());
+        }
+    }
+}
+
+template <class View>
+bool proves_compatible_additions(const View &before, const View &values, const Graph &target,
+                                 const ConceptDescriptor &old) {
+    const auto *next = descriptor(target, old.concept_id);
+    if (!metadata_detail::compatible_descriptor(old, next)) {
+        return false;
+    }
+    for (const auto &property : next->properties) {
+        if (binding(&old, property.name)) {
+            continue;
+        }
+        validate_definition(values, target, property);
+        if (std::ranges::any_of(before.instances_of(old.concept_id), [&](Uuid record) {
+                return before.concept_of(record) == old.concept_id &&
+                       before.has_slots(record, property.name);
+            })) {
+            return false;
+        }
+    }
+    return true;
+}
+
+template <class View> bool proves_compatible_tail(const View &before, const View &after) {
+    const auto old_graph = capture_graph(before, before.visible_concepts());
+    const auto new_graph = capture_graph(after, after.visible_concepts());
+    return std::ranges::all_of(old_graph, [&](const auto &old) {
+        return proves_compatible_additions(before, after, new_graph, old);
+    });
+}
+
+// An ancestor's new binding can introduce unsafe fallback even when a closer
+// overlay already has a different binding and its own graph does not change.
+template <class View>
+void require_direct_tail(Uuid publisher, const View &pending,
+                         const std::vector<PinnedView<View>> &pins, const SchemaEffects &effects) {
+    struct Graphs {
+        Graph before;
+        Graph after;
+        std::set<Uuid> heads;
+        bool cow = false;
+    };
+
+    std::map<Uuid, Graphs> by_unit;
+    for (const auto &pin : pins) {
+        const auto &view = pin.view;
+        const auto ids = view.visible_concepts();
+        auto &graphs = by_unit[pin.topology.handle];
+        graphs.cow = pin.topology.mode == "cow";
+        graphs.before = capture_graph(view, ids);
+        for (const auto id : ids) {
+            if (migration_head(view, id)) {
+                graphs.heads.insert(id);
+            }
+        }
+        if (pin.affected) {
+            auto target_ids = ids;
+            target_ids.insert(target_ids.end(), effects.concepts.begin(), effects.concepts.end());
+            graphs.after = capture_graph(CandidateSchema(view, publisher, effects), target_ids);
+        } else {
+            graphs.after = graphs.before;
+        }
+    }
+    for (const auto &pin : pins) {
+        if (!pin.affected) {
+            continue;
+        }
+        const auto &graphs = by_unit.at(pin.topology.handle);
+        for (const auto &old : graphs.before) {
+            if (std::ranges::none_of(graphs.heads, [&](const auto head) {
+                    return derives_from(graphs.before, old.concept_id, head);
+                })) {
+                continue;
+            }
+            const auto &values = pin.topology.handle == publisher ? pending : pin.view;
+            if (!proves_compatible_additions(pin.view, values, graphs.after, old)) {
+                throw core::StateError(core::StateFault::schema_changed);
+            }
+            const auto *next = descriptor(graphs.after, old.concept_id);
+            const auto &layers = pin.view.layers();
+            for (std::size_t index = 1; index < layers.size(); ++index) {
+                if (by_unit.at(layers[index - 1].handle).cow) {
+                    break;
+                }
+                const auto &ancestor = by_unit.at(layers[index].handle);
+                const auto *parent_before = descriptor(ancestor.before, old.concept_id);
+                const auto *parent_after = descriptor(ancestor.after, old.concept_id);
+                for (const auto &property : next->properties) {
+                    const auto *new_parent = binding(parent_after, property.name);
+                    const auto *old_parent = binding(parent_before, property.name);
+                    const auto *old_local = binding(&old, property.name);
+                    if (new_parent && !copy_compatible(&property, new_parent) &&
+                        (!old_parent || !old_local || copy_compatible(old_local, old_parent))) {
+                        throw core::ValueError(core::ValueFault::migration_conflict);
+                    }
+                }
+            }
+        }
+    }
+}
+} // namespace gyldan::engine::migration

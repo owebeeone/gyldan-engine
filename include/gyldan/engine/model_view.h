@@ -6,6 +6,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <ranges>
 #include <set>
 #include <span>
 #include <string_view>
@@ -197,6 +198,25 @@ template <class Storage> class ModelView {
 
     const std::shared_ptr<const PendingDelta> &pending() const noexcept {
         return pending_;
+    }
+
+    const std::shared_ptr<const ModelView> &staged_schema() const noexcept {
+        return staged_schema_;
+    }
+
+    ModelView with_staged_schema(std::shared_ptr<const ModelView> schema) && {
+        staged_schema_ = std::move(schema);
+        return std::move(*this);
+    }
+
+    ModelView class_schema() const {
+        if (!staged_schema_) {
+            return committed();
+        }
+        auto result = *staged_schema_;
+        result.transaction_uuid_ = transaction_uuid_;
+        result.revision_ = revision_;
+        return result;
     }
 
     core::DatabaseIdentity database_identity() const {
@@ -406,6 +426,18 @@ template <class Storage> class ModelView {
         return found;
     }
 
+    bool has_slots(core::Uuid instance, std::string_view property) const {
+        if (has_own_slots(instance, property)) {
+            return true;
+        }
+        return std::ranges::any_of(layers_ | std::views::drop(1), [&](const auto &layer) {
+            bool found = false;
+            Layout::for_slots(layer.storage, instance, property,
+                              [&](const auto &, const auto &) { found = true; });
+            return found;
+        });
+    }
+
     std::vector<core::Uuid> visible_concepts() const {
         return exact_instances(core::builtins::concept_id);
     }
@@ -466,6 +498,7 @@ template <class Storage> class ModelView {
     std::vector<Layer> layers_;
     core::DatabaseIdentity database_;
     std::shared_ptr<const PendingDelta> pending_;
+    std::shared_ptr<const ModelView> staged_schema_;
     std::shared_ptr<ConceptDescendants> descendants_;
     std::optional<core::Uuid> pending_revision_;
     std::optional<core::Uuid> transaction_uuid_;

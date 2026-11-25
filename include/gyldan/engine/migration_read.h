@@ -22,6 +22,7 @@ struct DetachedConversion {
     std::vector<Uuid> dependencies;
     core::MigrationMode mode;
     bool prior_attachment = false;
+    std::string runtime_manifest{};
 
     bool requires_attachment() const noexcept {
         return patch.has_value() && mode == core::MigrationMode::live;
@@ -110,7 +111,8 @@ template <class View> class ConversionCapture {
                 evaluated.conversion.patch ? std::span<const core::MigrationReadEvidence>(
                                                  evaluated.conversion.patch->reads)
                                            : std::span<const core::MigrationReadEvidence>{},
-                evaluated.conversion.runtime_digest};
+                evaluated.conversion.runtime_digest,
+                evaluated.conversion.runtime_manifest};
     }
 
     // An accepted projection belongs to this exact selector. Its values
@@ -339,6 +341,7 @@ template <class View> class ConversionCapture {
                 throw core::StateError(core::StateFault::migration_dependency_changed);
             }
             out.runtime_digest = evaluated.runtime;
+            out.runtime_manifest = step.script->runtime_manifest;
         }
         out.patch->slots.clear();
         for (const auto &[address, slot] : result.slots) {

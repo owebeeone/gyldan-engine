@@ -65,6 +65,7 @@ template <class Storage, class Attempt> class Transaction {
     std::uint64_t logical_operations_ = 0;
     std::uint64_t materializations_ = 0;
     bool open_ = true;
+    std::shared_ptr<const View> staged_schema_;
 
     static bool schema_property(core::Uuid kind, std::string_view property) noexcept {
         if (kind == core::builtins::concept_id) {
@@ -290,7 +291,8 @@ template <class Storage, class Attempt> class Transaction {
     View with_pending(std::shared_ptr<const PendingDelta> delta) const {
         const auto logical = logical_operations_ == 0 ? std::nullopt : std::optional(revision());
         return View(base_.layers(), base_.database_identity(), std::move(delta), logical, attempt_,
-                    logical_revision());
+                    logical_revision())
+            .with_staged_schema(staged_schema_);
     }
 
     void require_open() const {
@@ -391,6 +393,10 @@ template <class Storage, class Attempt> class Transaction {
 
     View view() const {
         return with_pending(pending_);
+    }
+
+    void set_staged_schema(std::shared_ptr<const View> schema) noexcept {
+        staged_schema_ = std::move(schema);
     }
 
     void attach_migration_batch(std::span<const InstanceDelta> instances,

@@ -7,8 +7,16 @@
 
 namespace gyldan::engine::migration {
 template <class Storage>
+const ModelView<Storage> &migration_authority(const ModelView<Storage> &view) {
+    return view.staged_schema() ? *view.staged_schema() : view;
+}
+
+template <class Storage>
 ModelView<Storage> pinned_version(const ModelView<Storage> &frontier,
                                  const core::Version &version) {
+    if (frontier.staged_schema() && frontier.staged_schema()->version() == version) {
+        return *frontier.staged_schema();
+    }
     if (!version_contains(frontier.version(), version)) {
         throw core::ValueError(core::ValueFault::migration_dependency_missing);
     }
@@ -230,7 +238,7 @@ std::size_t applied_prefix(const ModelView<Storage> &view, Uuid actual, Uuid rec
                 ? view
                 : View(std::vector<typename View::Layer>(at, view.layers().end()),
                        view.database_identity());
-        const auto frontier = layer.version();
+        const auto frontier = migration_authority(layer).version();
         while (inheritable > first &&
                !version_contains(frontier, stored[inheritable - 1].target.anchor)) {
             --inheritable;
@@ -282,12 +290,14 @@ DetachedPath<ModelView<Storage>> resolve_stored_path(const ModelView<Storage> &v
         throw core::KeyError(core::KeyFault::unknown_instance);
     }
     const auto [actual, owner] = *origin;
-    const auto subject = migration_subject(view, actual);
+    const auto &authority = migration_authority(view);
+    const auto subject =
+        migration_subject(authority.instance_origin(actual) ? authority : view, actual);
     if (!subject) {
         return {selected_view(), {}, {}};
     }
     const auto history = [&](const core::Version &version) { return pinned_version(view, version); };
-    const auto stored = visible_path(view, *subject, history);
+    const auto stored = visible_path(authority, *subject, history);
     std::vector<DetachedStep> steps;
     std::optional<std::size_t> exact_end;
     for (const auto &step : stored) {
@@ -359,7 +369,7 @@ DetachedPath<ModelView<Storage>> resolve_stored_path(const ModelView<Storage> &v
         return {std::move(source), std::move(steps), std::move(requested),
                 std::move(target_capture), std::move(step_target_captures)};
     }
-    auto graph = capture_graph(view, view.visible_concepts());
+    auto graph = capture_graph(authority, authority.visible_concepts());
     if (!compatible_tail(steps.back().target.graph, graph, actual)) {
         throw core::StateError(core::StateFault::schema_changed);
     }
