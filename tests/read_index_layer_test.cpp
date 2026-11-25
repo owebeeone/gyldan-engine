@@ -355,6 +355,57 @@ void switching_off_drops_entries_and_generations_only_increase() {
     require(count(fixture.index.statistics().bypass_switched_off) == 1, "counted by reason");
 }
 
+read_index::EntryLimit limit(std::uint64_t entries) {
+    return base::NumberAccess::make<read_index::EntryLimit>(entries);
+}
+
+void kept_values_are_shed_at_the_bound_and_read_again() {
+    Fixture fixture;
+    fixture.index.limits({limit(3), limit(1000), limit(8)});
+    require(held(fixture.read(5, slot(1, "name"), "one")) == "one", "first");
+    require(held(fixture.read(5, slot(2, "name"), "two")) == "two", "second");
+    require(held(fixture.read(5, slot(3, "name"), "three")) == "three", "third");
+    require(count(fixture.index.statistics().value_drops) == 0, "within the bound");
+    require(held(fixture.read(5, slot(4, "name"), "four")) == "four", "fourth sheds the others");
+    require(count(fixture.index.statistics().value_drops) == 1, "one shedding");
+    require(count(fixture.layer().restarts) == 0, "shedding values is not a restart");
+    const auto fetched = fixture.value_fetches;
+    require(held(fixture.read(5, slot(1, "name"), "one")) == "one", "read again from storage");
+    require(fixture.value_fetches == fetched + 1, "the shed value was fetched again");
+    require(held(fixture.read(5, slot(4, "name"), "wrong")) == "four", "the newest was kept");
+}
+
+void marks_over_the_bound_restart_the_layer() {
+    Fixture fixture;
+    const auto item = slot(1, "name");
+    fixture.index.limits({limit(1000), limit(4), limit(8)});
+    require(held(fixture.read(5, item, "seed")) == "seed", "seed");
+    // One touched slot marks its slot, its key listing and its instance row.
+    fixture.commit(6, {slot(2, "name")});
+    require(held(fixture.read(6, item, "wrong")) == "seed", "three marks are within the bound");
+    require(count(fixture.layer().restarts) == 0, "no restart yet");
+    fixture.commit(7, {slot(3, "name")});
+    require(held(fixture.read(7, item, "current")) == "current", "six marks restart the layer");
+    require(count(fixture.layer().restarts) == 1 && fixture.layer().range_low == change(7),
+            "restarted at the requested change");
+}
+
+void derived_sets_are_forgotten_at_the_bound() {
+    read_index::DerivedStore<int> store;
+    store.limit(limit(2));
+    const auto state = [](std::uint16_t handle) {
+        return read_index::DerivedStore<int>::State{{id(handle), 1, change(1)}};
+    };
+    const auto first = store.select(state(1));
+    require(store.select(state(1)) == first, "one state selects one set");
+    const auto second = store.select(state(2));
+    require(store.size() == 2, "two sets within the bound");
+    const auto third = store.select(state(3));
+    require(store.size() == 1, "the bound forgets the earlier sets");
+    require(store.select(state(1)) != first, "a forgotten state is selected afresh");
+    require(first && second && third, "selected sets stay alive for their views");
+}
+
 void schema_positions_follow_classification_in_order() {
     Fixture fixture;
     const auto item = slot(1, "name");
@@ -404,6 +455,9 @@ int main() {
         {"failures to absorb", every_failure_to_absorb_restarts_at_the_requested_change},
         {"the gap limit", a_gap_above_the_limit_restarts_without_reading_history},
         {"the switch", switching_off_drops_entries_and_generations_only_increase},
+        {"value bound", kept_values_are_shed_at_the_bound_and_read_again},
+        {"mark bound", marks_over_the_bound_restart_the_layer},
+        {"derived set bound", derived_sets_are_forgotten_at_the_bound},
         {"schema positions", schema_positions_follow_classification_in_order},
     };
     for (const auto &[name, run] : cases) {

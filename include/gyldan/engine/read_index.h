@@ -148,6 +148,12 @@ class ChangeGap : public base::TypedNumber<ChangeGap, std::uint64_t> {
     }
 };
 
+struct Limits {
+    EntryLimit values = EntryLimit::standard_values();
+    EntryLimit marks = EntryLimit::standard_marks();
+    EntryLimit derived_sets = EntryLimit::standard_derived_sets();
+};
+
 // Why a layer read its storage directly.
 enum class Bypass {
     switched_off,
@@ -162,6 +168,7 @@ struct Statistics {
     EventCount fetches = EventCount::none();
     EventCount absorbed_changes = EventCount::none();
     EventCount restarts = EventCount::none();
+    EventCount value_drops = EventCount::none();
     EventCount history_fetches = EventCount::none();
     EventCount derived_hits = EventCount::none();
     EventCount derived_computed = EventCount::none();
@@ -231,7 +238,7 @@ using HistorySource = std::function<HistoryFetch(const core::Uuid &handle, core:
 
 namespace detail {
 struct Counters {
-    Tally hits, fetches, absorbed_changes, restarts, history_fetches, derived_hits,
+    Tally hits, fetches, absorbed_changes, restarts, value_drops, history_fetches, derived_hits,
         derived_computed, bypass_switched_off, bypass_no_stamp, bypass_older_stamp,
         bypass_below_range, bypass_catching_up;
 
@@ -263,6 +270,7 @@ struct Shared {
     Counters counters;
     std::atomic<bool> on{read_index_default == Switch::on};
     ChangeGap gap_limit = ChangeGap::standard();
+    Limits limits;
     DerivedStore<RestartGeneration> derived;
 
     bool is_on() const noexcept {
@@ -290,6 +298,22 @@ struct Tables {
     void clear() noexcept {
         instances.clear();
         members.clear();
+    }
+
+    // Values can always be read again; marks cannot be reconstructed.
+    void drop_values() noexcept {
+        for (auto &instance : instances) {
+            instance.second.row.drop_values();
+            for (auto &property : instance.second.properties) {
+                property.second.listing.drop_values();
+                for (auto &slot : property.second.slots) {
+                    slot.second.drop_values();
+                }
+            }
+        }
+        for (auto &listing : members) {
+            listing.second.drop_values();
+        }
     }
 };
 
@@ -400,8 +424,19 @@ class LayerIndex {
         // A value fetched outside the lock is kept only if the layer did not
         // restart meanwhile and the reader's change is still inside the range.
         if (generation_ == generation && covers(change)) {
+            if (shared_->limits.values.below(values_ + 1)) {
+                // Over the bound: shed every kept value. The marks stay, so
+                // each entry still selects the right segment when read again.
+                tables_.drop_values();
+                values_ = 0;
+                shared_->counters.value_drops.add();
+            }
             auto &entry = at.make(tables_);
-            return entry.keep(entry.segment(change), std::move(value));
+            const auto segment = entry.segment(change);
+            if (!entry.find(segment)) {
+                ++values_;
+            }
+            return entry.keep(segment, std::move(value));
         }
         return value;
     }
@@ -588,7 +623,9 @@ class LayerIndex {
             }
             absorb(item);
         }
-        if (range_->high < change) {
+        if (range_->high < change || shared_->limits.marks.below(marks_)) {
+            // The marks cannot be shed without losing exactness, so a layer
+            // over its bound starts again at the requested change.
             restart(change);
         }
         return std::nullopt;
@@ -599,14 +636,14 @@ class LayerIndex {
         // A mark is recorded for every entry a change rewrote, read or not: an
         // entry first read later must still select the right segment.
         for (const auto &slot : item.touched) {
-            SlotAt{slot}.make(tables_).touch(item.change);
-            ListingAt{slot.instance, slot.property}.make(tables_).touch(item.change);
-            InstanceAt{slot.instance}.make(tables_).touch(item.change);
+            mark(SlotAt{slot}, item.change);
+            mark(ListingAt{slot.instance, slot.property}, item.change);
+            mark(InstanceAt{slot.instance}, item.change);
             pending.instances.push_back(slot.instance);
         }
         for (const auto &created : item.created) {
-            InstanceAt{created.instance}.make(tables_).touch(item.change);
-            MembersAt{created.concept_id}.make(tables_).touch(item.change);
+            mark(InstanceAt{created.instance}, item.change);
+            mark(MembersAt{created.concept_id}, item.change);
             pending.instances.push_back(created.instance);
         }
         unclassified_.push_back(std::move(pending));
@@ -614,10 +651,18 @@ class LayerIndex {
         shared_->counters.absorbed_changes.add();
     }
 
+    template <class At> void mark(const At &at, core::ChangeNumber change) {
+        if (at.make(tables_).touch(change) == Touch::recorded) {
+            ++marks_;
+        }
+    }
+
     // Drops the entries and marks. With a change, the range restarts there;
     // without one it is left empty for the next eligible layer to seed.
     void restart(std::optional<core::ChangeNumber> change) {
         tables_.clear();
+        values_ = 0;
+        marks_ = 0;
         unclassified_.clear();
         schema_changes_.clear();
         generation_ = generation_.next();
@@ -633,6 +678,8 @@ class LayerIndex {
     std::optional<Range> range_;
     RestartGeneration generation_ = RestartGeneration::first();
     Tables tables_;
+    std::uint64_t values_ = 0;
+    std::uint64_t marks_ = 0;
     std::vector<Unclassified> unclassified_;
     std::vector<core::ChangeNumber> schema_changes_;
     Tally hits_, fetches_, restarts_;
@@ -739,6 +786,12 @@ class ReadIndex {
         shared_->gap_limit = limit;
     }
 
+    // Set before the first view is captured.
+    void limits(Limits limits) {
+        shared_->limits = limits;
+        shared_->derived.limit(limits.derived_sets);
+    }
+
     Statistics statistics() const {
         const auto &counters = shared_->counters;
         Statistics result;
@@ -746,6 +799,7 @@ class ReadIndex {
         result.fetches = counters.fetches.count();
         result.absorbed_changes = counters.absorbed_changes.count();
         result.restarts = counters.restarts.count();
+        result.value_drops = counters.value_drops.count();
         result.history_fetches = counters.history_fetches.count();
         result.derived_hits = counters.derived_hits.count();
         result.derived_computed = counters.derived_computed.count();
