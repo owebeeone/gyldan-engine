@@ -351,8 +351,10 @@ void guarded_publication_refuses_a_shadowing_overlay_head() {
             fixture.concept_id,
             "Thing",
             {},
-            {{fixture.definition, "payload", core::PropertyType::unknown, core::Required::optional},
-             {added, name, core::PropertyType::string, core::Required::optional}}};
+            {{fixture.definition, "payload", core::PropertyType::unknown,
+             core::Required::optional, std::nullopt, std::nullopt},
+             {added, name, core::PropertyType::string,
+              core::Required::optional, std::nullopt, std::nullopt}}};
         return core::MigrationProposal{fixture.concept_id,
                                        std::move(name),
                                        {std::move(target)},
@@ -454,8 +456,10 @@ void ordinary_schema_commit_refuses_to_move_existing_records_into_a_migration() 
         fixture.concept_id,
         "Thing",
         {},
-        {{fixture.definition, "payload", core::PropertyType::unknown, core::Required::optional},
-         {note, "note", core::PropertyType::string, core::Required::optional}}};
+        {{fixture.definition, "payload", core::PropertyType::unknown,
+         core::Required::optional, std::nullopt, std::nullopt},
+         {note, "note", core::PropertyType::string,
+          core::Required::optional, std::nullopt, std::nullopt}}};
     const auto proposal = root.prepare_schema_change({fixture.concept_id,
                                                       "add_note",
                                                       {target},
@@ -556,7 +560,8 @@ void ordinary_schema_commit_keeps_empty_concepts_on_one_valid_path() {
             subject,
             std::move(name),
             {},
-            {{definition, std::move(field), core::PropertyType::string, core::Required::optional}}};
+            {{definition, std::move(field), core::PropertyType::string,
+             core::Required::optional, std::nullopt, std::nullopt}}};
         const auto proposal =
             receiver.prepare_schema_change({subject,
                                             "add_note",
@@ -681,8 +686,10 @@ void guarded_publication_uses_one_caller_attempt_and_replays() {
         fixture.concept_id,
         "Thing",
         {},
-        {{fixture.definition, "payload", core::PropertyType::unknown, core::Required::optional},
-         {added, "added", core::PropertyType::string, core::Required::optional, value}}};
+        {{fixture.definition, "payload", core::PropertyType::unknown,
+         core::Required::optional, std::nullopt, std::nullopt},
+         {added, "added", core::PropertyType::string,
+          core::Required::optional, value, std::nullopt}}};
     const auto prepared = root.prepare_schema_change({fixture.concept_id,
                                                       "add_default",
                                                       {target},
@@ -890,8 +897,10 @@ void migration_merge_converts_at_the_receiving_parent_only() {
         fixture.concept_id,
         "Thing",
         {},
-        {{minutes, "minutes", core::PropertyType::number, core::Required::optional},
-         {remainder, "remainder", core::PropertyType::number, core::Required::optional}}};
+        {{minutes, "minutes", core::PropertyType::number,
+         core::Required::optional, std::nullopt, std::nullopt},
+         {remainder, "remainder", core::PropertyType::number,
+          core::Required::optional, std::nullopt, std::nullopt}}};
     const std::string source = "class Split:\n    pass\n";
     const auto prepared = receiver.prepare_schema_change(
         {fixture.concept_id,
