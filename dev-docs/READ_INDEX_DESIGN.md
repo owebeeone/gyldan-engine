@@ -359,7 +359,7 @@ storage study's decision D1, below.
   does not.
 - **Threads.** Which calls may be made on one database from several threads is
   an open Core decision (`gyldan-core/dev-docs/REQUIREMENTS.md:1213-1216`,
-  engine `DESIGN.md:785`). The index is designed for concurrent readers so
+  engine `DESIGN.md:788`). The index is designed for concurrent readers so
   that it does not constrain that decision.
 - **Locks.** Each layer index and each derived set has its own lock. Storage
   reads and derivations run outside the lock. The lock order is given under
@@ -407,16 +407,18 @@ every binding.
 
 ## Requirements to amend or reconcile
 
-**Clauses that state or test ENG-48**, all of which change if D1 is accepted:
+**Clauses that state or test ENG-48.** The owner accepted D1 on 26 November
+2026 and the clauses in `gyldan-engine` are amended. Line numbers are those
+after the amendment:
 
 | Clause | Disposition |
 |---|---|
-| `REQUIREMENTS.md:272-276`, ENG-48: the engine "keeps no cache of values: keeping values that were read belongs to the layer above" | amend to permit a disposable, process-private read index for committed views |
-| `REQUIREMENTS.md:1083-1084`, "Keeping values that were read ... the layer above" | amend to match |
-| `REQUIREMENTS.md:1040-1045`, the ENG-48 test by counting store requests | restate for the switch off, and add the indexed expectation |
-| `DESIGN.md:234` and the validation row at `DESIGN.md:696` | amend to match |
-| `schema.h:1-2`, "these algorithms neither cache schema nor materialize default values" | reword |
-| workspace root `dev-docs/requirements-coverage.md:1665` | regenerate or amend; this file is in the workspace root, outside `gyldan-engine`, and is a follow-up that needs its own go-ahead |
+| `REQUIREMENTS.md:272-283`, ENG-48, which said the engine "keeps no cache of values: keeping values that were read belongs to the layer above" | amended to permit a disposable, process-private read index over published state |
+| `REQUIREMENTS.md:1094`, formerly "Keeping values that were read ... the layer above" | amended to match |
+| `REQUIREMENTS.md:1050-1056`, the ENG-48 test by counting store requests | restated for the switch off, with the indexed expectation added |
+| `DESIGN.md:234-237` and the validation row at `DESIGN.md:699` | amended to match |
+| `schema.h:1-4`, formerly "these algorithms neither cache schema nor materialize default values" | reworded |
+| workspace root `dev-docs/requirements-coverage.md:1665` | unchanged: the row quotes only the first line of ENG-48, which the amendment did not alter, and the file is an audit dated 19 November 2026 |
 
 The workspace `MIGRATION_IMPLEMENTATION_PLAN.md:613` also cites ENG-48 and
 should be read against the amendment.
@@ -425,7 +427,7 @@ should be read against the amendment.
 
 | Requirement | Bearing |
 |---|---|
-| ENG-73 | Describes what the engine keeps privately per transaction. Its wording should allow the same facts to be kept across transactions for committed views. Part of D1. |
+| ENG-73 | Describes what the engine keeps privately per transaction. Amended with ENG-48 (`REQUIREMENTS.md:446-454`): what it keeps of published state may stay in the read index across transactions, and a transaction's own writes never enter it. Part of D1. |
 | ENG-10 | Reading is "pure functions over one published state". Absorption makes a read consult other publications' change lists. The result is still a function of the one state; the wording should say so. |
 | ENG-14 | "Checked as it is read." A served value is not re-read. See Exactness. |
 | ENG-44 | Creation order. The concept-members entry keeps it. |

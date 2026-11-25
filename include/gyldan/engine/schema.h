@@ -1,5 +1,7 @@
 // Schema is ordinary model data. Readers may include a transaction's pending
-// overlay; these algorithms neither cache schema nor materialize default values.
+// overlay; these algorithms do not materialize default values. They hold no
+// cache themselves: ENG-48 permits the engine's read index to keep what they
+// derive from published state.
 #pragma once
 #include <algorithm>
 #include <optional>

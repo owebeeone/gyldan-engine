@@ -69,6 +69,23 @@ attention:
 One citation differs from the reviewer's: the single-property lookup is cited
 as `schema.h:419-430`, the whole function, where the report gave `422-429`.
 
+## D1 decided and the requirements amended
+
+On 26 November 2026 the owner decided D1: amend. ENG-48 and ENG-73 in
+`REQUIREMENTS.md`, the clauses that restate or test ENG-48, `DESIGN.md` and
+the `schema.h` header comment were amended. The design's clause table and
+its line citations, and the plan's D1 section, were updated to match.
+**Neither the amendment nor these edits were reviewed.** Plan step 1.1 called
+for the review loop; the owner decided it is not necessary for the amendment.
+
+Current revision (revision 4):
+
+- design `e9dffe32f66e074399d6ad510669a07fc61a7b441e1ac9c6f0db95c5aa88f7a9`
+- plan `13a9b6599eb202c2a10e3cf8a7db0b8953f1b42e34deb3d8d1233e6d37652b1d`
+
+The workspace root's `requirements-coverage.md` was left as it is: its ENG-48
+row quotes only the requirement's first line, which did not change.
+
 ## Open findings at acceptance
 
 All are P3. None blocked. They were open in revision 2 and are corrected in

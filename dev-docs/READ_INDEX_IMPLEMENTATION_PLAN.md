@@ -46,6 +46,11 @@ level 1 moves above Engine and this plan is replaced.
 D1 gates step 1.1, and step 1.1 gates phase 2. Phase 0 and steps 1.2 to 1.4
 do not depend on D1.
 
+**Decided 26 November 2026: amend.** ENG-48, ENG-73 and the clauses in
+`gyldan-engine` are amended at the owner's direction. The owner decided the
+review loop is not necessary for the amendment, so step 1.1 is complete and
+the amendment is unreviewed.
+
 ## Phase 0: evidence and harness
 
 Milestone: Engine has its own benchmark and differential harness, and the two

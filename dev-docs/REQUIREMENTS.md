@@ -272,8 +272,15 @@ own changes. A **view** and its **version** are defined in ENG-131.
 - **ENG-48.** A read resolves one slot. It reads that slot's history, in the
   handle's layer and then in each parent's until it finds an entry (CORE-134),
   and touches the history of no other property. The engine assembles no record
-  of an instance's properties and keeps no cache of values: keeping values
-  that were read belongs to the layer above.
+  of an instance's properties. The engine may keep a read index: what reads
+  of published state found, held privately by the process so that a later
+  read need not ask the store again. The index is filled only from published
+  storage at a published change, never from a transaction's pending writes, a
+  staged schema or any other unpublished state. A read answered from it
+  returns what the same read of the store would return. The index is
+  disposable: nothing of it is stored, and the engine reads correctly with it
+  empty or turned off. Making objects from values that were read belongs to
+  the layer above.
 
 ### Change numbers and versions
 
@@ -440,8 +447,11 @@ own changes. A **view** and its **version** are defined in ENG-131.
   transaction, so nothing in that handle's own unit can have changed since
   the transaction started. A parent may commit meanwhile; ENG-76 says what
   the transaction then reads. The engine keeps what it needs of the schema
-  and of the layers privately, reads it once per transaction, and adds to it
-  what the transaction itself writes (ENG-53).
+  and of the layers privately, reads it at most once per transaction, and
+  adds to it what the transaction itself writes (ENG-53). What it keeps of
+  published state may stay in the read index (ENG-48) across transactions
+  and serve other readers in the process. What a transaction itself writes
+  is kept for that transaction only and never enters the index.
 - **ENG-74.** A read of a value that is not there, of an instance the handle
   can see, raises nothing. For an instance the handle cannot see, the same
   read is refused with a key error (CORE-9, ENG-86).
@@ -1042,7 +1052,8 @@ in all of them while retaining readable stale views (ENG-32, ENG-38).
   other; every record of a random run names instances and handles by UUID
   and properties by name; a read of one property of an instance with many
   properties asks the store for no more than the same read of an instance
-  with one.
+  with one. That count is taken with the read index off. With it on, every
+  read returns what it returns with it off.
 - A long random run across layers, children of both modes and merges, against
   a small model. The run fails unless it did every kind of step: a commit,
   an empty commit, a rollback, transactions open on two handles at once, a
@@ -1080,8 +1091,7 @@ in all of them while retaining readable stale views (ENG-32, ENG-38).
 - Reclaiming space.
 - Applying a definition's `default`, and insisting on a value for a
   `required` property (ENG-56): the callers above.
-- Keeping values that were read, and making objects from them (ENG-48): the
-  layer above.
+- Making objects from values that were read (ENG-48): the layer above.
 
 ## Deferred
 

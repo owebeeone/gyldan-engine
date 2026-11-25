@@ -231,7 +231,10 @@ entry is found. A removal masks lower values. Newest access uses the history's
 latest entry, so work does not grow with that slot's history length; historical
 access uses predecessor lookup. A missing slot returns absence without an
 exception; an unseen instance is a key error. Reading one property does not
-gather the other properties of its instance (ENG-48/74).
+gather the other properties of its instance (ENG-48/74). ENG-48 permits a
+disposable, process-private read index over published state;
+[READ_INDEX_DESIGN.md](READ_INDEX_DESIGN.md) designs it, and it is not
+implemented.
 
 Raw reads do not require the property's definition still to be attached.
 Reading with definition metadata returns value, definition presence, required
@@ -693,7 +696,7 @@ and oracle algorithms independent.
 | ENG-42, ENG-45, ENG-130, ENG-131, ENG-132, ENG-133 | Unit/view isolation: overlay and COW parent changes, independent numbers, full recorded bases, fixed states before/after first child change. |
 | ENG-44, ENG-112, ENG-122 | Child/ancestor/pending creation presentation, append-on-merge placement, captured visibility-relative item history, qualified provenance and rollback-consumed private presentation places. |
 | ENG-46 | Store properties: own-layer-only values/history, pending changes, no child inheritance or merge. |
-| ENG-47, ENG-48 | Slot reads/removal: tombstone masks ancestors, earlier value retained, absent remove refuses; one-property read does not gather other properties. |
+| ENG-47, ENG-48 | Slot reads/removal: tombstone masks ancestors, earlier value retained, absent remove refuses; one-property read does not gather other properties; reads with the read index on and off agree. |
 | ENG-50, ENG-53, ENG-54, ENG-55, ENG-56 | Validation: pending schema, missing definitions/types, unknown type, empty names, visible/null references, enforced target concept and transitive subclasses, unrelated-target refusal, no default/required application. |
 | ENG-51, ENG-52 | Deferred migration checks/evaluator; first-build schema edits do not scan old instances. |
 | ENG-60, ENG-65, ENG-67, and QRY-10 to QRY-15 of gyldan-query (moved from ENG-61, ENG-64, ENG-66, ENG-68) | Queries: inheritance/deduplication, once-only preparation, exact mixed numbers, whole-tree refusal, missing/negation/entries, stable cursor and every range type/bound. |
