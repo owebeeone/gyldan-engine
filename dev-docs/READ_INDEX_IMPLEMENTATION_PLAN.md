@@ -81,6 +81,26 @@ the same ground and was not run here, because that Python has no `pytest`.
 - A real second process, read-only opens with a concurrent writer, and fork.
   Two owners over one storage in one process stand in for the first.
 
+### Platforms
+
+Built and tested through `gyldan-gci` on 26 November 2026, debug and release.
+
+| Platform | `gyldan-engine` (55 tests) | `gyldan-shared` (62 tests) |
+|---|---|---|
+| GCC 14.3 on WSL | passed both | debug passed; the run reached the runner's 30-minute limit in the release build |
+| Clang 18.1 on WSL | passed both | passed both |
+| MSVC 19.44 | passed both | passed both |
+| macOS, Apple Clang 21 | passed both | passed both |
+| Raspberry Pi, GCC 14.2, XFS volume | debug passed; release built and 54 of 55 passed before the 30-minute limit, with the existing `engine.database` test still running | not run |
+| MSVC 19.33 (`win-x86-magenta`) | not run: the host did not answer | not run |
+
+Three things were fixed to get there. MSVC rejected a constant condition in
+the index code. Clang 18 against libstdc++ 15 rejected one `insert_or_assign`
+call in `migration_publication.h`, which it also rejects in the engine as it
+was before the index. The differential test took about 1,100 s in a debug
+build and was split into nine registered cases with the built-in concepts'
+members sampled. `gyldan-shared-py` was compiled on macOS only.
+
 ### Measurements
 
 Outputs are in [read-index-measurements](read-index-measurements).
