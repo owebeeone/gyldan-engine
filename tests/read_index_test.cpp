@@ -103,8 +103,18 @@ Observation observe(const core::Handle &handle, const std::vector<Uuid> &probes 
                     core::Conditions::leaf(definition.name, core::Conditions::any_entry(),
                                            core::Conditions::exists())));
             }
+            // Every concept and every property definition is a member of a
+            // built-in concept. Reading all of them through every definition
+            // dominates a checked debug run, so the built-in concepts' members
+            // are sampled and the others are read in full.
+            const auto builtin = concept_id == core::builtins::concept_id ||
+                                 concept_id == core::builtins::property_id;
+            std::size_t sampled = 0;
             for (const auto member : members) {
                 seen.ids.push_back({handle.concept_of(member)});
+                if (builtin && ++sampled > 3 && sampled + 2 <= members.size()) {
+                    continue;
+                }
                 for (const auto &definition : definitions) {
                     seen.values.push_back(handle.try_get(member, definition.name));
                     seen.values.push_back(handle.reading(member, definition.name).value);
