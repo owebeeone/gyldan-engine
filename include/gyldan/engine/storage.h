@@ -83,27 +83,30 @@ inline base::ByteCount value_allocation_size(base::ByteCount requested,
     return base::ByteCount::bytes(base::NumberAccess::raw(requested) + framing);
 }
 
-template <class S> struct Model {
+template <class S, class Capacity, class Width> struct Model {
     using Blob = typename S::template fixed_ref<std::byte>;
-    using Binding = bplus_tree::RadixBinding<S>;
-    using Index = bplus_tree::BPlusTree<Binding, bplus_tree::DirectByteKeys<Binding>, Blob>;
-    using History = grow_list::GrowHistory<S, RecordNumber, Blob>;
-    using Pool = bplus_tree::InternPool<Binding>;
+    using Slots = radix_map::RadixMap<S, bplus_tree::SlotId, Blob, Width>;
+    using Binding = bplus_tree::RadixBinding<S, bplus_tree::RadixDirectory<S, Slots>>;
+    using Index =
+        bplus_tree::BPlusTree<Binding, bplus_tree::DirectByteKeys<Binding>, Blob, Capacity>;
+    using HistoryDomain = grow_list::RadixSlots<S, Width>;
+    using History = grow_list::GrowHistory<S, RecordNumber, Blob, HistoryDomain>;
+    using Pool = bplus_tree::InternPool<Binding, Capacity>;
     using InternForward =
-        bplus_tree::BPlusTree<Binding, bplus_tree::AdoptedByteKeys<Binding>, InternId>;
+        bplus_tree::BPlusTree<Binding, bplus_tree::AdoptedByteKeys<Binding>, InternId, Capacity>;
     using InternReverse = bplus_tree::BPlusTree<Binding, bplus_tree::FixedKeys<Binding, InternId>,
-                                                typename Binding::Ref>;
+                                                typename Binding::Ref, Capacity>;
 };
 
-template <class S> struct Root {
+template <class S, class Model> struct Root {
     static constexpr auto store_type = store::ObjectType::named("engstate");
-    typename Model<S>::Binding::StoredState directory;
-    typename Model<S>::Index::StoredRoot index;
-    typename grow_list::RadixSlots<S>::StoredRef history_domain;
-    typename Model<S>::History::StoredRef history;
-    typename Model<S>::Pool::Tree::StoredRoot pool;
-    typename Model<S>::InternForward::StoredRoot interns;
-    typename Model<S>::InternReverse::StoredRoot intern_values;
+    typename Model::Binding::StoredState directory;
+    typename Model::Index::StoredRoot index;
+    typename Model::HistoryDomain::StoredRef history_domain;
+    typename Model::History::StoredRef history;
+    typename Model::Pool::Tree::StoredRoot pool;
+    typename Model::InternForward::StoredRoot interns;
+    typename Model::InternReverse::StoredRoot intern_values;
     base::Fixed<base::WireU64> next_intern{std::uint64_t{1}};
 };
 
@@ -118,15 +121,16 @@ template <class S> struct Anchor {
 } // namespace gyldan::engine
 
 namespace gyldan::store {
-template <class S>
-struct ObjectLayout<engine::storage_detail::Root<S>, S>
+template <class S, class M>
+struct ObjectLayout<engine::storage_detail::Root<S, M>, S>
     : MemberLayout<
-          engine::storage_detail::Root<S>, S, &engine::storage_detail::Root<S>::directory,
-          &engine::storage_detail::Root<S>::index, &engine::storage_detail::Root<S>::history_domain,
-          &engine::storage_detail::Root<S>::history, &engine::storage_detail::Root<S>::pool,
-          &engine::storage_detail::Root<S>::interns,
-          &engine::storage_detail::Root<S>::intern_values,
-          &engine::storage_detail::Root<S>::next_intern> {};
+          engine::storage_detail::Root<S, M>, S, &engine::storage_detail::Root<S, M>::directory,
+          &engine::storage_detail::Root<S, M>::index,
+          &engine::storage_detail::Root<S, M>::history_domain,
+          &engine::storage_detail::Root<S, M>::history, &engine::storage_detail::Root<S, M>::pool,
+          &engine::storage_detail::Root<S, M>::interns,
+          &engine::storage_detail::Root<S, M>::intern_values,
+          &engine::storage_detail::Root<S, M>::next_intern> {};
 } // namespace gyldan::store
 
 namespace gyldan::engine {
@@ -135,9 +139,12 @@ namespace gyldan::engine {
 // records are opaque bytes here; Core semantics remain in the model layer.
 // Base must provide named Generations roots and publication. Memory supplies
 // the heap provider; a future Shared assembly supplies its native provider.
-template <class Base> class UnitStorage {
+template <class Base, class Capacity = bplus_tree::StandardCapacity,
+          class Width = radix_map::DirectoryWidth>
+class UnitStorage {
   public:
-    using Store = object_table::TableStore<Base>;
+    using Store = object_table::TableStore<Base, store::default_check, object_table::ObjectId,
+                                           Width>;
     using Bytes = std::span<const std::byte>;
     using KeyView = bplus_tree::KeyView;
     using InternId = engine::InternId;
@@ -153,8 +160,8 @@ template <class Base> class UnitStorage {
     };
 
   private:
-    using Model = storage_detail::Model<Store>;
-    using Root = storage_detail::Root<Store>;
+    using Model = storage_detail::Model<Store, Capacity, Width>;
+    using Root = storage_detail::Root<Store, Model>;
     using RootRef = typename Store::template ref<Root>;
     using Blob = typename Model::Blob;
     using Binding = typename Model::Binding;
@@ -240,7 +247,7 @@ template <class Base> class UnitStorage {
 
     static RootRef initialise(typename Store::transaction &tx) {
         const auto root = RootRef::create(tx, [](Root &) {}).ref;
-        const auto domain = grow_list::RadixSlots<Store>::create(tx);
+        const auto domain = Model::HistoryDomain::create(tx);
         const auto history = History::create(tx, domain);
         root.write(tx).with_object([&](Root &value) {
             value.history_domain.store(tx, domain);

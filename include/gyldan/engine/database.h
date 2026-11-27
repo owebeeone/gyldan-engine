@@ -532,7 +532,16 @@ template <class Factory> class BasicDatabase {
                 unit->label, coordinates(unit->creation_base)};
     }
 
-    static Storage make_storage(State &state, const UnitDefinition &unit) {
+    static Storage make_storage(State &state, const UnitDefinition &unit,
+                                std::optional<base::TreeLayout> layout = {}) {
+        if (layout) {
+            if constexpr (requires { state.factory.make(unit, *layout); }) {
+                return state.factory.make(unit, *layout);
+            }
+            if (*layout != base::TreeLayout{}) {
+                throw core::ValueError(core::ValueFault::invalid_tree_layout);
+            }
+        }
         if constexpr (requires { state.factory.make(unit); }) {
             return state.factory.make(unit);
         } else {
@@ -2679,8 +2688,10 @@ template <class Factory> class BasicDatabase {
                                         migration_runner());
             }
 
-            core::Handle create_handle(core::HandleMode mode) override {
-                return lifecycle([&] { return session_->child(unit_, mode, migration_runner()); });
+            core::Handle create_handle(core::HandleMode mode, base::TreeLayout layout) override {
+                return lifecycle([&] {
+                    return session_->child(unit_, mode, migration_runner(), layout);
+                });
             }
 
             std::vector<core::Handle> children() const override {
@@ -3412,8 +3423,11 @@ template <class Factory> class BasicDatabase {
         }
 
         core::Handle child(const std::shared_ptr<Unit> &parent, core::HandleMode mode,
-                           std::shared_ptr<core::MigrationRunner> runner) {
+                           std::shared_ptr<core::MigrationRunner> runner, base::TreeLayout layout) {
             check(true);
+            if (!layout.valid()) {
+                throw core::ValueError(core::ValueFault::invalid_tree_layout);
+            }
             {
                 std::lock_guard lock(database->metadata);
                 if (parent->writer_open) {
@@ -3439,7 +3453,8 @@ template <class Factory> class BasicDatabase {
                 const auto label =
                     parent->label + "." + std::to_string(parent->child_ids.size() + 1);
                 auto unit = std::make_shared<Unit>(
-                    id, make_storage(*database, {id, parent->id, mode, label, coordinates(base)}),
+                    id, make_storage(*database, {id, parent->id, mode, label, coordinates(base)},
+                                     layout),
                     label);
                 unit->parent = parent;
                 unit->mode = mode;
