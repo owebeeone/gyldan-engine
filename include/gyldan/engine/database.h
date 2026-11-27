@@ -3098,10 +3098,11 @@ template <class Factory> class BasicDatabase {
             }
 
             core::InstanceCursor find(const core::Uuid &id,
-                                      const core::Condition &condition) const override {
+                                      const core::Condition &condition,
+                                      core::QueryOrder order) const override {
                 const auto view = listing();
                 return make_query_cursor(query_read(view), class_schema_for_query(view, id), id,
-                                         condition, session_->guard());
+                                         condition, session_->guard(), std::move(order));
             }
 
             std::vector<core::Uuid> instance_ids(const core::Uuid &id) const override {

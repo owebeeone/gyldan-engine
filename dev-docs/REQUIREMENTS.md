@@ -408,8 +408,9 @@ own changes. A **view** and its **version** are defined in ENG-131.
   [gyldan-query](../../gyldan-query/dev-docs/REQUIREMENTS.md) as QRY-11 and QRY-14:
   no value, negation, and tests on any entry.
 - **ENG-67.** The instances a listing or a query yields are those that matched
-  in one state, when it was started (CORE-48). Nothing committed while the
-  cursor is read changes what it yields.
+  in one state, when it was started (CORE-48). Explicit order uses keys
+  from that same capture and the provider prepares the complete ordered
+  result before yielding its first row (CORE-122, CORE-146).
 - **ENG-68.** Moved to
   [gyldan-query](../../gyldan-query/dev-docs/REQUIREMENTS.md) as QRY-13:
   ranges.
@@ -1180,8 +1181,8 @@ Decisions that go with them, to be made then:
    pending creations, with nearest-layer UUID deduplication. Merged new
    identities append to the parent's local sequence in relative child order.
    No global creation counter or preserved absolute cross-unit position is
-   required. Query-result ordering beyond its listing contract remains a
-   separate question.
+   required. An explicit query order uses the captured scalar sort keys
+   and UUID tie-breaker in CORE-122 and CORE-146.
 4. **Resolved: Engine enforces reference targets** (ENG-55, CORE-89). Accept
    the target concept and all its transitive descendants; refuse unrelated
    concepts by value error. This check belongs to Engine, including merge

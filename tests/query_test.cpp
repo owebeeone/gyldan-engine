@@ -609,6 +609,34 @@ void predicate_read_failure_is_not_masked_or_consumed() {
     require(cursor.next()->instance_uuid() == first_instance_id && !cursor.next(),
             "reader failure consumed or duplicated a query candidate");
 }
+
+void ordered_cursor_keeps_derived_metadata_and_requires_complete_keys() {
+    auto model = world();
+    model->set(first_instance_id, "number", integer(3));
+    model->set(derived, "number", Value::real(3.0));
+    auto source = reader(model);
+    const core::QueryOrder order{{"number", core::SortDirection::descending}};
+    auto cursor = engine::make_query_cursor(source, source, person, std::nullopt, guard(), order);
+    require(source.counts->ordinary_slots.empty(), "ordered cursor read keys before iteration");
+    const auto results = collect(cursor);
+    require(identities(results) == std::vector{first_instance_id, derived, missing},
+            "numeric ties or missing-key placement changed");
+    require(results[1].concept_uuid() == manager &&
+                results[1].metadata().concept_descriptor(manager),
+            "ordered cursor dropped derived class metadata");
+
+    auto incomplete = engine::make_query_cursor(source, source, person, std::nullopt, guard(), order);
+    source.counts->fail_next_slot = true;
+    bool failed = false;
+    try {
+        static_cast<void>(incomplete.next());
+    } catch (const ReaderFailure &) {
+        failed = true;
+    }
+    require(failed, "ordered cursor returned a result with incomplete keys");
+    refuses<core::StateError>(core::StateFault::invalid_cursor,
+                              [&] { static_cast<void>(incomplete.next()); });
+}
 } // namespace
 
 int main() {
@@ -624,6 +652,7 @@ int main() {
         guard_checks_cover_construction_iteration_and_retained_results();
         view_and_metadata_inconsistencies_are_refused_before_results_escape();
         predicate_read_failure_is_not_masked_or_consumed();
+        ordered_cursor_keeps_derived_metadata_and_requires_complete_keys();
     } catch (const std::exception &error) {
         std::cerr << error.what() << '\n';
         return 1;

@@ -14,10 +14,74 @@
 #include <gyldan/base/error.h>
 #include <gyldan/core/condition.h>
 #include <gyldan/core/cursor.h>
+#include <gyldan/core/query_order.h>
 #include <gyldan/engine/schema.h>
 
 namespace gyldan::engine {
 namespace query_detail {
+
+enum class OrderFamily { number, text, boolean };
+
+inline std::optional<OrderFamily> order_family(core::PropertyType type) {
+    switch (type) {
+    case core::PropertyType::number:
+    case core::PropertyType::bigint: return OrderFamily::number;
+    case core::PropertyType::string: return OrderFamily::text;
+    case core::PropertyType::boolean: return OrderFamily::boolean;
+    default: return std::nullopt;
+    }
+}
+
+struct OrderField {
+    core::SortTerm term;
+    OrderFamily family;
+};
+
+template <class Reader>
+std::vector<OrderField> validate_order(const Reader &reader, core::Uuid concept_id,
+                                       core::QueryOrder order) {
+    const auto invalid = [] { return core::ValueError(core::ValueFault::invalid_query_order); };
+    const auto field = [&](core::Uuid owner, const core::SortTerm &term) {
+        const auto definition = schema::property_definition(reader, owner, term.property);
+        if (!definition || (definition->shape && *definition->shape != "scalar")) {
+            throw invalid();
+        }
+        const auto family = order_family(definition->type);
+        if (!family) {
+            throw invalid();
+        }
+        return *family;
+    };
+    std::vector<OrderField> fields;
+    if (order.empty()) {
+        return fields;
+    }
+    fields.reserve(order.size());
+    for (auto &term : order) {
+        if (term.property.empty() || term.property.find('\0') != std::string::npos ||
+            (term.direction != core::SortDirection::ascending &&
+             term.direction != core::SortDirection::descending) ||
+            (term.missing != core::MissingPlacement::first &&
+             term.missing != core::MissingPlacement::last)) {
+            throw invalid();
+        }
+        const auto family = field(concept_id, term);
+        fields.push_back({std::move(term), family});
+    }
+    for (const auto derived_concept : reader.instances_of(core::builtins::concept_id)) {
+        if (derived_concept == concept_id ||
+            reader.concept_of(derived_concept) != core::builtins::concept_id ||
+            !schema::concept_is_a(reader, derived_concept, concept_id)) {
+            continue;
+        }
+        for (const auto &item : fields) {
+            if (field(derived_concept, item.term) != item.family) {
+                throw invalid();
+            }
+        }
+    }
+    return fields;
+}
 
 template <class Reader>
 void validate_condition(const Reader &reader, core::Uuid concept_id,
@@ -210,36 +274,113 @@ struct Candidate {
 template <class Context> class Provider final : public core::CursorProvider {
   public:
     Provider(std::shared_ptr<const Context> context, std::optional<core::Condition> condition,
-             std::vector<Candidate> candidates, std::shared_ptr<const core::QueryMetadata> metadata)
+             std::vector<Candidate> candidates, std::shared_ptr<const core::QueryMetadata> metadata,
+             std::vector<OrderField> order)
         : context_(std::move(context)), condition_(std::move(condition)),
-          candidates_(std::move(candidates)), metadata_(std::move(metadata)) {}
+          candidates_(std::move(candidates)), metadata_(std::move(metadata)),
+          order_(std::move(order)) {}
 
     std::optional<core::QueryResult> next() override {
         metadata_->check();
+        if (!order_.empty()) {
+            if (!prepared_) {
+                if (attempted_) {
+                    throw core::StateError(core::StateFault::invalid_cursor);
+                }
+                attempted_ = true;
+                prepare_ordered();
+                prepared_ = true;
+            }
+            return next_ == candidates_.size() ? std::nullopt
+                                                : std::optional(result(candidates_[next_++]));
+        }
         while (next_ != candidates_.size()) {
             const auto &candidate = candidates_[next_];
-            if constexpr (requires { context_->matching.materialize(candidate.instance); }) {
-                context_->matching.materialize(candidate.instance);
-            }
-            const bool matches =
-                !condition_ ||
-                core::evaluate_condition(*condition_,
-                                         InstanceReader(context_->matching, candidate.instance));
+            const bool matched = matches(candidate);
             // A reader failure leaves this candidate unconsumed.
             ++next_;
-            if (matches) {
-                return core::QueryResult(candidate.instance, candidate.concept_id, candidate.schema,
-                                         metadata_, candidate.migration_aware);
+            if (matched) {
+                return result(candidate);
             }
         }
         return std::nullopt;
     }
 
   private:
+    bool matches(const Candidate &candidate) const {
+        if constexpr (requires { context_->matching.materialize(candidate.instance); }) {
+            context_->matching.materialize(candidate.instance);
+        }
+        return !condition_ ||
+               core::evaluate_condition(*condition_,
+                                        InstanceReader(context_->matching, candidate.instance));
+    }
+
+    core::QueryResult result(const Candidate &candidate) const {
+        return {candidate.instance, candidate.concept_id, candidate.schema, metadata_,
+                candidate.migration_aware};
+    }
+
+    struct Ranked {
+        Candidate candidate;
+        std::vector<std::optional<core::Value>> values;
+    };
+
+    void prepare_ordered() {
+        std::vector<Ranked> ranked;
+        for (const auto &candidate : candidates_) {
+            metadata_->check();
+            if (!matches(candidate)) {
+                continue;
+            }
+            Ranked row{candidate, {}};
+            row.values.reserve(order_.size());
+            for (const auto &field : order_) {
+                auto value = context_->matching.try_get(candidate.instance, field.term.property,
+                                                        core::Key::none());
+                if (value && (value->is_null() || core::QueryBinding::is_nan(*value))) {
+                    value.reset();
+                }
+                if (value && order_family(value->type()) != field.family) {
+                    throw core::ValueError(core::ValueFault::invalid_query_order);
+                }
+                row.values.push_back(std::move(value));
+            }
+            ranked.push_back(std::move(row));
+        }
+        std::sort(ranked.begin(), ranked.end(), [&](const Ranked &a, const Ranked &b) {
+            for (std::size_t index = 0; index != order_.size(); ++index) {
+                const auto &left = a.values[index];
+                const auto &right = b.values[index];
+                const auto &term = order_[index].term;
+                if (!left || !right) {
+                    if (left.has_value() != right.has_value()) {
+                        return left.has_value() != (term.missing == core::MissingPlacement::first);
+                    }
+                    continue;
+                }
+                const auto compared = core::QueryBinding::compare(*left, *right);
+                if (compared != 0) {
+                    return term.direction == core::SortDirection::ascending ? compared < 0
+                                                                            : compared > 0;
+                }
+            }
+            return a.candidate.instance < b.candidate.instance;
+        });
+        candidates_.clear();
+        for (auto &row : ranked) {
+            candidates_.push_back(std::move(row.candidate));
+        }
+        metadata_->check();
+    }
+
     std::shared_ptr<const Context> context_;
     std::optional<core::Condition> condition_;
     std::vector<Candidate> candidates_;
     std::shared_ptr<const core::QueryMetadata> metadata_;
+    std::vector<OrderField> order_;
+    bool attempted_ = false;
+    bool prepared_ = false;
     std::size_t next_ = 0;
 };
 } // namespace query_detail
@@ -265,7 +406,8 @@ template <class Reader, class SchemaReader>
 core::InstanceCursor make_query_cursor(Reader reader, SchemaReader schema_reader,
                                        core::Uuid concept_id,
                                        std::optional<core::Condition> condition,
-                                       std::shared_ptr<const core::ViewGuard> guard) {
+                                       std::shared_ptr<const core::ViewGuard> guard,
+                                       core::QueryOrder order = {}) {
     if (!guard) {
         throw core::StateError(core::StateFault::no_provider);
     }
@@ -275,6 +417,7 @@ core::InstanceCursor make_query_cursor(Reader reader, SchemaReader schema_reader
         std::make_shared<const Context>(Context{std::move(reader), std::move(schema_reader)});
     core::with_query_errors(
         [&] { query_detail::validate_condition(context->matching, concept_id, condition); });
+    auto fields = query_detail::validate_order(context->matching, concept_id, std::move(order));
     const auto matching_view = context->matching.view_identity();
     const auto schema_view = context->schema.view_identity();
     if (matching_view.database != schema_view.database || schema_view.pending_revision) {
@@ -313,7 +456,8 @@ core::InstanceCursor make_query_cursor(Reader reader, SchemaReader schema_reader
     auto metadata = std::make_shared<const core::QueryMetadata>(
         matching_view, schema_view, descriptors.finish(), std::move(metadata_guard));
     return core::InstanceCursor(std::make_unique<query_detail::Provider<Context>>(
-        std::move(context), std::move(condition), std::move(candidates), std::move(metadata)));
+        std::move(context), std::move(condition), std::move(candidates), std::move(metadata),
+        std::move(fields)));
 }
 
 // Identities only: the instances make_query_cursor would return, in the same
