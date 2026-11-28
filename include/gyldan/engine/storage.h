@@ -12,6 +12,7 @@
 #include <gyldan/bplus_tree/intern_pool.h>
 #include <gyldan/bplus_tree/radix_binding.h>
 #include <gyldan/bplus_tree/reference_keys.h>
+#include <gyldan/core/errors.h>
 #include <gyldan/generations/generations.h>
 #include <gyldan/grow_list/grow_history.h>
 #include <gyldan/object_table/table_store.h>
@@ -85,7 +86,7 @@ inline base::ByteCount value_allocation_size(base::ByteCount requested,
 
 template <class S, class Capacity, class Width> struct Model {
     using Blob = typename S::template fixed_ref<std::byte>;
-    using Slots = radix_map::RadixMap<S, bplus_tree::SlotId, Blob, Width>;
+    using Slots = radix_map::MapForWidth<S, bplus_tree::SlotId, Blob, Width>;
     using Binding = bplus_tree::RadixBinding<S, bplus_tree::RadixDirectory<S, Slots>>;
     using Index =
         bplus_tree::BPlusTree<Binding, bplus_tree::DirectByteKeys<Binding>, Blob, Capacity>;
@@ -139,8 +140,8 @@ namespace gyldan::engine {
 // records are opaque bytes here; Core semantics remain in the model layer.
 // Base must provide named Generations roots and publication. Memory supplies
 // the heap provider; a future Shared assembly supplies its native provider.
-template <class Base, class Capacity = bplus_tree::StandardCapacity,
-          class Width = radix_map::DirectoryWidth>
+template <class Base, class Capacity = bplus_tree::RuntimeCapacity,
+          class Width = radix_map::RuntimeWidth>
 class UnitStorage {
   public:
     using Store = object_table::TableStore<Base, store::default_check, object_table::ObjectId,
@@ -185,8 +186,12 @@ class UnitStorage {
         std::shared_ptr<typename Binding::Identity> identity =
             std::make_shared<typename Binding::Identity>();
 
-        explicit Context(std::shared_ptr<Base> provider)
-            : base(std::move(provider)), table(*base) {}
+        Context(std::shared_ptr<Base> provider, base::TreeLayout layout)
+            : base(std::move(provider)), table(*base, layout) {}
+
+        bplus_tree::NodeOptions node_options() const noexcept {
+            return {.node_size = table.tree_layout().bplus_node_size};
+        }
     };
 
     std::shared_ptr<Context> context_;
@@ -197,7 +202,8 @@ class UnitStorage {
 
     static auto table_state(const Context &context, const typename Base::published &view) {
         const auto root = anchor(context, view);
-        return root.is_null() ? typename Store::TableState{} : root.read(view)->table.load(view);
+        return root.is_null() ? context.table.empty_state()
+                              : root.read(view)->table.load(view, context.table.tree_layout());
     }
 
     static RootRef model_root(const Context &context, const typename Base::published &view) {
@@ -306,7 +312,7 @@ class UnitStorage {
                 before->model.value() == 0) {
                 throw base::Damaged(base::Damage::invalid_value);
             }
-            const auto saved = before->table.load(view_.base());
+            const auto saved = before->table.load(view_.base(), context_->table.tree_layout());
             const auto root = RootRef::to(
                 base::NumberAccess::make<typename Store::object_id>(before->model.value()));
             return View(context_, context_->table.hold(view_.base(), saved), root, previous);
@@ -318,8 +324,8 @@ class UnitStorage {
             }
             const auto &root = root_.read(view_);
             const auto state = root.directory.load(view_, context_->identity);
-            typename Binding::template Reader<typename Store::published> read(view_, state,
-                                                                              intern_forward_id);
+            typename Binding::template Reader<typename Store::published> read(
+                view_, state, intern_forward_id, context_->node_options());
             return InternForward::find(read, root.interns.load(read), key);
         }
 
@@ -329,8 +335,8 @@ class UnitStorage {
             }
             const auto &root = root_.read(view_);
             const auto state = root.directory.load(view_, context_->identity);
-            typename Binding::template Reader<typename Store::published> read(view_, state,
-                                                                              intern_reverse_id);
+            typename Binding::template Reader<typename Store::published> read(
+                view_, state, intern_reverse_id, context_->node_options());
             const auto found = InternReverse::find(read, root.intern_values.load(read), id);
             if (!found) {
                 throw store::InvalidReference(store::ReferenceFault::no_object);
@@ -344,8 +350,8 @@ class UnitStorage {
             }
             const auto &root = root_.read(view_);
             const auto state = root.directory.load(view_, context_->identity);
-            typename Binding::template Reader<typename Store::published> read(view_, state,
-                                                                              index_id);
+            typename Binding::template Reader<typename Store::published> read(
+                view_, state, index_id, context_->node_options());
             const auto found = Index::find(read, root.index.load(read), key);
             return found ? std::optional(bytes(view_, *found)) : std::nullopt;
         }
@@ -356,8 +362,8 @@ class UnitStorage {
             }
             const auto &root = root_.read(view_);
             const auto state = root.directory.load(view_, context_->identity);
-            typename Binding::template Reader<typename Store::published> read(view_, state,
-                                                                              index_id);
+            typename Binding::template Reader<typename Store::published> read(
+                view_, state, index_id, context_->node_options());
             auto cursor = Index::lower_bound(read, root.index.load(read), key);
             if (cursor.at_end()) {
                 return std::nullopt;
@@ -371,8 +377,8 @@ class UnitStorage {
             }
             const auto &root = root_.read(view_);
             const auto state = root.directory.load(view_, context_->identity);
-            typename Binding::template Reader<typename Store::published> read(view_, state,
-                                                                              index_id);
+            typename Binding::template Reader<typename Store::published> read(
+                view_, state, index_id, context_->node_options());
             auto cursor = Index::lower_bound(read, root.index.load(read), prefix);
             while (!cursor.at_end() && starts_with(cursor.key(), prefix)) {
                 std::invoke(visit, cursor.key(), bytes(view_, cursor.value()));
@@ -419,7 +425,8 @@ class UnitStorage {
                typename Store::TableState state, RootRef root)
             : context_(std::move(context)), tx_(context_->table, std::move(base_tx), state),
               root_(root.is_null() ? initialise(tx_) : root), lease_(root_.write(tx_)),
-              state_(root_.read(tx_).directory.load(tx_, context_->identity)), writer_(tx_, state_),
+              state_(root_.read(tx_).directory.load(tx_, context_->identity)),
+              writer_(tx_, state_, context_->node_options()),
               index_(root_.read(tx_).index.load(writer_.tree(index_id))),
               history_(root_.read(tx_).history.load(tx_)),
               pool_(root_.read(tx_).pool.load(writer_.tree(pool_id))),
@@ -566,11 +573,41 @@ class UnitStorage {
         }
     };
 
-    explicit UnitStorage(std::shared_ptr<Base> provider) {
+    static bool layout_fits(base::TreeLayout layout, base::ByteCount allocation_limit) {
+        if (!layout.valid()) {
+            return false;
+        }
+        if constexpr (std::same_as<Capacity, bplus_tree::RuntimeCapacity>) {
+            // The index, pool and two intern dictionaries share a slot space.
+            // Leave space to reserve at least one node for each of them.
+            constexpr auto trees = std::uint64_t{4};
+            constexpr auto slot_limit = std::numeric_limits<std::uint64_t>::max();
+            if (layout.bplus_node_size > (slot_limit - 1 - 4 * trees) / (2 * trees)) {
+                return false;
+            }
+        }
+        if constexpr (std::same_as<Width, radix_map::RuntimeWidth>) {
+            const auto nested_limit = Store::payload_limit(allocation_limit);
+            if (layout.radix_node_size > base::NumberAccess::raw(nested_limit) /
+                                             sizeof(std::uint64_t)) {
+                return false;
+            }
+            const radix_map::NodeOptions options{.node_size = layout.radix_node_size};
+            return Store::Map::allocation_size(options) <= allocation_limit &&
+                   Model::Slots::allocation_size(options) <= nested_limit &&
+                   Model::HistoryDomain::allocation_size(options) <= nested_limit;
+        }
+        return true;
+    }
+
+    explicit UnitStorage(std::shared_ptr<Base> provider, base::TreeLayout layout = {}) {
         if (!provider) {
             throw store::InvalidTransaction(store::TransactionFault::wrong_store);
         }
-        context_ = std::make_shared<Context>(std::move(provider));
+        if (!layout_fits(layout, provider->largest_object())) {
+            throw core::ValueError(core::ValueFault::invalid_tree_layout);
+        }
+        context_ = std::make_shared<Context>(std::move(provider), layout);
     }
 
     base::ByteCount payload_limit() const noexcept {

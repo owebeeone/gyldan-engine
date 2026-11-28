@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <cstdint>
 #include <array>
 #include <functional>
@@ -619,6 +620,48 @@ void persistent_anchor_chain() {
             "historical view did not retain its provider and anchor pin");
 }
 
+void runtime_tree_layouts() {
+    using Provider = generations::GenerationStore<>;
+    using Storage = gyldan::engine::UnitStorage<Provider>;
+    const auto text = [](std::string_view value) {
+        return std::as_bytes(std::span(value.data(), value.size()));
+    };
+    const std::array layouts{
+        base::TreeLayout{.bplus_node_size = 2, .radix_node_size = 3},
+        base::TreeLayout{.bplus_node_size = 5, .radix_node_size = 33},
+        base::TreeLayout{.bplus_node_size = 33, .radix_node_size = 732},
+    };
+    for (const auto layout : layouts) {
+        auto provider = std::make_shared<Provider>(generations::SegmentSize::standard());
+        Storage storage(provider, layout);
+        auto writer = storage.begin();
+        for (int key = 189; key >= 100; --key) {
+            const auto spelling = std::to_string(key);
+            writer->put(text(spelling), text(spelling));
+        }
+        writer->record(gyldan::engine::RecordNumberCodec::from_external(1), text("before"));
+        const auto earlier = writer->commit();
+
+        auto edit = storage.begin();
+        for (int key = 100; key < 190; key += 2) {
+            require(edit->erase(text(std::to_string(key))), "runtime index failed to erase key");
+        }
+        edit->commit();
+        Storage reopened(provider, layout);
+        const auto current = reopened.latest();
+        for (int key = 100; key < 190; ++key) {
+            const auto spelling = std::to_string(key);
+            require(earlier.get(text(spelling)).has_value(), "earlier runtime view lost key");
+            require(current.get(text(spelling)).has_value() == (key % 2 != 0),
+                    "reopened runtime view saw wrong index contents");
+        }
+        const auto recorded =
+            current.history_at_or_before(gyldan::engine::RecordNumberCodec::from_external(1));
+        require(recorded && std::ranges::equal(recorded->value, text("before")),
+                "reopened runtime history lost its payload");
+    }
+}
+
 void canonical_key_domain() {
     using Unit = Owner<store::Checking::checked>;
     using Binding = Unit::Binding;
@@ -662,6 +705,8 @@ int main() {
         composition::intern_dictionaries();
         composition::phase = "persistent storage anchor chain";
         composition::persistent_anchor_chain();
+        composition::phase = "runtime tree layouts";
+        composition::runtime_tree_layouts();
         composition::phase = "canonical key allocation domains";
         composition::canonical_key_domain();
         std::cout << "Engine storage composition: passed\n";
