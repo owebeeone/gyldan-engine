@@ -22,6 +22,15 @@ using core::Uuid;
 using core::Value;
 using core::PropertyDefinition;
 
+inline core::PropertyType entry_type(const PropertyDefinition &definition) {
+    if (definition.type != core::PropertyType::unknown || !definition.shape) {
+        return definition.type;
+    }
+    const auto &type =
+        *definition.shape == "list" ? definition.element_type : definition.value_type;
+    return type ? core::parse_type(*type) : definition.type;
+}
+
 // Reader: concept_of(Uuid) -> Uuid, try_get(Uuid, name, Key) -> optional<Value>,
 // keys(Uuid, name) -> vector<Key>. Returned values are owned. The reader, rather
 // than a hidden current transaction, determines the complete state being read.
