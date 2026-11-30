@@ -3,6 +3,7 @@
 #pragma once
 #include <algorithm>
 #include <limits>
+#include <map>
 #include <memory>
 #include <optional>
 #include <span>
@@ -25,6 +26,7 @@ template <class Storage, class Attempt> class Transaction {
         std::vector<InstanceDelta> creations;
         std::vector<SlotDelta> writes;
         std::vector<StoreDelta> store_writes;
+        std::vector<core::MapActivation> activations = {};
     };
 
     enum class MigrationBatchKind { logical, materialization };
@@ -36,11 +38,13 @@ template <class Storage, class Attempt> class Transaction {
         std::optional<core::Uuid> created;
         bool store;
         core::OperationNumber number;
+        bool old_epoch = false;
     };
 
     struct Original {
         std::optional<core::Value> value;
         bool preserve_ownership = false;
+        std::optional<core::KeyedPlacement> placement = std::nullopt;
     };
 
     struct Concept {
@@ -96,23 +100,24 @@ template <class Storage, class Attempt> class Transaction {
         return result;
     }
 
-    std::optional<core::Value> committed_slot(const core::PropertyRef &slot, bool schema) const {
+    Original committed_slot(const core::PropertyRef &slot, bool schema) const {
         const auto key = model_detail::pending_slot_key(slot);
         if (schema) {
             if (const auto cached = schema_values_.find(key)) {
-                return cached->value;
+                return *cached;
             }
         }
-        std::optional<core::Value> result;
+        Original result;
         for (const auto &layer : base_.layers()) {
             const auto found = Layout::slot(layer.storage, slot);
             if (found.found) {
-                result = found.value;
+                result.value = found.value;
+                result.placement = found.placement;
                 break;
             }
         }
         if (schema) {
-            schema_values_ = schema_values_.with(key, Original{result});
+            schema_values_ = schema_values_.with(key, result);
         }
         return result;
     }
@@ -188,18 +193,21 @@ template <class Storage, class Attempt> class Transaction {
 
         std::optional<core::Value> try_get(core::Uuid instance, std::string_view property,
                                            const core::Key &key = core::Key::none()) const {
-            core::require_property_name(property);
-            const auto kind = concept_of(instance);
-            const core::PropertyRef slot{instance, std::string(property), key};
+            return raw_slot({instance, std::string(property), key}).value;
+        }
+
+        Original raw_slot(const core::PropertyRef &slot) const {
+            core::require_property_name(slot.property);
+            const auto kind = concept_of(slot.instance);
             if (pending_) {
                 if (const auto found = pending_->slots.find(model_detail::pending_slot_key(slot))) {
-                    return found->value;
+                    return {found->value, false, found->placement};
                 }
             }
-            if (created(instance)) {
-                return std::nullopt;
+            if (created(slot.instance)) {
+                return {};
             }
-            return owner_.committed_slot(slot, schema_property(kind, property));
+            return owner_.committed_slot(slot, schema_property(kind, slot.property));
         }
 
         std::vector<core::Key> keys(core::Uuid instance, std::string_view property) const {
@@ -259,15 +267,16 @@ template <class Storage, class Attempt> class Transaction {
     static PendingTrie<Original> remember_original(PendingTrie<Original> originals,
                                                    const core::PropertyRef &slot, bool store,
                                                    std::optional<core::Value> value,
-                                                   bool preserve_ownership = false) {
+                                                   bool preserve_ownership = false,
+                                                   std::optional<core::KeyedPlacement> placement = {}) {
         const auto key = operation_key(slot, store);
         if (const auto *original = originals.find(key)) {
             if (preserve_ownership && !original->preserve_ownership) {
-                return originals.with(key, Original{original->value, true});
+                return originals.with(key, Original{original->value, true, original->placement});
             }
             return originals;
         }
-        return originals.with(key, Original{std::move(value), preserve_ownership});
+        return originals.with(key, Original{std::move(value), preserve_ownership, placement});
     }
 
     core::OperationNumber next_operation() const {
@@ -295,11 +304,81 @@ template <class Storage, class Attempt> class Transaction {
             .with_staged_schema(staged_schema_);
     }
 
+    std::optional<core::KeyedPlacement>
+    position_for_set(const View &before, const SchemaReader &schema_view,
+                     const core::PropertyRef &slot, bool move = false,
+                     const Original *captured = nullptr) const {
+        if (slot.key.is_none()) {
+            if (move) {
+                throw core::ValueError(core::ValueFault::wrong_value_kind);
+            }
+            return std::nullopt;
+        }
+        const auto concept_id = schema_view.concept_of(slot.instance);
+        const auto binding = schema::property_definition(schema_view, concept_id, slot.property);
+        const auto map = binding && binding->shape == "map";
+        Original previous;
+        if (captured) {
+            previous = *captured;
+        } else {
+            const auto prior = before.resolve_slot(slot.instance, slot.property, slot.key);
+            previous = {prior.value, false, prior.placement};
+        }
+        if (move && (!map || !previous.value)) {
+            throw core::ValueError(core::ValueFault::wrong_value_kind);
+        }
+        auto position = previous.placement;
+        if (!map && !previous.value) {
+            if (const auto *starting = originals_.find(operation_key(slot, false))) {
+                position = starting->placement;
+            }
+        }
+        if (move || !position) {
+            const auto fresh = before.next_placement(slot.instance, slot.property);
+            position = core::KeyedPlacement{fresh, map ? std::optional(core::MapPlacement{fresh, {}})
+                                                      : std::nullopt};
+        }
+        if (map && previous.value && !position->authored) {
+            position->authored = before.inherited_map_fallback(slot, *position);
+        }
+        if (binding && binding->shape == "list" && !position->authored && base_.instance_origin(slot.instance)) {
+            const auto original = schema::property_definition(base_, concept_id, slot.property);
+            if (original && original->shape == "map" && original->definition == binding->definition) {
+                position->authored = core::MapPlacement{position->incarnation, {}};
+            }
+        }
+        return position;
+    }
+
     void require_open() const {
         if (!open_) {
             throw core::StateError(core::StateFault::no_transaction);
         }
     }
+
+  public:
+    std::size_t operation_count() const noexcept { return operations_.size(); }
+
+    std::shared_ptr<const PendingDelta> old_epoch_effects(std::size_t boundary,
+        const std::shared_ptr<const PendingDelta> &admitted) const {
+        auto result = *admitted;
+        for (std::size_t index = boundary; index < operations_.size(); ++index) {
+            const auto &operation = operations_[index];
+            if (!operation.old_epoch) {
+                continue;
+            }
+            const auto &wire = operation.record.wire();
+            if (wire.set) {
+                result = result.with_slot(*operation.slot, core::RecordFields::value(wire.set->value),
+                                          core::RecordFields::keyed_placement(*wire.set));
+            } else {
+                result = result.with_slot(*operation.slot, std::nullopt);
+            }
+        }
+        return std::make_shared<const PendingDelta>(std::move(result));
+    }
+
+  private:
 
     void accept(std::shared_ptr<const PendingDelta> delta, PendingTrie<StoreDelta> stores,
                 PendingTrie<Original> originals, std::vector<Operation> batch,
@@ -428,6 +507,11 @@ template <class Storage, class Attempt> class Transaction {
                                item.instance, false, advance()});
             schema_edited = schema_edited || item.concept_id == core::builtins::concept_id;
         }
+        auto raw = delta;
+        for (const auto &write : writes) {
+            raw = raw.with_slot(write.slot, write.value, write.placement);
+        }
+        const SchemaReader binding_view(*this, std::make_shared<const PendingDelta>(std::move(raw)));
         for (const auto &write : writes) {
             const auto &slot = write.slot;
             const auto previous = before.resolve_slot(slot.instance, slot.property, slot.key);
@@ -435,9 +519,12 @@ template <class Storage, class Attempt> class Transaction {
             // inherited value, or is an explicit absence over an empty slot.
             const auto own = Layout::slot(base_.layers().front().storage, slot);
             originals = remember_original(std::move(originals), slot, false, previous.value,
-                                          materialization && !own.found);
-            delta = delta.with_slot(slot, write.value);
-            auto record = write.value ? core::Records::set(slot, *write.value)
+                                          materialization && !own.found, previous.placement);
+            const auto position = write.value && !write.placement
+                ? position_for_set(with_pending(std::make_shared<const PendingDelta>(delta)), binding_view, slot)
+                : write.placement;
+            delta = delta.with_slot(slot, write.value, position);
+            auto record = write.value ? core::Records::set(slot, *write.value, position)
                                       : core::Records::remove(slot);
             records.push_back({std::move(record), slot, std::nullopt, false, advance()});
         }
@@ -483,29 +570,30 @@ template <class Storage, class Attempt> class Transaction {
                materialization);
     }
 
-    void set(core::PropertyRef slot, core::Value value) {
+    void set(core::PropertyRef slot, core::Value value, bool move_map_entry = false,
+             bool old_epoch = false) {
         require_open();
         const SchemaReader current(*this, pending_);
         schema::validate_slot(current, slot.instance, slot.property, slot.key, value);
-        const auto previous = current.try_get(slot.instance, slot.property, slot.key);
+        const auto previous = current.raw_slot(slot);
         // Accepted calls are journalled even when currently equal. Preparation
         // decides the final slot effect against its first captured original.
-        auto originals = remember_original(originals_, slot, false, previous);
-        auto candidate = std::make_shared<const PendingDelta>(pending_->with_slot(slot, value));
+        auto originals = remember_original(originals_, slot, false, previous.value, false, previous.placement);
+        const auto position = position_for_set(view(), current, slot, move_map_entry, &previous);
+        auto candidate = std::make_shared<const PendingDelta>(pending_->with_slot(slot, value, position));
         validate_candidate(SchemaReader(*this, candidate), slot.instance, slot.property);
-        const auto record = core::Records::set(slot, value);
+        const auto record = core::Records::set(slot, value, position);
         accept(std::move(candidate), stores_, std::move(originals),
-               {{record, std::move(slot), std::nullopt, false, next_operation()}});
+               {{record, std::move(slot), std::nullopt, false, next_operation(), old_epoch}});
     }
 
-    void remove(core::PropertyRef slot) {
+    void remove(core::PropertyRef slot, bool old_epoch = false) {
         require_open();
-        const auto previous =
-            SchemaReader(*this, pending_).try_get(slot.instance, slot.property, slot.key);
-        if (!previous) {
+        const auto previous = SchemaReader(*this, pending_).raw_slot(slot);
+        if (!previous.value) {
             throw core::KeyError(core::KeyFault::missing_value);
         }
-        auto originals = remember_original(originals_, slot, false, previous);
+        auto originals = remember_original(originals_, slot, false, previous.value, false, previous.placement);
         auto candidate =
             std::make_shared<const PendingDelta>(pending_->with_slot(slot, std::nullopt));
         const SchemaReader prospective(*this, candidate);
@@ -513,7 +601,7 @@ template <class Storage, class Attempt> class Transaction {
         validate_candidate(prospective, slot.instance, slot.property);
         const auto record = core::Records::remove(slot);
         accept(std::move(candidate), stores_, std::move(originals),
-               {{record, std::move(slot), std::nullopt, false, next_operation()}});
+               {{record, std::move(slot), std::nullopt, false, next_operation(), old_epoch}});
     }
 
   private:
@@ -535,11 +623,11 @@ template <class Storage, class Attempt> class Transaction {
             values.push_back({"name", core::Key::none(), core::Value::string(std::string(name))});
         }
         values.insert(values.end(), initial.begin(), initial.end());
+        auto raw = delta;
         for (const auto &value : values) {
-            delta = delta.with_slot({instance, value.property, value.key}, value.value);
+            raw = raw.with_slot({instance, value.property, value.key}, value.value);
         }
-        auto candidate = std::make_shared<const PendingDelta>(std::move(delta));
-        const SchemaReader selected(*this, candidate);
+        const SchemaReader selected(*this, std::make_shared<const PendingDelta>(std::move(raw)));
         std::vector<Operation> records;
         auto originals = originals_;
         auto number = next_operation();
@@ -550,9 +638,13 @@ template <class Storage, class Attempt> class Transaction {
             number = number.next();
             core::PropertyRef slot{instance, value.property, value.key};
             originals = remember_original(std::move(originals), slot, false, std::nullopt);
-            records.push_back({core::Records::set(slot, value.value), std::move(slot), std::nullopt,
-                               false, number});
+            const auto position = position_for_set(with_pending(std::make_shared<const PendingDelta>(delta)),
+                                                   selected, slot);
+            delta = delta.with_slot(slot, value.value, position);
+            records.push_back({core::Records::set(slot, value.value, position), std::move(slot),
+                               std::nullopt, false, number});
         }
+        auto candidate = std::make_shared<const PendingDelta>(std::move(delta));
         if (concept_id == core::builtins::concept_id) {
             const auto concepts = selected.visible_concepts();
             schema::validate_schema(selected, concepts);
@@ -566,11 +658,12 @@ template <class Storage, class Attempt> class Transaction {
             }
             const auto reference = core::Value::reference(instance);
             schema::validate_slot(selected, *owner, attachment.property, attachment.key, reference);
+            const auto position = position_for_set(with_pending(candidate), selected, attachment);
             candidate =
-                std::make_shared<const PendingDelta>(candidate->with_slot(attachment, reference));
+                std::make_shared<const PendingDelta>(candidate->with_slot(attachment, reference, position));
             validate_candidate(SchemaReader(*this, candidate), *owner, attachment.property);
             originals = remember_original(std::move(originals), attachment, false, previous);
-            records.push_back({core::Records::set(attachment, reference), std::move(attachment),
+            records.push_back({core::Records::set(attachment, reference, position), std::move(attachment),
                                std::nullopt, false, number.next()});
         }
         accept(std::move(candidate), stores_, std::move(originals), std::move(records));
@@ -655,6 +748,19 @@ template <class Storage, class Attempt> class Transaction {
                             pending_->slots.find(model_detail::pending_slot_key(*operation.slot));
                         effective = final &&
                                     (original->preserve_ownership || final->value != original->value);
+                        if (final && final->value && final->placement && !effective) {
+                            const auto &slot = *operation.slot;
+                            const auto binding = schema::property_definition(
+                                selected, selected.concept_of(slot.instance), slot.property);
+                            if (binding && binding->shape == "map") {
+                                effective = original->placement != final->placement;
+                                const auto &old = original->placement;
+                                const auto &next = *final->placement;
+                                if (effective && old && next.authored && old->incarnation == next.incarnation) {
+                                    effective = base_.inherited_map_fallback(slot, *old) != next.authored;
+                                }
+                            }
+                        }
                         if (effective) {
                             result.writes.push_back(*final);
                         }
@@ -679,15 +785,89 @@ template <class Storage, class Attempt> class Transaction {
         return result;
     }
 
-    static void apply(typename Storage::Writer &writer, const Prepared &prepared) {
+    static void apply(typename Storage::Writer &writer, const Prepared &prepared,
+                      const View *publication_base = nullptr, bool replay = false) {
+        struct Claim {
+            core::Key key;
+            std::optional<core::MapPlacement> pair;
+        };
+        std::map<typename View::Collection, std::map<core::PlacementToken, Claim>> seen;
+        const auto claim = [&](const core::PropertyRef &slot, const core::PlacementToken &token,
+                               const std::optional<core::MapPlacement> &pair) {
+            auto &collection = seen[{slot.instance, slot.property}];
+            const auto [prior, added] = collection.try_emplace(token, Claim{slot.key, pair});
+            if (!added) {
+                if (prior->second.key != slot.key || (pair && prior->second.pair && pair != prior->second.pair)) {
+                    throw base::Damaged(base::Damage::inconsistent, "map placement identity");
+                }
+                if (pair) {
+                    prior->second.pair = pair;
+                }
+            }
+        };
+        for (const auto &effect : prepared.writes) {
+            const bool live_keyed = effect.value && !effect.slot.key.is_none();
+            if (live_keyed != effect.placement.has_value()) {
+                throw base::Damaged(base::Damage::inconsistent, "invalid live keyed placement");
+            }
+            if (effect.placement) {
+                claim(effect.slot, effect.placement->incarnation, {});
+                if (effect.placement->authored) {
+                    claim(effect.slot, effect.placement->authored->token, effect.placement->authored);
+                }
+            }
+        }
+        for (const auto &activation : prepared.activations) {
+            for (const auto &entry : activation.entries) {
+                const core::PropertyRef slot{activation.instance, activation.property, entry.key};
+                claim(slot, entry.incarnation, {});
+                claim(slot, entry.placement.token, entry.placement);
+            }
+        }
+        if (publication_base && replay) {
+            for (const auto &[address, incoming] : seen) {
+                const auto &[instance, property] = address;
+                if (!publication_base->instance_origin(instance)) {
+                    continue;
+                }
+                const auto verify = [&](const auto &key, const auto &token,
+                                        const std::optional<core::MapPlacement> &pair) {
+                    const auto found = incoming.find(token);
+                    if (found != incoming.end() &&
+                        (found->second.key != key || (pair && found->second.pair && pair != found->second.pair))) {
+                        throw base::Damaged(base::Damage::inconsistent, "replayed map placement identity");
+                    }
+                };
+                const auto binding = publication_base->collection_definition(instance, property);
+                for (const auto &key : publication_base->keys(instance, property)) {
+                    const auto raw = publication_base->resolve_slot(instance, property, key).placement;
+                    if (!raw) {
+                        throw base::Damaged(base::Damage::inconsistent, "missing replay baseline incarnation");
+                    }
+                    verify(key, raw->incarnation, {});
+                    if (raw->authored) {
+                        verify(key, raw->authored->token, raw->authored);
+                    }
+                    if (binding && binding->shape == "map") {
+                        const auto effective = publication_base->map_placement({instance, property, key});
+                        verify(key, effective.token, effective);
+                    }
+                }
+            }
+        }
         for (const auto &value : prepared.creations) {
             Layout::create(writer, value.instance, value.concept_id);
         }
         for (const auto &value : prepared.writes) {
-            Layout::write(writer, value.slot, value.value);
+            const auto continued = publication_base
+                ? publication_base->continued_link_binding(value.slot, value.value) : std::nullopt;
+            Layout::write(writer, value.slot, value.value, value.placement, prepared.change, continued);
         }
         for (const auto &value : prepared.store_writes) {
             Layout::write_store(writer, value.property, value.key, value.value);
+        }
+        for (const auto &activation : prepared.activations) {
+            Layout::write_activation(writer, activation);
         }
     }
 

@@ -12,6 +12,7 @@
 #include <utility>
 #include <vector>
 #include <gyldan/core/definition.h>
+#include <gyldan/core/records.h>
 #include <gyldan/engine/storage.h>
 #include <gyldan/engine/value_codec.h>
 
@@ -141,6 +142,9 @@ template <class Storage> struct ModelLayout {
         bool found = false;
         bool tombstone = false;
         std::optional<core::Value> value;
+        std::optional<core::KeyedPlacement> placement = std::nullopt;
+        std::optional<core::ChangeNumber> run_start = std::nullopt;
+        std::optional<core::LayerChange> continued_binding = std::nullopt;
     };
     enum class Index : std::uint64_t {
         next_creation = 1,
@@ -149,8 +153,12 @@ template <class Storage> struct ModelLayout {
         creation = 4,
         concept_creation = 5,
         store_slot = 6,
-        publication = 7
+        publication = 7,
+        high_water = 8,
+        map_activation = 9,
     };
+
+    static constexpr auto format_version = core::ModelFormatVersion::first().next();
 
     struct PublicationLink {
         core::Uuid attempt;
@@ -183,6 +191,97 @@ template <class Storage> struct ModelLayout {
         key_encoding::KeyWriter suffix;
         KeyCodec<>::append(suffix, entry);
         base::append(result, suffix.bytes());
+        return result;
+    }
+
+    static base::Bytes high_water_key(InternId instance, InternId property) {
+        auto row = prefix(Index::high_water, instance);
+        key_encoding::KeyWriter suffix;
+        model_detail::number(suffix, InternIdCodec::to_external(property));
+        base::append(row, suffix.bytes());
+        return row;
+    }
+
+    template <class Read>
+    static std::uint64_t high_water(Read &read, core::Uuid instance, std::string_view property) {
+        const auto local = find_uuid(read, instance);
+        const auto name = find_name(read, property);
+        if (!local || !name) {
+            return 0;
+        }
+        return high_water(read, *local, *name);
+    }
+
+    template <class Read>
+    static std::uint64_t high_water(Read &read, InternId instance, InternId property) {
+        const auto row = high_water_key(instance, property);
+        const auto value = read.get(model_detail::storage_bytes(row));
+        return value ? model_detail::word(model_detail::model_bytes(*value)) : 0;
+    }
+
+    static void raise_high_water(Writer &writer, InternId instance, InternId property,
+                                 std::uint64_t rank) {
+        if (rank <= high_water(writer, instance, property)) {
+            return;
+        }
+        const auto row = high_water_key(instance, property);
+        base::Bytes value;
+        model_detail::append_word(value, rank);
+        writer.put(model_detail::storage_bytes(row), model_detail::storage_bytes(value));
+    }
+
+    static base::Bytes activation_key(InternId scope, InternId instance, InternId property) {
+        auto row = prefix(Index::map_activation, scope);
+        key_encoding::KeyWriter suffix;
+        model_detail::number(suffix, InternIdCodec::to_external(instance));
+        model_detail::number(suffix, InternIdCodec::to_external(property));
+        base::append(row, suffix.bytes());
+        return row;
+    }
+
+    static void write_activation(Writer &writer, const core::MapActivation &activation) {
+        const auto scope = intern_uuid(writer, activation.scope);
+        const auto instance = intern_uuid(writer, activation.instance);
+        const auto property = intern_name(writer, activation.property);
+        core::record_detail::Arena strings;
+        using ActivationDocument = core::RecordDocument<taut::MapActivation>;
+        const auto value = ActivationDocument::from_wire(strings.activation(activation));
+        const auto key = activation_key(scope, instance, property);
+        writer.put(model_detail::storage_bytes(key), model_detail::storage_bytes(value.encoded()));
+        std::uint64_t rank{};
+        for (const auto &entry : activation.entries) {
+            rank = std::max({rank, entry.incarnation.rank, entry.placement.token.rank});
+        }
+        raise_high_water(writer, instance, property, rank);
+    }
+
+    template <class Read>
+    static std::optional<core::MapActivation>
+    activation(Read &read, core::Uuid scope, core::Uuid instance, std::string_view property) {
+        const auto local_scope = find_uuid(read, scope);
+        const auto local_instance = find_uuid(read, instance);
+        const auto local_property = find_name(read, property);
+        if (!local_scope || !local_instance || !local_property) {
+            return std::nullopt;
+        }
+        const auto key = activation_key(*local_scope, *local_instance, *local_property);
+        const auto value = read.get(model_detail::storage_bytes(key));
+        if (!value) {
+            return std::nullopt;
+        }
+        using ActivationDocument = core::RecordDocument<taut::MapActivation>;
+        const auto bytes = model_detail::model_bytes(*value);
+        core::DecodeLimits limits;
+        // A stored row derives from an admitted journal commit. Its physical
+        // length bounds the item count without reimposing the journal's
+        // default on commits admitted with a larger read budget.
+        limits.elements = core::NumericCodec::from_external<core::ElementLimit>(
+            std::max<std::uint64_t>(core::default_decode_items, bytes.size()));
+        const auto row = ActivationDocument::decode(bytes, limits);
+        auto result = core::RecordFields::activation(row.wire());
+        if (result.scope != scope || result.instance != instance || result.property != property) {
+            throw base::Damaged(base::Damage::inconsistent, "activation row address");
+        }
         return result;
     }
 
@@ -315,18 +414,76 @@ template <class Storage> struct ModelLayout {
         return cell;
     }
 
+    static void append_token(base::Bytes &cell, const core::PlacementToken &token) {
+        model_detail::append_word(cell, token.rank);
+        base::append(cell, token.origin.bytes());
+    }
+
+    static core::PlacementToken read_token(base::ByteView &cell) {
+        if (cell.size() < 24) {
+            throw base::Damaged(base::Damage::cut_short, "keyed placement token");
+        }
+        const auto rank = model_detail::word(cell.first(8));
+        if (rank == 0) {
+            throw base::Damaged(base::Damage::invalid_value, "zero placement rank");
+        }
+        core::Uuid::Bytes id{};
+        std::ranges::copy(cell.subspan(8, id.size()), id.begin());
+        cell = cell.subspan(24);
+        return {rank, core::Uuid::from_bytes(id)};
+    }
+
     static void write(Writer &writer, InternId instance_id, InternId property, const core::Key &key,
-                      const std::optional<core::Value> &value) {
-        const auto cell = value_cell(writer, value);
+                      const std::optional<core::Value> &value,
+                      const std::optional<core::KeyedPlacement> &placement = std::nullopt,
+                      std::optional<core::ChangeNumber> change = std::nullopt,
+                      std::optional<core::LayerChange> continued_binding = std::nullopt) {
         const auto row = slot_key(instance_id, property, key);
+        auto cell = value_cell(writer, value);
+        if (value && (placement || change)) {
+            const auto prior = slot(writer, instance_id, property, key);
+            const auto run = prior.value == value && prior.run_start ? prior.run_start : change;
+            if (prior.value == value && prior.continued_binding) {
+                continued_binding = prior.continued_binding;
+            }
+            const auto authored = placement && placement->authored;
+            const auto repeat = authored && placement->authored->recipe;
+            base::Bytes encoded{4, static_cast<std::uint8_t>((run ? 1 : 0) |
+                (placement ? 2 : 0) | (authored ? 4 : 0) | (repeat ? 8 : 0) |
+                (continued_binding ? 16 : 0))};
+            if (run) {
+                model_detail::append_word(encoded, core::ChangeNumberCodec::to_external(*run));
+            }
+            if (continued_binding) {
+                append_token(encoded, {core::ChangeNumberCodec::to_external(continued_binding->change),
+                                       continued_binding->handle});
+            }
+            if (placement) {
+                append_token(encoded, placement->incarnation);
+                auto rank = placement->incarnation.rank;
+                if (authored) {
+                    append_token(encoded, placement->authored->token);
+                    rank = std::max(rank, placement->authored->token.rank);
+                }
+                if (repeat) {
+                    base::append(encoded, *placement->authored->recipe);
+                }
+                raise_high_water(writer, instance_id, property, rank);
+            }
+            base::append(encoded, cell);
+            cell = std::move(encoded);
+        }
         writer.put(model_detail::storage_bytes(row), model_detail::storage_bytes(cell));
     }
 
     static void write(Writer &writer, const core::PropertyRef &slot,
-                      const std::optional<core::Value> &value) {
+                      const std::optional<core::Value> &value,
+                      const std::optional<core::KeyedPlacement> &placement = std::nullopt,
+                      std::optional<core::ChangeNumber> change = std::nullopt,
+                      std::optional<core::LayerChange> continued_binding = std::nullopt) {
         const auto instance_id = intern_uuid(writer, slot.instance);
         const auto property = intern_name(writer, slot.property);
-        write(writer, instance_id, property, slot.key, value);
+        write(writer, instance_id, property, slot.key, value, placement, change, continued_binding);
     }
 
     static base::Bytes store_key(InternId property, const core::Key &key) {
@@ -357,14 +514,15 @@ template <class Storage> struct ModelLayout {
         return bytes ? cell(read, model_detail::model_bytes(*bytes)) : Slot{};
     }
 
-    // The publication row is the attempt UUID's sixteen bytes, the prior
-    // coordinate's length as a word, then the prior coordinate. The UUID is
+    // The publication row holds the model epoch, the attempt UUID's sixteen
+    // bytes, the prior coordinate's length as a word, then the prior coordinate. The UUID is
     // stored as is: a commit adds nothing to the canonical pool for it.
-    static constexpr std::size_t publication_length_at = core::Uuid::Bytes{}.size();
+    static constexpr std::size_t publication_length_at = 8 + core::Uuid::Bytes{}.size();
     static constexpr std::size_t publication_prior_at = publication_length_at + 8;
 
     static void publication(Writer &writer, core::Uuid attempt, base::ByteView prior) {
         base::Bytes bytes;
+        model_detail::append_word(bytes, core::NumericCodec::to_external(format_version));
         base::append(bytes, attempt.bytes());
         model_detail::append_word(bytes, static_cast<std::uint64_t>(prior.size()));
         base::append(bytes, prior);
@@ -382,11 +540,14 @@ template <class Storage> struct ModelLayout {
         if (bytes.size() < publication_prior_at) {
             throw base::Damaged(base::Damage::cut_short);
         }
+        if (model_detail::word(bytes.first(8)) != core::NumericCodec::to_external(format_version)) {
+            throw base::Damaged(base::Damage::invalid_value, "unsupported model format");
+        }
         const auto size = model_detail::word(bytes.subspan(publication_length_at, 8));
         if (size != bytes.size() - publication_prior_at) {
             throw base::Damaged(base::Damage::inconsistent, "publication mark length");
         }
-        const auto inline_uuid = bytes.first(publication_length_at);
+        const auto inline_uuid = bytes.subspan(8, core::Uuid::Bytes{}.size());
         core::Uuid::Bytes attempt{};
         std::copy(inline_uuid.begin(), inline_uuid.end(), attempt.begin());
         const auto prior = bytes.subspan(publication_prior_at);
@@ -400,6 +561,55 @@ template <class Storage> struct ModelLayout {
         }
         const auto tag = bytes.front();
         bytes = bytes.subspan(1);
+        if (tag == 4) {
+            if (bytes.empty()) {
+                throw base::Damaged(base::Damage::cut_short);
+            }
+            const auto flags = bytes.front();
+            bytes = bytes.subspan(1);
+            if (flags == 0 || flags > 31 || ((flags & 4) && !(flags & 2)) ||
+                ((flags & 8) && !(flags & 4)) || ((flags & 16) && (flags & 3) != 3)) {
+                throw base::Damaged(base::Damage::invalid_value, "slot metadata flags");
+            }
+            std::optional<core::ChangeNumber> run;
+            if (flags & 1) {
+                const auto rank = model_detail::word(bytes.first(std::min<std::size_t>(8, bytes.size())));
+                if (rank == 0) {
+                    throw base::Damaged(base::Damage::invalid_value, "zero slot change");
+                }
+                run = core::ChangeNumberCodec::from_external(rank);
+                bytes = bytes.subspan(8);
+            }
+            std::optional<core::LayerChange> continued_binding;
+            if (flags & 16) {
+                const auto source = read_token(bytes);
+                continued_binding = core::LayerChange{source.origin, core::ChangeNumberCodec::from_external(source.rank)};
+            }
+            std::optional<core::KeyedPlacement> placement;
+            if (flags & 2) {
+                placement = core::KeyedPlacement{read_token(bytes), {}};
+                if (flags & 4) {
+                    placement->authored = core::MapPlacement{read_token(bytes), {}};
+                    if (flags & 8) {
+                        core::PlacementRecipe recipe{};
+                        if (bytes.size() < recipe.size()) {
+                            throw base::Damaged(base::Damage::cut_short);
+                        }
+                        std::ranges::copy(bytes.first(recipe.size()), recipe.begin());
+                        placement->authored->recipe = recipe;
+                        bytes = bytes.subspan(recipe.size());
+                    }
+                }
+            }
+            if (bytes.empty() || bytes.front() == 0 || bytes.front() == 4) {
+                throw base::Damaged(base::Damage::invalid_value, "slot metadata on non-value cell");
+            }
+            auto result = cell(read, bytes);
+            result.run_start = run;
+            result.continued_binding = continued_binding;
+            result.placement = placement;
+            return result;
+        }
         if (tag == 0 || tag == 2) {
             if (!bytes.empty()) {
                 throw base::Damaged(base::Damage::trailing_bytes);

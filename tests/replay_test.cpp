@@ -110,11 +110,17 @@ ChangeRecords bootstrap() {
     std::vector<Record> records;
     std::vector<Uuid> creations;
     for (const auto &instance : core::builtins::instances()) {
+        std::map<std::string, std::uint64_t> ranks;
         records.push_back(Records::create(instance.identity, instance.concept_identity));
         creations.push_back(instance.identity);
         for (const auto &property : instance.properties) {
-            records.push_back(
-                Records::set({instance.identity, property.property, property.key}, property.value));
+            std::optional<core::KeyedPlacement> position;
+            if (!property.key.is_none()) {
+                const core::PlacementToken token{++ranks[property.property], root};
+                position = core::KeyedPlacement{token, core::MapPlacement{token, {}}};
+            }
+            records.push_back(Records::set({instance.identity, property.property, property.key},
+                                           property.value, position));
         }
     }
     const std::vector<bool> effective(records.size(), true);

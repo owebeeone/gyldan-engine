@@ -19,6 +19,7 @@ namespace gyldan::engine::migration {
 struct MigrationMergeEffects {
     MergePlan plan;
     std::vector<StoreDelta> stores;
+    std::vector<std::pair<Uuid, core::MigrationRecordPatch>> receipts;
 };
 
 namespace merge_detail {
@@ -74,8 +75,12 @@ inline void append_writes(std::vector<MergeWrite> &writes,
             if (found->value != effect.value) {
                 conflicting_path();
             }
+            if (effect.placement) {
+                found->intent = effect.placement;
+                found->transfer.reset();
+            }
         } else {
-            writes.push_back({effect.slot, effect.value});
+            writes.push_back({effect.slot, effect.value, {}, {}, effect.placement});
         }
     }
 }
@@ -136,7 +141,8 @@ map_selection(const View &input, const View &receiving, Uuid record, Uuid actual
               const ConceptDescriptor &input_definition, const Graph &target_graph,
               std::span<const StoredTransition> suffix,
               const std::vector<const MergeWrite *> &selected, Uuid database,
-              std::string_view label, const std::shared_ptr<core::MigrationRunner> &runner) {
+              std::string_view label, const std::shared_ptr<core::MigrationRunner> &runner,
+              const View &physical, const StepSlots *projected_slots) {
     if (suffix.empty()) {
         missing_dependency();
     }
@@ -251,13 +257,13 @@ map_selection(const View &input, const View &receiving, Uuid record, Uuid actual
         target.id, target.subject_concept, input.version(), target_graph, {}};
     projected.digest = encoding::digest(encoding::graph(projected.graph));
     ConversionCapture<View> converter(
-        input, database, std::string(label), runner, core::MigrationMode::historical, {},
+        physical, database, std::string(label), runner, core::MigrationMode::historical, {},
         [&](Uuid selected_record, std::optional<Uuid> epoch) -> DetachedPath<View> {
             if (selected_record != record || epoch) {
                 missing_dependency();
             }
-            return {input, steps, projected};
-        });
+            return {physical, steps, projected, {}, {}, projected_slots ? *projected_slots : StepSlots{}};
+        }, {}, "import");
     const auto &converted = converter.evaluate(record);
     if (!converted.patch) {
         missing_dependency();
@@ -313,8 +319,10 @@ prepare_migration_merge(const ModelView<Storage> &source, const ModelView<Storag
                 }
                 continue;
             }
-            if (intent.value !=
-                destination.resolve_slot(slot.instance, slot.property, slot.key).value) {
+            const auto prior = destination.resolve_slot(slot.instance, slot.property, slot.key);
+            const auto previous = prior.value && intent.transfer
+                ? std::optional(destination.map_placement(slot)) : std::nullopt;
+            if (intent.value != prior.value || (intent.transfer && intent.transfer != previous)) {
                 definitions.push_back({slot, intent.value});
                 plan.writes.push_back(intent);
             }
@@ -340,7 +348,8 @@ prepare_migration_merge(const ModelView<Storage> &source, const ModelView<Storag
     ConversionCapture<View> child_conversion(
         source, database, std::string(source_label), source_runner, core::MigrationMode::historical,
         {},
-        [&](Uuid id, std::optional<Uuid> epoch) { return resolve_stored_path(source, id, epoch); });
+        [&](Uuid id, std::optional<Uuid> epoch) { return resolve_stored_path(source, id, epoch); },
+        {}, "import");
     ConversionCapture<View> parent_conversion(
         destination, database, std::string(destination_label), destination_runner,
         core::MigrationMode::historical, {}, [&](Uuid id, std::optional<Uuid> epoch) {
@@ -349,6 +358,7 @@ prepare_migration_merge(const ModelView<Storage> &source, const ModelView<Storag
 
     const auto owner = destination.layers().front().handle;
     std::vector<AppliedReceipt> receipts;
+    std::map<Uuid, core::MigrationRecordPatch> receipt_patches;
     std::vector<MergeWrite> selected_absences;
     selected_absences.reserve(selection.size());
     for (auto &[record, intents] : records) {
@@ -360,9 +370,12 @@ prepare_migration_merge(const ModelView<Storage> &source, const ModelView<Storag
         const bool creating = !destination.instance_origin(record);
         if (from.empty() && to.empty()) {
             for (const auto *intent : intents) {
-                if (intent->value !=
-                    destination.resolve_slot(record, intent->slot.property, intent->slot.key)
-                        .value) {
+                const auto prior = destination.resolve_slot(record, intent->slot.property,
+                                                            intent->slot.key);
+                const auto binding = destination.collection_definition(record, intent->slot.property);
+                if (intent->value != prior.value ||
+                    (intent->transfer && binding && binding->shape == "map" &&
+                     intent->transfer != destination.map_placement(intent->slot))) {
                     plan.writes.push_back(*intent);
                 }
             }
@@ -498,6 +511,7 @@ prepare_migration_merge(const ModelView<Storage> &source, const ModelView<Storag
             }
         }
         auto child = source;
+        const core::MigrationRecordPatch *child_patch = nullptr;
         if (!legacy && !from.empty() &&
             (map || std::ranges::any_of(direct, [&](const auto *intent) {
                  return std::ranges::any_of(from, [&](const auto &edge) {
@@ -506,6 +520,7 @@ prepare_migration_merge(const ModelView<Storage> &source, const ModelView<Storag
              }))) {
             const auto &conversion = child_conversion.evaluate(record);
             if (conversion.patch) {
+                child_patch = &*conversion.patch;
                 child = project_patch(source, *conversion.patch);
             }
         }
@@ -515,14 +530,28 @@ prepare_migration_merge(const ModelView<Storage> &source, const ModelView<Storag
             const auto &slot = intent->slot;
             const auto &input =
                 legacy && binding(mapping_definition, slot.property) ? legacy->source : child;
-            selected.push_back({slot, input.try_get(record, slot.property, slot.key)});
+            auto value = input.try_get(record, slot.property, slot.key);
+            std::optional<core::MigrationSlotPatch::PlacementIntent> placement;
+            if (child_patch && &input == &child) {
+                const auto effect = std::ranges::find_if(child_patch->slots, [&](const auto &item) {
+                    return merge::detail::same_slot(item.slot, slot);
+                });
+                if (effect != child_patch->slots.end()) {
+                    placement = effect->placement;
+                }
+            }
+            selected.push_back({slot, value, value && !placement ? intent->transfer : std::nullopt,
+                                {}, placement});
         }
         if (map) {
             const auto &input = legacy ? legacy->source : child;
+            const auto *projection = !legacy && child_patch
+                ? child_conversion.projected(record).projected.slots : nullptr;
             append_writes(selected,
                           map_selection(input, destination, record, actual, *mapping_definition,
                                         target_graph, mapping_path, mapping_intents, database,
-                                        destination_label, destination_runner));
+                                        destination_label, destination_runner,
+                                        legacy ? input : source, projection));
         }
 
         const DetachedConversion *local = nullptr;
@@ -534,9 +563,60 @@ prepare_migration_merge(const ModelView<Storage> &source, const ModelView<Storag
                 baseline = project_patch(destination, *converted.patch);
             }
         }
+        using Sequence = std::vector<MergeWrite *>;
+        std::map<std::string, Sequence> placement_sequences;
+        for (auto &intent : selected) {
+            if (intent.intent && intent.value) {
+                placement_sequences[intent.slot.property].push_back(&intent);
+            }
+        }
+        const auto projected_intent = [&](const core::PropertyRef &slot) -> const core::MigrationSlotPatch::PlacementIntent * {
+            if (local) {
+                const auto found = std::ranges::find_if(local->patch->slots, [&](const auto &item) {
+                    return merge::detail::same_slot(slot, item.slot);
+                });
+                if (found != local->patch->slots.end() && found->value && found->placement) {
+                    return &*found->placement;
+                }
+            }
+            return nullptr;
+        };
+        const auto durable_placement = [&](const core::PropertyRef &slot) -> std::optional<core::MapPlacement> {
+            const auto raw = baseline.resolve_slot(slot.instance, slot.property, slot.key);
+            const auto original = destination.resolve_slot(slot.instance, slot.property, slot.key);
+            const auto binding = destination.collection_definition(slot.instance, slot.property);
+            if (raw.value && original.value && binding && binding->shape == "map") {
+                return destination.map_placement(slot);
+            }
+            return std::nullopt;
+        };
+        for (auto &[_, sequence] : placement_sequences) {
+            std::ranges::sort(sequence, {}, [](const auto *item) { return item->intent->sequence; });
+            std::optional<core::PlacementToken> last_durable;
+            std::uint64_t last_provisional = 0;
+            bool effective = false;
+            for (const auto *intent : sequence) {
+                if (const auto *projected = projected_intent(intent->slot)) {
+                    effective |= projected->recipe != intent->intent->recipe || projected->sequence <= last_provisional;
+                    last_provisional = projected->sequence;
+                } else if (const auto durable = durable_placement(intent->slot)) {
+                    effective |= last_provisional != 0 || durable->recipe != intent->intent->recipe ||
+                                 (last_durable && *last_durable >= durable->token);
+                    last_durable = durable->token;
+                } else {
+                    effective = true;
+                }
+            }
+            if (!effective) {
+                for (auto *item : sequence) {
+                    item->intent.reset();
+                }
+            }
+        }
         std::erase_if(selected, [&](const auto &intent) {
-            return intent.value ==
-                   baseline.resolve_slot(record, intent.slot.property, intent.slot.key).value;
+            const auto raw = baseline.resolve_slot(record, intent.slot.property, intent.slot.key);
+            return intent.value == raw.value && !intent.intent &&
+                   (!intent.transfer || (!projected_intent(intent.slot) && intent.transfer == durable_placement(intent.slot)));
         });
         if (!creating && selected.empty()) {
             continue;
@@ -547,13 +627,26 @@ prepare_migration_merge(const ModelView<Storage> &source, const ModelView<Storag
                 missing_dependency();
             }
             auto patch = *local->patch;
+            std::uint64_t imported_after = 0;
+            for (const auto &effect : patch.slots) {
+                if (effect.placement) {
+                    imported_after = std::max(imported_after, effect.placement->sequence);
+                }
+            }
+            for (auto &intent : selected) {
+                if (intent.intent) {
+                    intent.intent->sequence += imported_after;
+                }
+            }
             for (auto &effect : patch.slots) {
                 const auto replacement = std::ranges::find_if(selected, [&](const auto &intent) {
                     return merge::detail::same_slot(effect.slot, intent.slot);
                 });
                 if (replacement != selected.end()) {
                     effect.value = replacement->value;
-                    selected.erase(replacement);
+                    if (!replacement->value || replacement->intent || replacement->transfer) {
+                        effect.placement = replacement->intent;
+                    }
                 }
             }
             append_writes(selected, patch.slots);
@@ -570,6 +663,7 @@ prepare_migration_merge(const ModelView<Storage> &source, const ModelView<Storag
                                 patch.reads,
                                 patch.retained,
                                 patch_digest(record, patch.slots)});
+            receipt_patches.emplace(record, std::move(patch));
         } else if (creating && !to.empty()) {
             const auto target_epoch = receiving_step(to.back(), destination).target.id;
             receipts.push_back({{},
@@ -632,6 +726,10 @@ prepare_migration_merge(const ModelView<Storage> &source, const ModelView<Storag
             }
         }
         receipt.id = next_id();
+        const auto patch = receipt_patches.find(receipt.record);
+        result.receipts.emplace_back(receipt.id,
+            patch != receipt_patches.end() ? std::move(patch->second) : core::MigrationRecordPatch{
+                receipt.record, receipt.concept_id, receipt.target_schema, {}, {}, {}});
         auto metadata = receipt_batch(prospective, receipt);
         for (const auto &creation : metadata.instances) {
             plan.creates.push_back({creation.instance, creation.concept_id});

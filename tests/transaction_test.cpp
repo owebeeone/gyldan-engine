@@ -143,8 +143,8 @@ MixedFixture seed_mixed_fixture(World &world) {
     Layout::create(*writer, instance, concept_id);
     MixedFixture fixture{{instance, "payload", core::Key::text("a")},
                          {instance, "payload", core::Key::text("b")}};
-    Layout::write(*writer, fixture.a, number(1));
-    Layout::write(*writer, fixture.b, number(1));
+    Layout::write(*writer, fixture.a, number(1), core::KeyedPlacement{{1, world.handle}, {}});
+    Layout::write(*writer, fixture.b, number(1), core::KeyedPlacement{{2, world.handle}, {}});
     Layout::write_store(*writer, "steady", core::Key::none(), number(1));
     Layout::write_store(*writer, "changed", core::Key::flag(false), number(10));
     static_cast<void>(writer->commit());
@@ -236,7 +236,9 @@ struct MixedReplay {
         require(header.kind == engine::ReplayKind::transaction && header.handle == world.handle &&
                     header.after_change == core::ChangeNumber::first(),
                 "mixed replay changed its recorded baseline");
-        return {world.storage.begin(), {}};
+        ReplayTransaction::Prepared effects;
+        effects.change = header.change;
+        return {world.storage.begin(), std::move(effects)};
     }
 
     void apply(Candidate &candidate, const core::Record &record,
@@ -248,7 +250,7 @@ struct MixedReplay {
             candidate.effects.writes.push_back(
                 {{core::RecordFields::uuid(wire.set->instance), std::string(wire.set->property),
                   core::RecordFields::key(wire.set->key)},
-                 core::RecordFields::value(wire.set->value)});
+                 core::RecordFields::value(wire.set->value), core::RecordFields::keyed_placement(*wire.set)});
         } else if (wire.kind == core::RecordKind::SetStore) {
             candidate.effects.store_writes.push_back(
                 {std::string(wire.set_store->property),
@@ -324,16 +326,17 @@ void equal_calls_remain_ordered_and_replay_only_final_effects() {
     require(captured.size() == 1 && captured.front().transaction == attempt_id,
             "mixed transaction capture identity changed");
     const auto &recorded = captured.front();
-    const std::vector<core::Record> expected{core::Records::set(fixture.a, number(1)),
+    const core::KeyedPlacement a{{1, live.handle}, {}}, b{{2, live.handle}, {}};
+    const std::vector<core::Record> expected{core::Records::set(fixture.a, number(1), a),
                                              core::Records::set_store("steady", none, number(1)),
                                              core::Records::set_store("steady", none, number(1)),
-                                             core::Records::set(fixture.b, number(2)),
-                                             core::Records::set(fixture.b, number(2)),
+                                             core::Records::set(fixture.b, number(2), b),
+                                             core::Records::set(fixture.b, number(2), b),
                                              core::Records::set_store("changed", flag, number(11)),
                                              core::Records::set_store("changed", flag, number(11)),
                                              core::Records::set_store("steady", none, number(2)),
                                              core::Records::set_store("steady", none, number(1)),
-                                             core::Records::set(fixture.a, number(1)),
+                                             core::Records::set(fixture.a, number(1), a),
                                              core::Records::set_store("steady", none, number(1))};
     require(recorded.records.size() == expected.size() + 1 &&
                 recorded.records.front().wire().kind == core::RecordKind::Begin,
@@ -428,6 +431,11 @@ struct CountingStorage {
         View(Storage::View view, std::shared_ptr<ReadCounts> observed)
             : Storage::View(std::move(view)), counts(std::move(observed)) {}
 
+        std::optional<View> previous() const {
+            const auto prior = Storage::View::previous();
+            return prior ? std::optional(View(*prior, counts)) : std::nullopt;
+        }
+
         std::optional<Bytes> get(KeyView key) const {
             ++counts->accesses;
             const auto bytes = engine::model_detail::model_bytes(key);
@@ -478,7 +486,7 @@ void writes_retain_first_original_and_prepare_never_reads_storage() {
     std::vector<core::PropertyRef> slots;
     for (unsigned entry = 0; entry < 24; ++entry) {
         slots.push_back({instance, "payload", core::Key::text(std::to_string(entry))});
-        Layout::write(*writer, slots.back(), number(1));
+        Layout::write(*writer, slots.back(), number(1), core::KeyedPlacement{{entry + 1, world.handle}, {}});
         Layout::write_store(*writer, "setting", slots.back().key, number(1));
     }
     static_cast<void>(writer->commit());

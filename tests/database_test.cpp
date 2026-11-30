@@ -52,7 +52,7 @@ struct MigrationFixtureAccess {
         using Txn = std::remove_reference_t<decltype(transaction)>;
         transaction.attach_migration_batch(batch.instances, batch.slots, batch.stores,
                                            Txn::MigrationBatchKind::logical);
-        session->commit(unit, endpoint, [](const auto &) { return std::shared_ptr<const void>{}; });
+        session->commit(unit, endpoint, [](const auto &, auto &) { return std::shared_ptr<const void>{}; });
         session->close_session();
         return {step.id, target.id};
     }
@@ -2456,6 +2456,113 @@ void merge_requires_child_and_parent_authorities_across_engine_owners() {
             "released source authority did not allow merge retry");
 }
 
+void replay_refuses_a_conflicting_or_missing_effective_map_placement(bool duplicate) {
+    using Database = engine::BasicDatabase<Factory>;
+    engine::CaptureJournal journal;
+    Database live(database_id, {});
+    auto storage = live.open(base::CountingUuidSource{}, journal);
+    auto root = storage->get_handle("main");
+    const auto fixture = populate(root);
+    const auto first = core::Key::text("a");
+    const auto second = core::Key::text("b");
+    root.start_transaction();
+    root.set(fixture.definition, "shape", core::Key::none(), core::Value::string("map"));
+    if (duplicate) {
+        root.set(fixture.instance, "payload", first, integer(1));
+    }
+    root.commit();
+    const auto baseline = root.version();
+    const auto prior = journal.snapshot();
+    std::optional<core::MapPlacement> conflicting_position;
+    if (duplicate) {
+        const auto &first_set = *prior.back().records.back().wire().set;
+        const auto first_position = core::RecordFields::keyed_placement(first_set);
+        require(first_position && first_position->authored, "missing valid baseline placement");
+        conflicting_position = first_position->authored;
+    }
+    root.start_transaction();
+    root.set(fixture.instance, "payload", second, integer(2));
+    root.commit();
+    auto conflicting = journal.snapshot().back();
+    const auto second_position = core::RecordFields::keyed_placement(*conflicting.records.back().wire().set);
+    conflicting.records.back() = core::Records::set({fixture.instance, "payload", second}, integer(2),
+        core::KeyedPlacement{second_position->incarnation, conflicting_position});
+
+    typename Database::ReplayReceiver receiver(Database(database_id, {}));
+    for (const auto &change : prior) {
+        engine::apply_change(receiver, engine::validate_change(change));
+    }
+    refuses<base::Damaged>(base::Damage::inconsistent, [&] {
+        engine::apply_change(receiver, engine::validate_change(conflicting));
+    });
+    auto replayed = receiver.finish();
+    auto recovered = replayed.open(base::CountingUuidSource{});
+    const auto current = recovered->get_handle("main");
+    const auto keys = duplicate ? std::vector{first} : std::vector<core::Key>{};
+    require(current.version() == baseline && current.keys(fixture.instance, "payload") == keys &&
+                (!duplicate || current.get(fixture.instance, "payload", first) == integer(1)),
+            "failed replay changed the published key, value, or version");
+}
+
+enum class ActivationInput { prior_list, dormant_placements, prospective_list };
+
+void replay_refuses_an_omitted_owner_activation(ActivationInput input) {
+    using Database = engine::BasicDatabase<Factory>;
+    engine::CaptureJournal journal;
+    Database live(database_id, {});
+    auto storage = live.open(base::CountingUuidSource{}, journal);
+    auto root = storage->get_handle("main");
+    const auto fixture = populate(root);
+    const auto early = core::Key::index(core::NumericCodec::position(0));
+    const auto late = core::Key::index(core::NumericCodec::position(8));
+    const auto shape = [&](std::string_view shape) {
+        root.set(fixture.definition, "shape", core::Key::none(), core::Value::string(std::string(shape)));
+    };
+    const auto seed = [&] {
+        root.set(fixture.instance, "payload", late, integer(8));
+        root.set(fixture.instance, "payload", early, integer(0));
+    };
+    root.start_transaction();
+    shape(input == ActivationInput::dormant_placements ? "map" : "list");
+    if (input != ActivationInput::prospective_list) {
+        seed();
+    }
+    root.commit();
+    if (input == ActivationInput::dormant_placements) {
+        root.start_transaction();
+        shape("list");
+        root.commit();
+    }
+    const auto prior = journal.snapshot();
+    const auto baseline = root.version();
+    root.start_transaction();
+    if (input == ActivationInput::prospective_list) {
+        seed();
+    }
+    shape("map");
+    root.commit();
+    auto omitted = journal.snapshot().back();
+    auto wire = omitted.commit.wire();
+    require(wire.map_activations.size() == 1, "valid conversion did not record its owner activation");
+    wire.map_activations.clear();
+    omitted.commit = core::CommitBody::from_wire(wire);
+    typename Database::ReplayReceiver receiver(Database(database_id, {}));
+    for (const auto &change : prior) {
+        engine::apply_change(receiver, engine::validate_change(change));
+    }
+    refuses<base::Damaged>(base::Damage::inconsistent, [&] {
+        engine::apply_change(receiver, engine::validate_change(omitted));
+    });
+    auto replayed = receiver.finish();
+    auto recovered = replayed.open(base::CountingUuidSource{});
+    const auto current = recovered->get_handle("main");
+    const auto prior_keys = input == ActivationInput::prospective_list
+        ? std::vector<core::Key>{} : std::vector{early, late};
+    require(current.version() == baseline && current.get(fixture.definition, "shape") == core::Value::string("list") &&
+                current.keys(fixture.instance, "payload") == prior_keys,
+            "omitted activation changed the previous list publication");
+}
+
 void parent_replay_adopts_without_child_io_then_repairs_only_required_child() {
     using Database = engine::BasicDatabase<RetainedFactory>;
     RetainedFactory original_factory;
@@ -2958,6 +3065,11 @@ int main(int argc, char **argv) {
         retiring_a_session_preserves_a_rollback_only_siblings_view();
         parent_adoption_and_required_unit_loading_do_not_touch_siblings();
         merge_requires_child_and_parent_authorities_across_engine_owners();
+        replay_refuses_a_conflicting_or_missing_effective_map_placement(true);
+        replay_refuses_a_conflicting_or_missing_effective_map_placement(false);
+        replay_refuses_an_omitted_owner_activation(ActivationInput::prior_list);
+        replay_refuses_an_omitted_owner_activation(ActivationInput::dormant_placements);
+        replay_refuses_an_omitted_owner_activation(ActivationInput::prospective_list);
         parent_replay_adopts_without_child_io_then_repairs_only_required_child();
         foreign_newest_reads_walk_only_new_roots_and_abandoned_attempts_are_known();
         merge_staging_failures_are_classified_without_an_open_endpoint();

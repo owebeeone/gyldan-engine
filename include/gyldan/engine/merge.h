@@ -8,6 +8,8 @@
 #include <string_view>
 #include <utility>
 #include <vector>
+#include <gyldan/core/map_order.h>
+#include <gyldan/core/migration.h>
 #include <gyldan/engine/schema.h>
 
 namespace gyldan::engine {
@@ -19,6 +21,9 @@ struct MergeCreation {
 struct MergeWrite {
     core::PropertyRef slot;
     std::optional<core::Value> value;
+    std::optional<core::MapPlacement> transfer = std::nullopt;
+    std::optional<core::KeyedPlacement> placement = std::nullopt;
+    std::optional<core::MigrationSlotPatch::PlacementIntent> intent = std::nullopt;
 };
 
 struct MergePlan {
@@ -299,7 +304,16 @@ template <class Child, class Parent> class Planner {
                 const auto previous = receiving_record
                                           ? parent_.try_get(slot.instance, slot.property, slot.key)
                                           : std::nullopt;
-                if (!inspect_equal_ && value == previous) {
+                std::optional<core::MapPlacement> transfer;
+                bool order_changed = false;
+                if constexpr (requires { child_.map_placement(slot); parent_.map_placement(slot); }) {
+                    if (value && !slot.key.is_none()) {
+                        transfer = child_.map_placement(slot);
+                        order_changed = transfer && previous && receiving_record &&
+                                        transfer != parent_.map_placement(slot);
+                    }
+                }
+                if (!inspect_equal_ && value == previous && !order_changed) {
                     continue;
                 }
                 if (!value && !receiving_record &&
@@ -316,7 +330,7 @@ template <class Child, class Parent> class Planner {
                         throw core::ValueError(core::ValueFault::wrong_reference_target);
                     }
                 }
-                plan_.writes.push_back({slot, std::move(value)});
+                plan_.writes.push_back({slot, std::move(value), transfer});
             }
         }
         // A source identity absent from its own parent is necessarily one of

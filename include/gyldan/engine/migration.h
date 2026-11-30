@@ -743,6 +743,7 @@ struct StepSlot {
     std::optional<Value> value;
     Uuid definition;
     Uuid step;
+    std::optional<core::MigrationSlotPatch::PlacementIntent> placement = std::nullopt;
 };
 
 using StepSlots = std::map<SlotAddress, StepSlot>;
@@ -782,6 +783,8 @@ template <class View> struct TrialContext {
     core::MigrationMode mode;
     std::optional<Uuid> attempt;
     bool resolve_independent_targets = false;
+    std::span<const DetachedStep> placement_path = {};
+    std::string_view placement_role = "local";
 };
 
 inline std::string layer_origin(std::optional<Uuid> id) {
@@ -917,7 +920,7 @@ template <class View> class Trial {
         return slot.value;
     }
 
-    std::vector<Key> keys(Uuid record, bool target, std::string_view name) {
+    std::set<Key> visible_keys(Uuid record, bool target, std::string_view name) const {
         core::require_property_name(name);
         const auto *definition = property(record, target, name);
         std::set<Key> candidates;
@@ -936,17 +939,92 @@ template <class View> class Trial {
         if (target) {
             append_output_keys(target_writes(record), candidates, record, name);
         }
+        std::erase_if(candidates, [&](const auto &key) { return !raw(record, target, name, key).value; });
+        return candidates;
+    }
+
+    std::vector<Key> keys(Uuid record, bool target, std::string_view name) {
+        const auto *definition = property(record, target, name);
         std::vector<Key> result;
         std::vector<std::string> entries;
-        for (const auto &key : candidates) {
+        for (const auto &key : visible_keys(record, target, name)) {
             const auto slot = raw(record, target, name, key);
-            if (slot.value) {
-                result.push_back(key);
-                entries.push_back(array({encoding::key(key), slot.origin}));
-            }
+            result.push_back(key);
+            entries.push_back(array({encoding::key(key), slot.origin}));
         }
         evidence(record, target, definition, name, Key::none(), "keys",
                  array({definition ? encoding::definition(*definition) : "null", array(entries)}));
+        return result;
+    }
+
+    std::vector<Key> ordered_keys(Uuid record, bool target, std::string_view name) {
+        const auto *definition = property(record, target, name);
+        if (!definition || definition->shape != "map") {
+            throw core::ValueError(core::ValueFault::wrong_value_kind);
+        }
+        struct Entry {
+            Key key;
+            std::optional<core::MigrationSlotPatch::PlacementIntent> intent;
+            std::optional<core::MapPlacement> placement;
+        };
+        std::vector<Entry> entries;
+        std::vector<std::string> trace, payload;
+        for (const auto &key : visible_keys(record, target, name)) {
+            const auto projected = position_source(record, target);
+            const auto address = SlotAddress{record, std::string(name), key};
+            auto intent = placement_intent(record, target, address);
+            auto position = intent ? std::nullopt
+                                   : std::optional(projected.physical->map_placement({record, std::string(name), key}));
+            entries.push_back({key, std::move(intent), std::move(position)});
+        }
+        std::ranges::sort(entries, [](const Entry &a, const Entry &b) {
+            if (a.intent && b.intent) {
+                return a.intent->sequence < b.intent->sequence;
+            }
+            if (a.placement && b.placement) {
+                return a.placement->token < b.placement->token;
+            }
+            return a.placement.has_value();
+        });
+        for (const auto &entry : entries) {
+            const auto new_intent = entry.intent && !entry.intent->recipe;
+            trace.push_back(array({encoding::key(entry.key),
+                encoding::quoted(new_intent ? entry.intent->directive : "retain"),
+                new_intent ? encoding::quoted(std::to_string(entry.intent->ordinal)) : "null"}));
+        }
+        const auto prefix = encoding::digest(array({encoding::quoted("gyldan.map.placement_trace_prefix.v1"),
+            encoded_uuid(context_.migration), encoding::quoted(target ? "target" : "source"),
+            encoded_uuid(context_.capture.version.layers().front().handle), encoded_uuid(record),
+            encoded_uuid(definition->definition), encoding::quoted(name), array(trace)}));
+        std::vector<Key> result;
+        std::uint64_t index = 0;
+        for (const auto &entry : entries) {
+            ++index;
+            const auto position = entry.placement ? array({encoding::quoted("durable"),
+                encoded_uuid(entry.placement->token.origin), encoding::quoted(std::to_string(entry.placement->token.rank))})
+                : array({encoding::quoted("provisional"), encoding::quoted(encoding::hex(entry.intent->recipe.value_or(prefix))),
+                         encoding::quoted(std::to_string(entry.intent->recipe ? entry.intent->member : index))});
+            payload.push_back(array({encoding::key(entry.key), raw(record, target, name, entry.key).origin, position}));
+            result.push_back(entry.key);
+        }
+        evidence(record, target, definition, name, Key::none(), "ordered_keys",
+                 array({encoding::definition(*definition), array(payload)}));
+        auto &observation = reads.back();
+        observation.detached_ordered_binding = target && record == record_ &&
+            !copy_compatible(property(record, false, name), definition);
+        const auto private_effects = [&](const StepSlots &steps) {
+            for (const auto &[address, slot] : steps) {
+                const auto &[owner, property, key] = address;
+                if (owner == record && property == name && !key.is_none() &&
+                    slot.definition == definition->definition && (!slot.value || slot.placement)) {
+                    observation.private_ordered_keys.push_back(key);
+                }
+            }
+        };
+        private_effects(*position_source(record, target).slots);
+        if (target && record == record_) {
+            private_effects(writes);
+        }
         return result;
     }
 
@@ -955,10 +1033,59 @@ template <class View> class Trial {
         return declared.empty() || std::ranges::binary_search(declared, definition.definition);
     }
 
-    void assign(std::string_view name, const Key &key, std::optional<Value> value) {
+    void finish_placements() {
+        using Members = std::vector<std::pair<const SlotAddress *, StepSlot *>>;
+        std::map<std::string, Members> groups;
+        for (auto &[address, slot] : writes) {
+            if (slot.placement && slot.placement->step == context_.migration) {
+                groups[std::get<1>(address)].emplace_back(&address, &slot);
+            }
+        }
+        if (groups.empty()) {
+            return;
+        }
+        std::vector<std::string> chain;
+        const auto describe = [&](Uuid id, const auto &source, const auto &target, const auto &script) {
+            chain.push_back(array({encoded_uuid(id), encoded_uuid(source.id), encoded_uuid(target.id),
+                encoding::quoted(encoding::hex(source.digest)), encoding::quoted(encoding::hex(target.digest)),
+                script ? encoding::quoted(encoding::hex(encoding::digest(script->runtime_manifest))) : "null",
+                script ? encoding::quoted(encoding::hex(script->source_digest)) : "null"}));
+        };
+        if (context_.placement_path.empty()) {
+            describe(context_.migration, context_.source, context_.target, context_.script);
+        } else {
+            for (const auto &step : context_.placement_path) {
+                describe(step.migration, step.source, step.target, step.script);
+            }
+        }
+        const auto steps = array(chain);
+        for (auto &[name, members] : groups) {
+            std::ranges::sort(members, {}, [](const auto &member) { return member.second->placement->sequence; });
+            std::vector<std::string> input;
+            for (const auto &[address, slot] : members) {
+                input.push_back(array({encoding::key(std::get<2>(*address)), encoding::quoted(slot->placement->directive)}));
+            }
+            const auto mode = replacements.contains(name) ? "replacement" : "edits";
+            const auto group = encoding::digest(array({encoding::quoted("gyldan.map.placement_group.v1"),
+                                                       encoding::quoted(mode), array(input)}));
+            std::uint64_t index = 0;
+            for (const auto &[address, slot] : members) {
+                auto &intent = *slot->placement;
+                intent.member = ++index;
+                intent.recipe = encoding::digest(array({encoding::quoted("gyldan.map.placement_recipe.v2"),
+                    encoded_uuid(context_.database), encoding::quoted(context_.placement_role),
+                    encoded_uuid(context_.data.layers().front().handle), encoded_uuid(record_), steps,
+                    encoded_uuid(slot->definition), encoding::quoted(name), encoding::quoted(encoding::hex(group)),
+                    encoding::key(std::get<2>(*address)), encoding::quoted(std::to_string(index - 1))}));
+            }
+        }
+    }
+
+    void assign(std::string_view name, const Key &key, std::optional<Value> value,
+                bool replacement = false) {
         const auto *definition = property(record_, true, name);
         try {
-            if (!definition || !allows_output(*definition)) {
+            if (!definition || !allows_output(*definition) || (replacement && definition->shape != "map")) {
                 throw core::ValueError(core::ValueFault::invalid_migration_result);
             }
             if (!permits_key(*definition, key)) {
@@ -974,9 +1101,29 @@ template <class View> class Trial {
                                                             : std::nullopt,
                                                  assignment_reason(error.reason(), value));
         }
-        writes.insert_or_assign(
-            {record_, std::string(name), key},
-            StepSlot{std::move(value), definition->definition, context_.migration});
+        const auto address = SlotAddress{record_, std::string(name), key};
+        auto placement = value && definition->shape == "map"
+                             ? placement_intent(record_, true, address) : std::nullopt;
+        if (value && definition->shape == "map" &&
+            (replacement || !raw(record_, true, name, key).value)) {
+            if (replacement) {
+                replacements.insert(std::string(name));
+            }
+            if (ordinal_ == 0) {
+                for (const auto &[_, slot] : prior_) {
+                    if (slot.placement) {
+                        sequence_ = std::max(sequence_, slot.placement->sequence);
+                    }
+                }
+            }
+            const auto local = writes.find(address);
+            const auto directive = replacement ? "member" :
+                                   local != writes.end() && !local->second.value ? "move" : "insert";
+            placement = core::MigrationSlotPatch::PlacementIntent{
+                context_.migration, directive, ++ordinal_, ++sequence_};
+        }
+        writes.insert_or_assign(address, StepSlot{std::move(value), definition->definition,
+                                                  context_.migration, std::move(placement)});
     }
 
     std::string assignment_reason(core::ValueFault fault, const std::optional<Value> &value) const {
@@ -1144,6 +1291,7 @@ template <class View> class Trial {
 
     bool active = false;
     StepSlots writes;
+    std::set<std::string> replacements;
     std::vector<core::MigrationReadEvidence> reads;
     std::vector<core::MigrationReadEvidence> retained_rows;
 
@@ -1198,6 +1346,34 @@ template <class View> class Trial {
             return found->second;
         }
         return {&context_.data, &prior_};
+    }
+
+    ProjectedRecord<View> position_source(Uuid record, bool target) const {
+        if (target && record != record_) {
+            if (const auto found = referenced_targets.find(record); found != referenced_targets.end()) {
+                return found->second;
+            }
+            return {&context_.receiving, &target_writes(record)};
+        }
+        return source(record);
+    }
+
+    std::optional<core::MigrationSlotPatch::PlacementIntent>
+    placement_intent(Uuid record, bool target, const SlotAddress &address) const {
+        const auto &[_, name, key] = address;
+        if (target && record == record_) {
+            if (const auto found = writes.find(address); found != writes.end()) {
+                return found->second.placement;
+            }
+            if (!copy_compatible(property(record, false, name), property(record, true, name))) {
+                return std::nullopt;
+            }
+        }
+        const auto projected = position_source(record, target);
+        if (const auto found = projected.slots->find(address); found != projected.slots->end()) {
+            return found->second.placement;
+        }
+        return std::nullopt;
     }
 
     Observation input(Uuid record, std::string_view name, const Key &key,
@@ -1266,6 +1442,8 @@ template <class View> class Trial {
     const ResolveRecord &resolve_source_;
     std::map<Uuid, ProjectedRecord<View>> referenced_targets;
     std::map<Uuid, ProjectedRecord<View>> referenced_sources;
+    std::uint64_t ordinal_ = 0;
+    std::uint64_t sequence_ = 0;
     std::map<std::string, std::vector<Key>, std::less<>> obsolete;
 };
 
@@ -1309,6 +1487,12 @@ template <class View, class Base = core::MigrationRecordReader> class TrialReade
         return trial_->keys(record_, target_, name);
     }
 
+    std::vector<Key> ordered_map_keys(std::string_view name) const override {
+        trial_->check_active();
+        trial_->require_declared_input(record_, target_, name);
+        return trial_->ordered_keys(record_, target_, name);
+    }
+
     std::shared_ptr<const core::MigrationRecordReader> reference(Uuid target) const override {
         trial_->check_active();
         trial_->follow_reference(target, target_);
@@ -1337,6 +1521,11 @@ class TrialTarget final : public TrialReader<View, core::MigrationRecordTarget> 
     void remove(std::string_view name, const Key &key) override {
         this->trial_->check_active();
         this->trial_->assign(name, key, std::nullopt);
+    }
+
+    void set_map_replacement_member(std::string_view name, const Key &key, const Value &value) override {
+        this->trial_->check_active();
+        this->trial_->assign(name, key, value, true);
     }
 };
 
@@ -1596,6 +1785,8 @@ TrialResult evaluate_step(const TrialContext<View> &context, Uuid record, const 
     }
     if (std::ranges::any_of(issues, &core::MigrationReportRow::blocks_publication)) {
         trial->writes.clear();
+    } else {
+        trial->finish_placements();
     }
     return {std::move(issues),
             std::move(trial->writes),

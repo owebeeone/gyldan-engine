@@ -11,6 +11,7 @@ template <class View> struct DetachedPath {
     std::optional<MigrationSchemaSnapshot> effective_target;
     std::optional<View> target_capture{};
     std::map<Uuid, View> step_target_captures{};
+    StepSlots projected_source{};
 };
 
 struct DetachedConversion {
@@ -28,6 +29,70 @@ struct DetachedConversion {
         return patch.has_value() && mode == core::MigrationMode::live;
     }
 };
+
+template <class View>
+std::vector<SlotDelta> promote_patch_slots(const View &receiver, const core::MigrationRecordPatch &patch) {
+    struct Move {
+        std::size_t index;
+        const core::MigrationSlotPatch::PlacementIntent *intent;
+    };
+    std::vector<SlotDelta> result;
+    std::map<typename View::Collection, std::vector<Move>> moves;
+    result.reserve(patch.slots.size());
+    for (const auto &effect : patch.slots) {
+        result.push_back({effect.slot, effect.value});
+        if (effect.value && effect.placement) {
+            moves[{effect.slot.instance, effect.slot.property}].push_back({result.size() - 1, &*effect.placement});
+        }
+    }
+    for (auto &[address, sequence] : moves) {
+        std::ranges::sort(sequence, {}, [](const auto &move) { return move.intent->sequence; });
+        const auto &[record, name] = address;
+        const auto binding = receiver.collection_definition(record, name);
+        auto rank = receiver.high_water(record, name);
+        const auto origin = receiver.layers().front().handle;
+        if (receiver.pending() && receiver.activation_binding(receiver.committed(), record, name)) {
+            std::set<Key> anchors;
+            for (const auto &key : receiver.keys(record, name)) {
+                anchors.insert(key);
+            }
+            for (const auto &effect : patch.slots) {
+                if (effect.slot.property == name && !effect.slot.key.is_none()) {
+                    if (!effect.value || effect.placement) {
+                        anchors.erase(effect.slot.key);
+                    } else {
+                        anchors.insert(effect.slot.key);
+                    }
+                }
+            }
+            if (anchors.size() > std::numeric_limits<std::uint64_t>::max() - rank) {
+                throw core::StateError(core::StateFault::number_exhausted);
+            }
+            rank += anchors.size();
+        }
+        std::optional<core::PlacementToken> last;
+        bool fresh_suffix = false;
+        for (const auto &move : sequence) {
+            auto &slot = result[move.index];
+            const auto raw = receiver.resolve_slot(record, name, slot.slot.key);
+            if (!fresh_suffix && binding && binding->shape == "map" && raw.value && raw.placement) {
+                const auto prior = receiver.map_placement(slot.slot);
+                if (prior.recipe == move.intent->recipe && (!last || *last < prior.token)) {
+                    last = prior.token;
+                    slot.placement = raw.placement;
+                    continue;
+                }
+            }
+            fresh_suffix = true;
+            if (rank == std::numeric_limits<std::uint64_t>::max()) {
+                throw core::StateError(core::StateFault::number_exhausted);
+            }
+            const core::PlacementToken token{++rank, origin};
+            slot.placement = core::KeyedPlacement{token, core::MapPlacement{token, move.intent->recipe}};
+        }
+    }
+    return result;
+}
 
 inline void require_success(const TrialResult &result) {
     const auto found =
@@ -88,11 +153,11 @@ template <class View> class ConversionCapture {
     ConversionCapture(View capture, Uuid database, std::string label,
                       std::shared_ptr<core::MigrationRunner> runner, core::MigrationMode mode,
                       std::optional<Uuid> owner_attempt, ResolvePath resolve_path,
-                      ResolveAccepted resolve_accepted = {})
+                      ResolveAccepted resolve_accepted = {}, std::string_view placement_role = "local")
         : capture_(std::move(capture)), identity_(capture_.view_identity()), database_(database),
           label_(std::move(label)), runner_(std::move(runner)), mode_(mode),
           attempt_(owner_attempt), resolve_path_(std::move(resolve_path)),
-          resolve_accepted_(std::move(resolve_accepted)) {
+          resolve_accepted_(std::move(resolve_accepted)), placement_role_(placement_role) {
         if ((mode_ == core::MigrationMode::live) != attempt_.has_value()) {
             throw core::StateError(core::StateFault::no_transaction);
         }
@@ -262,13 +327,18 @@ template <class View> class ConversionCapture {
     }
 
     Memo invoke_step(Uuid record, Uuid actual, const DetachedPath<View> &path,
-                     const DetachedStep &step, const View &step_target, const Memo &prior) {
+                     const DetachedStep &step, const View &step_target, const Memo &prior,
+                     const StepSlots &carried_source) {
         const StepSelector selector{record, step.target.id};
         if (!active_.insert(selector).second) {
             throw core::ValueError(core::ValueFault::migration_cycle);
         }
         const ActiveStep active{active_, selector};
         auto result = prior;
+        const auto chain_end = std::ranges::find(path.steps, step.migration, &DetachedStep::migration);
+        if (chain_end == path.steps.end()) {
+            throw core::ValueError(core::ValueFault::migration_conflict);
+        }
         const TrialContext<View> context{path.source,
                                          step_target,
                                          identity_,
@@ -285,7 +355,9 @@ template <class View> class ConversionCapture {
                                          runner_,
                                          mode_,
                                          attempt_,
-                                         true};
+                                         true,
+                                         std::span(path.steps.begin(), chain_end + 1),
+                                         placement_role_};
         const auto reach = [&](Uuid dependency, Uuid epoch, bool target) -> ProjectedRecord<View> {
             const auto &converted = materialize(dependency, epoch);
             const auto remember = [&](std::vector<Uuid> &dependencies) {
@@ -315,8 +387,11 @@ template <class View> class ConversionCapture {
                 return reach(dependency, prior.conversion.patch->target_schema, false);
             };
         }
-        auto evaluated =
-            evaluate_step(context, record, prior.slots, resolve_target, resolve_source);
+        auto previous = carried_source;
+        for (const auto &[address, slot] : prior.slots) {
+            previous.insert_or_assign(address, slot);
+        }
+        auto evaluated = evaluate_step(context, record, previous, resolve_target, resolve_source);
         require_success(evaluated);
         retain_bindings(result.slots, descriptor(step.source.graph, actual),
                         descriptor(step.target.graph, actual));
@@ -330,6 +405,17 @@ template <class View> class ConversionCapture {
             out.source_schema = step.source.id;
         }
         out.patch->target_schema = step.target.id;
+        if (const auto *target = descriptor(step.target.graph, actual)) {
+            for (const auto &property : target->properties) {
+                if (property.shape == "map" && ((step.script && (step.output_definitions.empty() ||
+                    std::ranges::binary_search(step.output_definitions, property.definition))) ||
+                    std::ranges::any_of(result.slots, [&](const auto &item) {
+                        return item.second.definition == property.definition;
+                    }))) {
+                    out.patch->map_outputs.emplace(property.definition, property.name);
+                }
+            }
+        }
         std::move(evaluated.reads.begin(), evaluated.reads.end(),
                   std::back_inserter(out.patch->reads));
         // Later verification replaces earlier retained status. A repaired
@@ -349,7 +435,8 @@ template <class View> class ConversionCapture {
             out.patch->slots.push_back({slot.definition,
                                         {instance, name, key},
                                         slot.value,
-                                        identity_.version.layers().front().handle});
+                                        identity_.version.layers().front().handle,
+                                        slot.placement});
         }
         return result;
     }
@@ -389,6 +476,7 @@ template <class View> class ConversionCapture {
         std::set<Uuid> unique_steps, epochs;
         epochs.insert(path.steps.front().source.id);
         const MigrationSchemaSnapshot *previous = nullptr;
+        auto carried_source = path.projected_source;
         for (const auto &step : path.steps) {
             if (!unique_steps.insert(step.migration).second ||
                 !epochs.insert(step.target.id).second) {
@@ -428,9 +516,14 @@ template <class View> class ConversionCapture {
                 }
                 result = known->second;
             } else {
-                result = invoke_step(record, actual, path, step, step_target, result);
+                result = invoke_step(record, actual, path, step, step_target, result, carried_source);
                 result.step_target_identity = target_identity;
                 prefixes_.emplace(prefix, result);
+            }
+            retain_bindings(carried_source, descriptor(step.source.graph, actual),
+                            descriptor(step.target.graph, actual));
+            for (const auto &[address, _] : result.slots) {
+                carried_source.erase(address);
             }
         }
         result.target = target_view;
@@ -474,6 +567,7 @@ template <class View> class ConversionCapture {
     std::optional<Uuid> attempt_;
     ResolvePath resolve_path_;
     ResolveAccepted resolve_accepted_;
+    std::string_view placement_role_;
     std::set<StepSelector> active_;
     std::map<Selector, Memo> accepted_;
     std::map<Selector, Memo> completed_;

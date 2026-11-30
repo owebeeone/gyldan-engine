@@ -666,12 +666,13 @@ void publication_row_holds_its_attempt_uuid_inline_and_names_its_damage() {
     const auto published = second->commit();
     const auto original = raw(published, row);
     base::Bytes expected;
+    engine::model_detail::append_word(expected, core::NumericCodec::to_external(Layout::format_version));
     base::append(expected, id(901).bytes());
     engine::model_detail::append_word(expected, prior.size());
     base::append(expected, prior);
     require(original == expected && Layout::publication(published)->attempt == id(901) &&
                 Layout::publication(published)->prior == prior,
-            "publication row is not the inline UUID, prior length and prior");
+            "publication row is missing the epoch, inline UUID or prior coordinate");
 
     const auto corrupt = [&](base::Bytes bytes, base::Damage reason) {
         auto candidate = unit.storage.begin();
@@ -693,6 +694,9 @@ void publication_row_holds_its_attempt_uuid_inline_and_names_its_damage() {
     bytes = original;
     replace_word(bytes, Layout::publication_length_at, prior.size() + 1);
     corrupt(bytes, base::Damage::inconsistent);
+    bytes = original;
+    replace_word(bytes, 0, 1);
+    corrupt(bytes, base::Damage::invalid_value);
 
     // An earlier alpha's row, [pool ID][prior length][prior], is refused rather
     // than read as a UUID. Shared's prior starts with its own length word.
@@ -704,7 +708,7 @@ void publication_row_holds_its_attempt_uuid_inline_and_names_its_damage() {
     engine::model_detail::append_word(earlier, 1);
     engine::model_detail::append_word(earlier, framed.size());
     base::append(earlier, framed);
-    corrupt(earlier, base::Damage::inconsistent);
+    corrupt(earlier, base::Damage::cut_short);
     earlier.resize(16);
     corrupt(earlier, base::Damage::cut_short);
 }

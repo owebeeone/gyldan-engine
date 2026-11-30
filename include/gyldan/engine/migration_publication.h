@@ -96,17 +96,22 @@ bool changed_observation(const View &view, const PendingDelta &pending, Uuid pub
         return !shadows_publisher(view, before.layer, publisher) &&
                (before.value != changed->value || before.layer != publisher);
     }
-    if (read.kind == "keys") {
+    if (read.kind == "keys" || read.kind == "ordered_keys") {
+        if (read.detached_ordered_binding) {
+            return false;
+        }
         bool changed = false;
         const auto prefix = model_detail::pending_slot_prefix(read.record, read.property);
         pending.slots.for_prefix(prefix, [&](const SlotDelta &write) {
-            if (changed || write.slot.key.is_none()) {
+            if (changed || write.slot.key.is_none() ||
+                std::ranges::find(read.private_ordered_keys, write.slot.key) != read.private_ordered_keys.end()) {
                 return;
             }
             const auto before = view.resolve_slot(read.record, read.property, write.slot.key);
             changed = !shadows_publisher(view, before.layer, publisher) &&
                       (before.value.has_value() != write.value.has_value() ||
-                       (before.value && before.layer != publisher));
+                       (before.value && (before.layer != publisher ||
+                        (read.kind == "ordered_keys" && before.placement != write.placement))));
         });
         return changed;
     }

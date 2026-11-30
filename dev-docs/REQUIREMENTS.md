@@ -103,6 +103,9 @@ own changes. A **view** and its **version** are defined in ENG-131.
   body. There is no second way to change the store.
 - **ENG-21.** Applying the same records to the same starting state gives the
   same bytes in the store. It depends on nothing but the records.
+  Replaying a map publication applies recorded incarnations, placements,
+  repeat provenance and activation rows. Replay derives high-water from the
+  prior receiving root and effective records and does not run a converter.
 - **ENG-22.** Building may pass what it already found to applying, as hints
   that save work. Applying checks each hint and is correct without any.
 - **ENG-23.** A write that would change nothing is found at commit, after its
@@ -113,25 +116,28 @@ own changes. A **view** and its **version** are defined in ENG-131.
 - **ENG-24.** A transaction that changes nothing publishes nothing. It takes
   no change number, and its commit returns the change number its handle's
   layer already had (CORE-11, CORE-78).
-- **ENG-25.** A write changes nothing exactly when the slot's last value in
+- **ENG-25.** An ordinary write is a no-op when the slot's last value in
   the transaction equals, in type and content (CORE-55), the value the handle
   read for that slot when the transaction started, or when the slot has no
   value at both moments. An integer and a float of equal value differ, so
   writing one over the other is a change; writing a value and then the old
   value back is not. A transaction that created an instance has changed
-  something, whatever it wrote. The same rule holds for store properties.
+  something, whatever it wrote. Store properties use value equality. A map
+  slot also compares effective placement. Net insertion followed by removal
+  of an initially absent slot publishes no placement.
 - **ENG-26.** A transaction that changes nothing leaves no committed record
   in the journal. What it began there is ended as a rollback.
 - **ENG-27.** An open transaction holds only what it changed: for each slot
-  it wrote, the last value written or a mark that the value was removed, and
+  it wrote, the last value and its keyed placement metadata or a mark that the value was removed, and
   the instances it created. It holds no copy of anything it only read.
 - **ENG-28.** The records the engine makes name an instance and a handle by
   UUID and a property by its name, with the UUID of the instance that owns
-  it (CORE-63, CORE-67). A record holds no UUID for a property, so a write
-  looks none up. No number the engine keeps for its own use, such as the
+  it (CORE-63, CORE-67). An ordinary write identifies its storage property
+  by name. No number the engine keeps for its own use, such as the
   number it gives a name or a UUID it holds once (ENG-43) or an instance's
   place in the creation order, is in a record. A handle's label identifies
-  nothing in a record.
+  nothing in a record. Keyed incarnations, map placement, repeat recipes and
+  binding-occurrence proof describe the logical publication and are recorded.
 
 ### The order of a commit
 
@@ -225,6 +231,31 @@ own changes. A **view** and its **version** are defined in ENG-131.
   layer it is looking in, the newest entry at or before the version's number
   for that layer (ENG-131). Nothing in a history is overwritten or taken
   away: every committed value of every slot is kept for good.
+  A live keyed slot includes its raw incarnation and any authored position
+  and recipe. A value update retaining the incarnation preserves that pair,
+  including under a list binding. If a map write adopts a late list entry whose
+  effective position is its raw incarnation, it carries that same position
+  and absent recipe. Tombstones and unkeyed slots carry no placement. Versioned
+  activation rows resolve positions without writing slots in another handle.
+  Published slot effects reserve their ranks before any activation scope
+  allocates, including effects that are shadowed in that scope. The publisher
+  keeps a per-collection high-water rank in the same versioned model root.
+  An order-only update of an inherited keyed schema link continues its
+  preceding binding coordinate even when the update makes its raw value
+  local. The predecessor's position remains applicable only while its full
+  binding and raw incarnation agree with the current capture.
+  When lower schema changes would replace or lose an effective position in
+  a continuing map, the publisher records the exact position and recipe of
+  each surviving incarnation in that scope. The replacement header covers
+  the complete winning population. The commit fits the recovery decoder's
+  limits before it becomes durable. A selected view uses a header's rows
+  only if it covers the header's capture. Bounded lookup of earlier
+  evidence still requires the same binding and winning incarnation.
+  Replay compares incoming rank claims with the exact preceding view's live
+  keys and positions before applying the publication. It resolves each
+  affected map winner against the prospective publication using the recorded
+  activations. A missing required owner-scope activation or an affected key
+  without an applicable position refuses replay before installation.
 - **ENG-41.** Slots are found through an ordered table keyed by instance,
   property and key, so that every entry of one keyed property, and every
   property of one instance, are neighbours.
@@ -495,6 +526,8 @@ own changes. A **view** and its **version** are defined in ENG-131.
   the record that makes the root (CORE-77), so that a journal does not
   depend on what the code reading it would make. This ordinary bootstrap is
   root change 1; root creation itself is an unnumbered lifecycle operation.
+  Built-in map slots receive incarnations, placements and counters in the
+  deterministic bootstrap property sequence. Bootstrap keeps its history omission.
   The first root request returns only after bootstrap completes, with ready
   local change 1. A no-op commit leaves that number at 1, and the first
   changing caller commit takes 2. Children inherit the built-ins through
@@ -572,9 +605,9 @@ own changes. A **view** and its **version** are defined in ENG-131.
 ### Merge
 
 - **ENG-90.** A merge reads the child and the parent, each in one published
-  state, and writes to the parent, as one change (CORE-22), each selected
-  slot whose value as the child reads it differs from its value as the
-  parent reads it: the child's value, or a removal where the child has none
+  state, and writes selected effects to the parent as one change (CORE-22).
+  It compares value, presence and effective map placement and carries a
+  removal where the selected child slot is absent
   (CORE-100 to CORE-103). A merge of everything selects every slot the
   child's own unit holds and every instance it created; otherwise the
   selection is the slots named. The change takes the next change number of
@@ -600,6 +633,10 @@ own changes. A **view** and its **version** are defined in ENG-131.
   publishes nothing, gives the journal nothing and returns the change number
   the parent's layer already had. A second merge of everything, with nothing
   changed between, is such a merge.
+  A transformed merge compares authorized effects against the detached logical
+  receiver before attaching its private conversion. A published merge folds
+  local and imported placement intents into one sequence per collection and
+  reuses its longest compatible prefix. Fresh placements follow in sequence.
 - **ENG-95.** A merge is given to the parent's journal as a change of its own
   (CORE-66). Its first record is the merge record, which names the child,
   the parent and the version of the child the values were read at; it has no
@@ -609,6 +646,8 @@ own changes. A **view** and its **version** are defined in ENG-131.
   again (ENG-20). The record that creates an instance belongs to one layer,
   so one UUID can have such a record in each layer that holds the instance,
   and applying accepts that.
+  Replay applies finalized placements and activation-owned repeat identities
+  as recorded and uses the recorded source and publication dependencies.
 
 ### Concepts and inheritance
 

@@ -610,11 +610,14 @@ template <class Factory> class BasicDatabase {
             std::set<core::Uuid> dependencies;
             core::Uuid receipt;
             std::map<core::Uuid, AcceptedPrefix> prefixes;
+            std::map<migration::SlotAddress, std::optional<core::KeyedPlacement>> positions = {};
         };
 
         struct PublicationSeal {
             std::shared_ptr<const migration::Assessment<View>> assessed;
             std::shared_ptr<const void> authorities;
+            std::shared_ptr<const PendingDelta> old_inputs;
+            std::size_t operation_boundary;
         };
 
         struct Open {
@@ -1263,6 +1266,144 @@ template <class Factory> class BasicDatabase {
             }
         }
 
+        struct PlannedActivations {
+            std::vector<core::MapActivation> headers;
+            bool preserves_positions{};
+        };
+
+        static std::optional<core::MapActivation> preserve_map_positions(
+            const View &prior, const View &after, core::Uuid owner, core::ChangeNumber change,
+            core::Uuid instance, const std::string &property, core::MapBinding binding,
+            std::span<const core::MapActivation> planned) {
+            std::vector<core::MapActivationEntry> entries;
+            bool preserve = false;
+            for (const auto &key : after.keys(instance, property)) {
+                const core::PropertyRef slot{instance, property, key};
+                const auto present = after.resolve_slot(instance, property, key);
+                if (!present.placement) {
+                    throw base::Damaged(base::Damage::inconsistent, "missing keyed placement");
+                }
+                const auto &raw = *present.placement;
+                const auto previous = prior.resolve_slot(instance, property, key).placement;
+                const auto prospective = after.resolved_map_placement(slot, planned);
+                if (previous && previous->incarnation == raw.incarnation) {
+                    const auto position = prior.map_placement(slot);
+                    preserve = preserve || prospective != position;
+                    entries.push_back({key, raw.incarnation, position});
+                } else if (prospective) {
+                    entries.push_back({key, raw.incarnation, *prospective});
+                } else if (present.layer == owner && raw.incarnation.origin == owner && !raw.authored) {
+                    // A fresh incarnation written as a non-map slot has its
+                    // ordinary raw position in the unchanged receiving map.
+                    preserve = true;
+                    entries.push_back({key, raw.incarnation, {raw.incarnation, {}}});
+                } else {
+                    throw base::Damaged(base::Damage::inconsistent, "missing new map placement");
+                }
+            }
+            if (!preserve) {
+                return std::nullopt;
+            }
+            std::ranges::sort(entries, {}, [](const auto &entry) { return entry.placement.token; });
+            return core::MapActivation{{owner, change}, prior.layers().front().handle, prior.version(),
+                                       instance, std::move(binding), property, std::move(entries)};
+        }
+
+        static PlannedActivations
+        plan_activations(const View &before, const std::vector<migration::PinnedView<View>> &frontier,
+                         core::ChangeNumber change, std::span<const InstanceDelta> instances,
+                         std::span<const SlotDelta> slots, std::span<const StoreDelta> stores) {
+            PlannedActivations result;
+            if (frontier.empty()) {
+                return result;
+            }
+            const auto owner = before.layers().front().handle;
+            const auto pending = before.prospective_publication(change, instances, slots, stores);
+            std::map<typename View::Collection, std::uint64_t> ranks;
+            std::set<typename View::Collection> changed;
+            for (const auto &write : slots) {
+                if (write.value && write.placement) {
+                    auto &rank = ranks[{write.slot.instance, write.slot.property}];
+                    rank = std::max(rank, write.placement->incarnation.rank);
+                    if (write.placement->authored) {
+                        rank = std::max(rank, write.placement->authored->token.rank);
+                    }
+                }
+            }
+            std::vector<const migration::PinnedView<View> *> scopes;
+            for (const auto &pin : frontier) {
+                if (pin.affected) {
+                    scopes.push_back(&pin);
+                }
+            }
+            std::ranges::stable_sort(scopes, [&](const auto *left, const auto *right) {
+                return left->topology.handle == owner && right->topology.handle != owner;
+            });
+            for (const auto *scope : scopes) {
+                const auto &pin = *scope;
+                const auto after = pin.view.with_publisher_delta(before, change, pending.pending());
+                for (const auto &[instance, property] : after.keyed_collections()) {
+                    auto binding = after.activation_binding(pin.view, instance, property);
+                    if (!binding) {
+                        if (!after.map_binding(instance, property) &&
+                            pin.view.map_binding(instance, property)) {
+                            changed.emplace(instance, property);
+                        }
+                        continue;
+                    }
+                    changed.emplace(instance, property);
+                    if (!after.needs_map_activation_rows(pin.view, instance, property)) {
+                        continue;
+                    }
+                    auto &rank = ranks[{instance, property}];
+                    auto entries = after.initialize_map(pin.view, instance, property, owner, rank);
+                    result.headers.push_back({{owner, change}, pin.topology.handle, pin.view.version(),
+                                              instance, std::move(*binding), property, std::move(entries)});
+                }
+            }
+            // Lower scopes provide effective positions to their descendants.
+            // Plan their preservation before comparing a higher scope.
+            std::ranges::stable_sort(scopes, {}, [](const auto *pin) { return pin->view.layers().size(); });
+            for (const auto *scope : scopes) {
+                if (scope->topology.handle == owner) {
+                    continue;
+                }
+                const auto &prior = scope->view;
+                const auto after = prior.with_publisher_delta(before, change, pending.pending());
+                for (const auto &[instance, property] : changed) {
+                    if (!after.instance_origin(instance)) {
+                        continue;
+                    }
+                    auto binding = after.map_binding(instance, property);
+                    if (binding && !after.activation_binding(prior, instance, property)) {
+                        if (auto carry = preserve_map_positions(prior, after, owner, change, instance,
+                                                                 property, std::move(*binding), result.headers)) {
+                            result.headers.push_back(std::move(*carry));
+                            result.preserves_positions = true;
+                        }
+                    }
+                }
+            }
+            std::ranges::sort(result.headers, [](const auto &a, const auto &b) {
+                return std::tie(a.scope, a.instance, a.binding.definition, a.property) <
+                       std::tie(b.scope, b.instance, b.binding.definition, b.property);
+            });
+            return result;
+        }
+
+        static void require_replayable_carry(const core::CommitBody &body) {
+            // Native recovery decodes the complete commit with Core's
+            // default limits. The trusted encoder sizes its own budget.
+            try {
+                (void)core::CommitBody::decode(body.encoded());
+            } catch (const base::Damaged &error) {
+                if (error.reason() == base::Damage::invalid_value) {
+                    throw core::ValueError(core::ValueFault::value_too_large);
+                }
+                throw;
+            }
+        }
+
         template <class DirectGuard>
         core::ChangeNumber commit(const std::shared_ptr<Unit> &unit,
                                   const std::shared_ptr<Endpoint> &endpoint,
@@ -1277,9 +1418,16 @@ template <class Factory> class BasicDatabase {
             std::optional<core::ChangeNumber> change;
             JournalResult durable{Durability::refused, JournalFailure::ordinary};
             std::shared_ptr<const void> direct_authorities;
+            std::vector<migration::PinnedView<View>> direct_frontier;
             try {
                 if (open.publication) {
                     try {
+                        const auto &seal = *open.publication;
+                        const auto old_effects = logical.old_epoch_effects(seal.operation_boundary,
+                                                                          seal.old_inputs);
+                        const auto old = logical.base_view().with_publisher_delta(
+                            logical.base_view(), before.next(), old_effects);
+                        migration::require_publication_source(*seal.assessed->prepared, *seal.assessed, old);
                         migration::require_publication_target(*open.publication->assessed->prepared,
                                                               logical.view());
                     } catch (const core::StateError &error) {
@@ -1289,14 +1437,33 @@ template <class Factory> class BasicDatabase {
                         throw;
                     }
                 } else {
-                    direct_authorities = guard_direct_schema(logical);
+                    direct_authorities = guard_direct_schema(logical, direct_frontier);
                 }
-                finalize_receipts(open);
-                const auto prepared = logical.prepare(before);
+                auto prepared = logical.prepare(before);
                 if (!prepared.change) {
                     logical.rollback();
                     release(unit, endpoint, true);
                     return before;
+                }
+                const auto &frontier = open.publication ? open.publication->assessed->prepared->views
+                                                       : direct_frontier;
+                auto activations = plan_activations(logical.base_view(), frontier, *prepared.change,
+                                                    prepared.creations, prepared.writes,
+                                                    prepared.store_writes);
+                if (!open.materialized.empty()) {
+                    const auto final = logical.base_view().prospective_publication(
+                        *prepared.change, prepared.creations, prepared.writes, prepared.store_writes)
+                        .with_activations(activations.headers);
+                    if (finalize_receipts(open, final)) {
+                        prepared = logical.prepare(before);
+                    }
+                }
+                prepared.activations = std::move(activations.headers);
+                if (!prepared.activations.empty()) {
+                    prepared.body = core::Commits::with_activations(*prepared.body, prepared.activations);
+                }
+                if (activations.preserves_positions) {
+                    require_replayable_carry(*prepared.body);
                 }
                 auto publication = std::make_shared<Publication>(
                     Publication{logical.base_view().layers().front().storage,
@@ -1317,7 +1484,7 @@ template <class Factory> class BasicDatabase {
                 prepare_publication(unit, publication);
                 prepare_failure_views();
                 change = prepared.change;
-                Txn::apply(*open.writer, prepared);
+                Txn::apply(*open.writer, prepared, &logical.base_view());
                 Layout::publication(*open.writer, logical.attempt_id(), publication->prior);
                 record_metadata(*database, *open.writer, unit, *publication);
                 auto published = open.writer->commit([&] {
@@ -1422,19 +1589,11 @@ template <class Factory> class BasicDatabase {
             }
         }
 
-        void finalize_receipts(Open &open) {
-            if (open.materialized.empty()) {
-                return;
-            }
+        bool finalize_receipts(Open &open, const View &final) {
             const auto current = open.logical->view();
             std::vector<SlotDelta> revised;
             for (const auto &[record, application] : open.materialized) {
-                auto slots = application.patch.slots;
-                for (auto &entry : slots) {
-                    entry.value = current.resolve_slot(record, entry.slot.property,
-                                                       entry.slot.key).value;
-                }
-                const auto digest = migration::patch_digest(record, std::move(slots));
+                const auto digest = migration::ordered_patch_digest(final, application.patch);
                 const auto value = core::Value::string(migration::encoding::hex(digest));
                 if (current.try_get(application.receipt, "writes_digest") != value) {
                     revised.push_back({{application.receipt, "writes_digest", core::Key::none()},
@@ -1446,6 +1605,7 @@ template <class Factory> class BasicDatabase {
                 open.logical->attach_migration_batch({}, revised, {},
                                                      Txn::MigrationBatchKind::materialization);
             }
+            return !revised.empty();
         }
 
         class Handle final : public core::HandleProvider<>,
@@ -1613,7 +1773,9 @@ template <class Factory> class BasicDatabase {
                     const auto output = application->slots.find({record, std::string(name), key});
                     // Compare logical inputs without the synthetic patch. A
                     // different value from a later ordinary edit still counts.
-                    if (output != application->slots.end() && slot.value == output->second.value) {
+                    const auto position = application->positions.find({record, std::string(name), key});
+                    if (output != application->slots.end() && slot.value == output->second.value &&
+                        position != application->positions.end() && position->second == slot.placement) {
                         return application->source.resolve_slot(record, name, key);
                     }
                 }
@@ -1648,10 +1810,25 @@ template <class Factory> class BasicDatabase {
                                           const core::MigrationRecordPatch &patch,
                                           const Open &open) {
                 const auto equal_slot = [&](core::Uuid record, std::string_view property,
-                                            const core::Key &key) {
+                                            const core::Key &key, bool ordered = false) {
                     const auto previous = observation_slot(before, record, property, key, open);
                     const auto selected = observation_slot(after, record, property, key, open);
-                    return previous.value == selected.value && previous.layer == selected.layer;
+                    if (previous.value != selected.value || previous.layer != selected.layer) {
+                        return false;
+                    }
+                    if (!ordered || !previous.value) {
+                        return true;
+                    }
+                    const auto effective = [&](const View &view, const auto &raw) -> std::optional<core::MapPlacement> {
+                        const auto physical = view.resolve_slot(record, property, key);
+                        const auto from = physical.placement == raw.placement && physical.value == raw.value
+                                            && physical.layer == raw.layer ? &view :
+                                            &captured_application(view, record, open)->source;
+                        const auto binding = from->collection_definition(record, property);
+                        return binding && binding->shape == "map" ?
+                            std::optional(from->map_placement({record, std::string(property), key})) : std::nullopt;
+                    };
+                    return previous.placement == selected.placement && effective(before, previous) == effective(after, selected);
                 };
                 for (const auto &row : patch.reads) {
                     const auto old = before.instance_origin(row.record);
@@ -1666,11 +1843,11 @@ template <class Factory> class BasicDatabase {
                             migration::encoding::graph(migration::capture_graph(after, {old->first}))) {
                             return false;
                         }
-                    } else if (row.kind == "keys") {
+                    } else if (row.kind == "keys" || row.kind == "ordered_keys") {
                         const auto keys = observation_keys(before, row.record, row.property, open);
                         if (keys != observation_keys(after, row.record, row.property, open) ||
                             !std::ranges::all_of(keys, [&](const auto &key) {
-                                return equal_slot(row.record, row.property, key);
+                                return equal_slot(row.record, row.property, key, row.kind == "ordered_keys");
                             })) {
                             return false;
                         }
@@ -1680,7 +1857,8 @@ template <class Factory> class BasicDatabase {
                     }
                 }
                 return std::ranges::all_of(patch.slots, [&](const auto &change) {
-                    return equal_slot(change.slot.instance, change.slot.property, change.slot.key);
+                    return equal_slot(change.slot.instance, change.slot.property, change.slot.key,
+                                      patch.map_outputs.contains({change.definition, change.slot.property}));
                 });
             }
 
@@ -1716,13 +1894,9 @@ template <class Factory> class BasicDatabase {
                                         baseline.dependencies);
             }
 
-            static std::vector<SlotDelta> owned_slots(const core::MigrationRecordPatch &patch) {
-                std::vector<SlotDelta> slots;
-                slots.reserve(patch.slots.size());
-                for (const auto &change : patch.slots) {
-                    slots.push_back({change.slot, change.value});
-                }
-                return slots;
+            static std::vector<SlotDelta> owned_slots(const View &receiver,
+                                                       const core::MigrationRecordPatch &patch) {
+                return migration::promote_patch_slots(receiver, patch);
             }
 
             static std::set<core::Uuid> observed_dependencies(
@@ -1804,7 +1978,7 @@ template <class Factory> class BasicDatabase {
                     if (!completed.insert(patch.record).second) {
                         continue;
                     }
-                    const auto slots = owned_slots(patch);
+                    const auto slots = owned_slots(open ? latest : read.projected, patch);
                     if (!open) {
                         projection.insert(projection.end(), slots.begin(), slots.end());
                         continue;
@@ -1829,7 +2003,7 @@ template <class Factory> class BasicDatabase {
                         session_->next(), unit_->id, patch.record, patch.actual_concept,
                         migration::ReceiptKind::converted, patch.target_schema, result->source_schema,
                         result->path, result->source_version, result->runtime_digest, patch.reads,
-                        patch.retained, migration::patch_digest(patch.record, patch.slots)};
+                        patch.retained, migration::ordered_patch_digest(latest.project_slots(slots), patch)};
                     auto metadata = migration::receipt_batch(latest, receipt);
                     batch.instances.insert(batch.instances.end(),
                                            std::make_move_iterator(metadata.instances.begin()),
@@ -1867,6 +2041,13 @@ template <class Factory> class BasicDatabase {
                         txn.attach_migration_batch(batch.instances, batch.slots, batch.stores,
                                                    Txn::MigrationBatchKind::materialization);
                     });
+                    const auto applied = open->logical->view();
+                    for (auto &[record, baseline] : baselines) {
+                        for (const auto &effect : baseline.patch.slots) {
+                            baseline.positions.emplace(migration::SlotAddress{record, effect.slot.property, effect.slot.key},
+                                applied.resolve_slot(record, effect.slot.property, effect.slot.key).placement);
+                        }
+                    }
                     open->materialized.merge(baselines);
                 }
                 read.projected = std::move(projected);
@@ -1921,11 +2102,22 @@ template <class Factory> class BasicDatabase {
                         const auto &records = open.materialized;
                         if (const auto found = records.find(record); found != records.end()) {
                             const auto &baseline = found->second;
+                            if (captured_application(read.capture, record, open)) {
+                                read.complete.insert(record);
+                                return false;
+                            }
                             if (baseline.patch.target_schema != path.steps.back().target.id ||
                                 !baseline_matches(open, read.capture, baseline)) {
                                 throw core::StateError(core::StateFault::migration_capture_changed);
                             }
-                            auto projected = read.projected.project_slots(owned_slots(baseline.patch));
+                            auto slots = owned_slots(read.projected, baseline.patch);
+                            for (auto &slot : slots) {
+                                const auto applied = baseline.positions.find({record, slot.slot.property, slot.slot.key});
+                                if (applied != baseline.positions.end()) {
+                                    slot.placement = applied->second;
+                                }
+                            }
+                            auto projected = read.projected.project_slots(slots);
                             read.complete.insert(record);
                             read.projected = std::move(projected);
                             return false;
@@ -2056,7 +2248,7 @@ template <class Factory> class BasicDatabase {
                 const migration::AppliedReceipt receipt{
                     session_->next(), unit_->id, id, concept_id, migration::ReceiptKind::created,
                     target, std::nullopt, {}, std::nullopt, std::nullopt, {}, {},
-                    migration::patch_digest(id, {})};
+                    migration::empty_ordered_patch_digest()};
                 auto batch = migration::receipt_batch(view.project_instance(instance), receipt);
                 batch.instances.insert(batch.instances.begin(), instance);
                 if (!name.empty()) {
@@ -2287,7 +2479,8 @@ template <class Factory> class BasicDatabase {
 
             std::shared_ptr<const void>
             guard_direct_migration_tail(const View &committed, const View &pending,
-                                        std::span<const core::Uuid> held = {}) const {
+                                        std::span<const core::Uuid> held = {},
+                                        std::vector<migration::PinnedView<View>> *frontier = nullptr) const {
                 const auto effects = migration::pending_schema_effects(pending);
                 if (effects.slots.empty()) {
                     return {};
@@ -2318,23 +2511,46 @@ template <class Factory> class BasicDatabase {
                     std::ranges::any_of(effects.concepts, [&](const auto id) {
                         return schema::detail::parents(pending, id).size() > 1;
                     });
-                if (!joins_parents && std::ranges::all_of(effects.slots, [&](const auto &edit) {
+                const bool possible_map_schema = frontier && std::ranges::any_of(effects.slots, [&](const auto &edit) {
+                    const auto &[record, property, key] = edit.first;
+                    return (property == "properties" || property == "extends" || property == "shape" ||
+                            property == "value_type" || property == "target_concept" ||
+                            property == "property_type") &&
+                           committed.resolve_slot(record, property, key).value != edit.second;
+                });
+                const bool new_schema_only = !joins_parents && std::ranges::all_of(effects.slots, [&](const auto &edit) {
                         const auto id = std::get<0>(edit.first);
                         return effects.concepts.contains(id) || effects.definitions.contains(id);
-                    })) {
+                    });
+                if (!possible_map_schema && new_schema_only) {
                     return {};
                 }
                 migration::Prepared<View> initial(session_->database->identity);
                 capture_migration_views(initial, &committed, MigrationCapture::direct_probe);
-                if (std::ranges::none_of(initial.views, [](const auto &pin) {
+                const bool has_heads = std::ranges::any_of(initial.views, [](const auto &pin) {
                         return pin.affected &&
                                std::ranges::any_of(pin.view.visible_concepts(), [&](const auto id) {
                                    return migration::migration_head(pin.view, id).has_value();
                                });
-                    })) {
-                    return {};
-                }
-                if (!migration::require_direct_tail(unit_->id, pending, initial.views, effects)) {
+                    });
+                const bool migration_guard = !new_schema_only && has_heads &&
+                    migration::require_direct_tail(unit_->id, pending, initial.views, effects);
+                // A live writer may be attaching a currently detached definition.
+                const bool existing_map_shape = possible_map_schema && std::ranges::any_of(effects.slots, [&](const auto &edit) {
+                    const auto &[record, property, key] = edit.first;
+                    return property == "shape" && key.is_none() && edit.second == core::Value::string("map") &&
+                           committed.instance_origin(record) &&
+                           committed.resolve_slot(record, property, key).value != edit.second;
+                });
+                const bool map_schema = existing_map_shape || (possible_map_schema && std::ranges::any_of(initial.views, [&](const auto &pin) {
+                    if (!pin.affected) {
+                        return false;
+                    }
+                    const auto after = pin.view.with_publisher_delta(committed, committed.layers().front().change.next(),
+                                                                     pending.pending());
+                    return after.can_change_map_binding(pin.view);
+                }));
+                if (!map_schema && !migration_guard) {
                     return {};
                 }
                 auto units = publication_units(initial.views, committed);
@@ -2349,6 +2565,9 @@ template <class Factory> class BasicDatabase {
                         throw core::StateError(core::StateFault::schema_changed);
                     }
                     throw;
+                }
+                if (map_schema) {
+                    *frontier = std::move(initial.views);
                 }
                 return holds;
             }
@@ -2757,8 +2976,8 @@ template <class Factory> class BasicDatabase {
                 }
                 writable();
                 attest_sealed_publication();
-                return session_->commit(unit_, endpoint_, [&](const Txn &txn) {
-                    return guard_direct_migration_tail(txn.base_view(), txn.view());
+                return session_->commit(unit_, endpoint_, [&](const Txn &txn, auto &frontier) {
+                    return guard_direct_migration_tail(txn.base_view(), txn.view(), {}, &frontier);
                 });
             }
 
@@ -2946,7 +3165,7 @@ template <class Factory> class BasicDatabase {
                 });
                 txn.set_staged_schema(std::move(target));
                 endpoint_->transaction->publication.emplace(
-                    PublicationSeal{checked, std::move(authorities)});
+                    PublicationSeal{checked, std::move(authorities), pending.pending(), txn.operation_count()});
             }
 
             core::Uuid concept_of(const core::Uuid &instance) const override {
@@ -3040,7 +3259,17 @@ template <class Factory> class BasicDatabase {
                 (void)transaction();
                 check_application_slot(instance, property, key);
                 (void)ensure_migrated(instance);
-                mutate([&](Txn &txn) { txn.set({instance, std::string(property), key}, value); });
+                const auto original = writes_old_epoch(instance);
+                mutate([&](Txn &txn) { txn.set({instance, std::string(property), key}, value, false, original); });
+            }
+
+            void move_map_entry(const core::Uuid &instance, std::string_view property,
+                                const core::Key &key, const core::Value &value) override {
+                (void)transaction();
+                check_application_slot(instance, property, key);
+                (void)ensure_migrated(instance);
+                const auto original = writes_old_epoch(instance);
+                mutate([&](Txn &txn) { txn.set({instance, std::string(property), key}, value, true, original); });
             }
 
             void remove(const core::Uuid &instance, std::string_view property,
@@ -3048,7 +3277,18 @@ template <class Factory> class BasicDatabase {
                 (void)transaction();
                 check_application_slot(instance, property, key);
                 (void)ensure_migrated(instance);
-                mutate([&](Txn &txn) { txn.remove({instance, std::string(property), key}); });
+                const auto original = writes_old_epoch(instance);
+                mutate([&](Txn &txn) { txn.remove({instance, std::string(property), key}, original); });
+            }
+
+            bool writes_old_epoch(const core::Uuid &instance) const {
+                const auto &open = *endpoint_->transaction;
+                if (!open.publication) {
+                    return false;
+                }
+                const auto view = open.logical->view();
+                const auto subject = open.publication->assessed->prepared->normalized.subject_concept;
+                return !schema::concept_is_a(view, view.concept_of(instance), subject);
             }
 
             std::vector<core::Key> keys(const core::Uuid &instance,
@@ -3056,6 +3296,13 @@ template <class Factory> class BasicDatabase {
                 core::require_property_name(property);
                 return read_record(instance, [&](const View &view) {
                     return view.keys(instance, property);
+                });
+            }
+
+            std::vector<core::Key> ordered_map_keys(const core::Uuid &instance,
+                                                    std::string_view property) const override {
+                return read_record(instance, [&](const View &view) {
+                    return view.ordered_map_keys(instance, property);
                 });
             }
 
@@ -3243,6 +3490,7 @@ template <class Factory> class BasicDatabase {
                 typename Txn::Prepared resolved;
                 auto operation = core::OperationNumber::first();
                 for (const auto &instance : core::builtins::instances()) {
+                    std::map<std::string, std::uint64_t> ranks;
                     resolved.creations.push_back({instance.identity, instance.concept_identity});
                     identities.push_back(instance.identity);
                     records.push_back(
@@ -3252,8 +3500,13 @@ template <class Factory> class BasicDatabase {
                     database->drawn.insert(instance.identity);
                     for (const auto &property : instance.properties) {
                         core::PropertyRef slot{instance.identity, property.property, property.key};
-                        resolved.writes.push_back({slot, property.value});
-                        records.push_back(core::Records::set(slot, property.value));
+                        std::optional<core::KeyedPlacement> position;
+                        if (!slot.key.is_none()) {
+                            const core::PlacementToken token{++ranks[slot.property], unit->id};
+                            position = core::KeyedPlacement{token, core::MapPlacement{token, {}}};
+                        }
+                        resolved.writes.push_back({slot, property.value, position});
+                        records.push_back(core::Records::set(slot, property.value, position));
                         decisions.push_back({operation, core::ReplayEffect::effective});
                         operation = operation.next();
                     }
@@ -3625,6 +3878,12 @@ template <class Factory> class BasicDatabase {
                 return view.keys(id, name);
             }
 
+            std::optional<core::MapPlacement> map_placement(const core::PropertyRef &slot) const {
+                const auto binding = view.collection_definition(slot.instance, slot.property);
+                return binding && binding->shape == "map" ? std::optional(view.map_placement(slot))
+                                                           : std::nullopt;
+            }
+
             auto own_creations() const {
                 return view.own_creations();
             }
@@ -3710,6 +3969,7 @@ template <class Factory> class BasicDatabase {
             const MergeReader from{source, child}, to{destination, parent};
             MergePlan plan;
             std::vector<StoreDelta> stores;
+            std::vector<std::pair<core::Uuid, core::MigrationRecordPatch>> merge_receipts;
             std::vector<core::Uuid> held{child->id, parent->id};
             std::shared_ptr<const void> ancestor_writers;
             std::shared_ptr<core::MigrationRunner> source_runner, parent_runner;
@@ -3744,6 +4004,7 @@ template <class Factory> class BasicDatabase {
                     [&] { return next(); }, selection);
                 plan = std::move(effects.plan);
                 stores = std::move(effects.stores);
+                merge_receipts = std::move(effects.receipts);
                 merge::validate(plan, to);
             } else {
                 plan = all ? merge::plan_all(from, to)
@@ -3754,7 +4015,91 @@ template <class Factory> class BasicDatabase {
                 writer->abort();
                 return before;
             }
+            std::vector<InstanceDelta> instances;
+            std::vector<SlotDelta> slots;
+            for (const auto &creation : plan.creates) {
+                instances.push_back({creation.instance, creation.concept_id});
+            }
+            for (const auto &write : plan.writes) {
+                slots.push_back({write.slot, write.value});
+            }
+            const auto prospective = destination.prospective_publication(before, instances, slots, stores);
+            std::map<typename View::Collection, std::uint64_t> ranks;
+            for (const auto &write : plan.writes) {
+                if (write.transfer) {
+                    auto &rank = ranks[{write.slot.instance, write.slot.property}];
+                    rank = std::max(rank, write.transfer->token.rank);
+                }
+            }
+            for (auto &write : plan.writes) {
+                const auto &slot = write.slot;
+                if (!write.value || slot.key.is_none() || write.intent) {
+                    continue;
+                }
+                const auto binding = prospective.collection_definition(slot.instance, slot.property);
+                const auto map = binding && binding->shape == "map";
+                const auto previous = destination.resolve_slot(slot.instance, slot.property, slot.key);
+                const auto prior_binding = destination.collection_definition(slot.instance, slot.property);
+                const auto previous_position = previous.value && prior_binding && prior_binding->shape == "map"
+                                                   ? std::optional(destination.map_placement(slot)) : std::nullopt;
+                const auto transfer = map ? write.transfer : std::nullopt;
+                if (previous.placement && (!transfer || transfer == previous_position)) {
+                    write.placement = previous.placement;
+                    if (map && !write.placement->authored) {
+                        write.placement->authored = destination.inherited_map_fallback(slot, *write.placement);
+                    }
+                    continue;
+                }
+                auto &rank = ranks[{slot.instance, slot.property}];
+                rank = std::max(rank, destination.high_water(slot.instance, slot.property));
+                if (rank == std::numeric_limits<std::uint64_t>::max()) {
+                    throw core::StateError(core::StateFault::number_exhausted);
+                }
+                const core::PlacementToken token{++rank, parent->id};
+                auto position = transfer;
+                if (!position && map) {
+                    position = core::MapPlacement{token, {}};
+                }
+                write.placement = core::KeyedPlacement{token, position};
+            }
+            std::map<typename View::Collection, std::vector<MergeWrite *>> sequences;
+            for (auto &write : plan.writes) {
+                if (write.value && write.intent) {
+                    sequences[{write.slot.instance, write.slot.property}].push_back(&write);
+                }
+            }
+            for (auto &[address, writes] : sequences) {
+                const auto &[instance, property] = address;
+                auto &rank = ranks[address];
+                rank = std::max(rank, destination.high_water(instance, property));
+                const auto binding = destination.collection_definition(instance, property);
+                std::ranges::sort(writes, {}, [](const auto *member) { return member->intent->sequence; });
+                std::optional<core::PlacementToken> last;
+                bool fresh_suffix = false;
+                for (auto *write : writes) {
+                    const auto raw = destination.resolve_slot(instance, property, write->slot.key);
+                    if (!fresh_suffix && binding && binding->shape == "map" && raw.value && raw.placement) {
+                        const auto placement = destination.map_placement(write->slot);
+                        if (placement.recipe == write->intent->recipe && (!last || *last < placement.token)) {
+                            write->placement = raw.placement;
+                            last = placement.token;
+                            continue;
+                        }
+                    }
+                    fresh_suffix = true;
+                    if (rank == std::numeric_limits<std::uint64_t>::max()) {
+                        throw core::StateError(core::StateFault::number_exhausted);
+                    }
+                    const core::PlacementToken token{++rank, parent->id};
+                    write->placement = core::KeyedPlacement{token, core::MapPlacement{token, write->intent->recipe}};
+                }
+            }
+            slots.clear();
+            for (const auto &write : plan.writes) {
+                slots.push_back({write.slot, write.value, write.placement});
+            }
             std::shared_ptr<const void> schema_writers;
+            std::vector<migration::PinnedView<View>> frontier;
             if (std::ranges::any_of(plan.creates, [](const auto &item) {
                     return item.concept_id == core::builtins::concept_id ||
                            item.concept_id == core::builtins::property_id;
@@ -3763,20 +4108,31 @@ template <class Factory> class BasicDatabase {
                     return origin && (origin->first == core::builtins::concept_id ||
                                       origin->first == core::builtins::property_id);
                 })) {
-                std::vector<InstanceDelta> instances;
-                std::vector<SlotDelta> slots;
-                for (const auto &creation : plan.creates) {
-                    instances.push_back({creation.instance, creation.concept_id});
-                }
-                for (const auto &write : plan.writes) {
-                    slots.push_back({write.slot, write.value});
-                }
                 const Handle receiving(this->shared_from_this(), parent);
                 schema_writers = receiving.guard_direct_migration_tail(
                     destination, destination.prospective_publication(before, instances, slots, stores),
-                    held);
+                    held, &frontier);
             }
             const auto change = before.next();
+            const auto activations = plan_activations(destination, frontier, change, instances, slots, stores);
+            if (!merge_receipts.empty()) {
+                const auto final = destination.prospective_publication(change, instances, slots, stores)
+                    .with_activations(activations.headers);
+                for (const auto &[receipt, patch] : merge_receipts) {
+                    const auto write = std::ranges::find_if(plan.writes, [&](const auto &entry) {
+                        return entry.slot.instance == receipt && entry.slot.property == "writes_digest";
+                    });
+                    if (write == plan.writes.end()) {
+                        throw base::Damaged(base::Damage::inconsistent, "missing merge receipt");
+                    }
+                    write->value = core::Value::string(migration::encoding::hex(
+                        migration::ordered_patch_digest(final, patch)));
+                }
+                slots.clear();
+                for (const auto &write : plan.writes) {
+                    slots.push_back({write.slot, write.value, write.placement});
+                }
+            }
             LifecycleAttempt attempt(*this, parent->id, parent, change, false);
             return attempt.run([&] {
                 const auto attempt_id = attempt.attempt;
@@ -3795,7 +4151,7 @@ template <class Factory> class BasicDatabase {
                     operation = operation.next();
                 }
                 for (const auto &write : plan.writes) {
-                    records.push_back(write.value ? core::Records::set(write.slot, *write.value)
+                    records.push_back(write.value ? core::Records::set(write.slot, *write.value, write.placement)
                                                   : core::Records::remove(write.slot));
                     decisions.push_back({operation, core::ReplayEffect::effective});
                     operation = operation.next();
@@ -3805,7 +4161,10 @@ template <class Factory> class BasicDatabase {
                     decisions.push_back({operation, core::ReplayEffect::effective});
                     operation = operation.next();
                 }
-                const auto body = core::Commits::make(change, before, decisions, creations);
+                const auto body = core::Commits::make(change, before, decisions, creations, activations.headers);
+                if (activations.preserves_positions) {
+                    require_replayable_carry(body);
+                }
                 auto publication =
                     std::make_shared<Publication>(Publication{destination.layers().front().storage,
                                                               change,
@@ -3827,15 +4186,8 @@ template <class Factory> class BasicDatabase {
                         durable = error.result();
                         throw;
                     }
-                    for (const auto &creation : plan.creates) {
-                        Layout::create(*writer, creation.instance, creation.concept_id);
-                    }
-                    for (const auto &write : plan.writes) {
-                        Layout::write(*writer, write.slot, write.value);
-                    }
-                    for (const auto &write : stores) {
-                        Layout::write_store(*writer, write.property, write.key, write.value);
-                    }
+                    const typename Txn::Prepared resolved{change, body, instances, slots, stores, activations.headers};
+                    Txn::apply(*writer, resolved, &destination);
                     Layout::publication(*writer, attempt_id, publication->prior);
                     record_metadata(*database, *writer, parent, *publication);
                     publication->storage = writer->commit(
@@ -4304,7 +4656,8 @@ template <class Factory> class BasicDatabase {
                 candidate.writes.push_back(
                     {{core::RecordFields::uuid(wire.set->instance), std::string(wire.set->property),
                       core::RecordFields::key(wire.set->key)},
-                     core::RecordFields::value(wire.set->value)});
+                     core::RecordFields::value(wire.set->value),
+                     core::RecordFields::keyed_placement(*wire.set)});
             } else if (wire.kind == core::RecordKind::Remove) {
                 if (!operation) {
                     inconsistent();
@@ -4454,7 +4807,80 @@ template <class Factory> class BasicDatabase {
             typename Apply::Prepared resolved{candidate.header.change, candidate.header.commit,
                                               candidate.creations, candidate.writes,
                                               candidate.stores};
-            Apply::apply(*candidate.writer, resolved);
+            for (const auto &wire : candidate.header.commit.wire().map_activations) {
+                auto activation = core::RecordFields::activation(wire);
+                if (!candidate.base || activation.owner.handle != candidate.unit->id ||
+                    activation.owner.change != change) {
+                    inconsistent();
+                }
+                const auto selected = candidate.base->version();
+                const auto &before = activation.before.layers();
+                const auto at_owner = std::ranges::find(before, activation.owner.handle,
+                                                        &core::LayerChange::handle);
+                if (!std::ranges::equal(std::ranges::subrange(at_owner, before.end()), selected.layers())) {
+                    inconsistent();
+                }
+                if (activation.scope == activation.owner.handle) {
+                    const auto final = candidate.base->prospective_publication(change, candidate.creations,
+                                                                                candidate.writes, candidate.stores);
+                    if (final.map_binding(activation.instance, activation.property) != std::optional(activation.binding)) {
+                        inconsistent();
+                    }
+                    const auto keys = final.keys(activation.instance, activation.property);
+                    if (keys.size() != activation.entries.size()) {
+                        inconsistent();
+                    }
+                    for (const auto &entry : activation.entries) {
+                        const auto slot = final.resolve_slot(activation.instance, activation.property, entry.key);
+                        if (!slot.value || !slot.placement || slot.placement->incarnation != entry.incarnation) {
+                            inconsistent();
+                        }
+                    }
+                }
+                resolved.activations.push_back(std::move(activation));
+            }
+            const auto map_schema_field = [](const auto &write) {
+                const auto &name = write.slot.property;
+                return name == "shape" || name == "value_type" || name == "target_concept" ||
+                       name == "property_type" || name == "properties" || name == "extends";
+            };
+            if (candidate.base && std::ranges::any_of(resolved.writes, [&](const auto &write) {
+                    return write.placement.has_value() || map_schema_field(write);
+                })) {
+                const auto final = candidate.base->prospective_publication(change, candidate.creations,
+                    candidate.writes, candidate.stores).with_activations(resolved.activations);
+                const bool check_activation = std::ranges::any_of(resolved.writes, [&](const auto &write) {
+                    if (!map_schema_field(write)) {
+                        return false;
+                    }
+                    const auto actual = final.concept_of(write.slot.instance);
+                    return actual == core::builtins::concept_id || actual == core::builtins::property_id;
+                });
+                if (check_activation) {
+                    for (const auto &[instance, property] : final.keyed_collections()) {
+                        if (!final.activation_binding(*candidate.base, instance, property) ||
+                            !final.needs_map_activation_rows(*candidate.base, instance, property)) {
+                            continue;
+                        }
+                        const auto owner = candidate.unit->id;
+                        if (std::ranges::none_of(resolved.activations, [&](const auto &activation) {
+                                return activation.scope == owner && activation.instance == instance &&
+                                       activation.property == property;
+                            })) {
+                            inconsistent();
+                        }
+                    }
+                }
+                for (const auto &write : resolved.writes) {
+                    if (write.value && write.placement) {
+                        const auto binding = final.collection_definition(write.slot.instance, write.slot.property);
+                        if (binding && binding->shape == "map") {
+                            (void)final.map_placement(write.slot);
+                        }
+                    }
+                }
+            }
+            Apply::apply(*candidate.writer, resolved, candidate.base ? &*candidate.base : nullptr, true);
             if (publication->attempt) {
                 Layout::publication(*candidate.writer, *publication->attempt, publication->prior);
             }

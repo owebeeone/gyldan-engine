@@ -482,7 +482,7 @@ inline std::vector<MigrationReadEvidence> decode_evidence(json::Value item) {
         const bool record_read = row.kind == "schema" || row.kind == "existence";
         if (row.handle != row.version.layers().front().handle ||
             (row.side != "source" && row.side != "target") ||
-            (!record_read && row.kind != "slot" && row.kind != "keys") ||
+            (!record_read && row.kind != "slot" && row.kind != "keys" && row.kind != "ordered_keys") ||
             (record_read && (!row.property.empty() || row.definition)) ||
             (!record_read && row.property.empty()) || (row.kind != "slot" && !row.key.is_none())) {
             invalid();
@@ -1206,6 +1206,58 @@ inline core::MigrationDigest patch_digest(Uuid record,
                    encoding::quoted(item.output_owner.text())}));
     }
     return encoding::digest(array(rows));
+}
+
+inline std::string encode_map_position(const core::MapPlacement &position) {
+    return encoding::detail::array({encoding::quoted("durable"), encoding::quoted(position.token.origin.text()),
+        encoding::quoted(std::to_string(position.token.rank))});
+}
+
+inline core::MigrationDigest empty_ordered_patch_digest() {
+    return encoding::digest(encoding::detail::array({
+        encoding::quoted("gyldan.migration.ordered_patch.v1"), "[]", "[]"}));
+}
+
+template <class View>
+core::MigrationDigest ordered_patch_digest(const View &view, core::MigrationRecordPatch patch) {
+    using encoding::detail::array;
+    std::ranges::sort(patch.slots, {}, [](const auto &item) {
+        return std::tie(item.slot.instance, item.definition, item.slot.property, item.slot.key,
+                        item.output_owner);
+    });
+    std::vector<std::string> rows, witnesses;
+    for (const auto &effect : patch.slots) {
+        const auto &slot = effect.slot;
+        const auto raw = view.resolve_slot(slot.instance, slot.property, slot.key);
+        const auto binding = view.collection_definition(slot.instance, slot.property);
+        const auto position = !slot.key.is_none() && raw.value && binding &&
+                              binding->shape == "map" && binding->definition == effect.definition
+            ? std::optional(view.map_placement(slot)) : std::nullopt;
+        rows.push_back(array({encoding::quoted(slot.instance.text()), encoding::quoted(effect.definition.text()),
+            encoding::quoted(slot.property), encoding::key(slot.key), raw.value ? encoding::value(*raw.value) : "null",
+            encoding::quoted(effect.output_owner.text()), position ? encode_map_position(*position) : "null",
+            position && position->recipe ? encoding::quoted(encoding::hex(*position->recipe)) : "null"}));
+    }
+    for (const auto &[definition, name] : patch.map_outputs) {
+        const auto binding = view.collection_definition(patch.record, name);
+        std::string traversal = "null";
+        if (binding && binding->shape == "map" && binding->definition == definition) {
+            std::vector<std::string> entries;
+            for (const auto &key : view.ordered_map_keys(patch.record, name)) {
+                const auto raw = view.resolve_slot(patch.record, name, key);
+                if (!raw.layer) {
+                    invalid();
+                }
+                entries.push_back(array({encoding::key(key),
+                    array({encoding::quoted("layer"), encoding::quoted(raw.layer->text())}),
+                    encode_map_position(view.map_placement({patch.record, name, key}))}));
+            }
+            traversal = array(entries);
+        }
+        witnesses.push_back(array({encoding::quoted(patch.record.text()), encoding::quoted(definition.text()),
+                                   encoding::quoted(name), std::move(traversal)}));
+    }
+    return encoding::digest(array({encoding::quoted("gyldan.migration.ordered_patch.v1"), array(rows), array(witnesses)}));
 }
 
 namespace metadata_detail {
