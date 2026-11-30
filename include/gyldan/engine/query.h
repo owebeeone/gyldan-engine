@@ -3,6 +3,7 @@
 #pragma once
 
 #include <algorithm>
+#include <compare>
 #include <map>
 #include <memory>
 #include <optional>
@@ -10,6 +11,7 @@
 #include <string>
 #include <string_view>
 #include <utility>
+#include <variant>
 #include <vector>
 #include <gyldan/base/error.h>
 #include <gyldan/core/condition.h>
@@ -32,9 +34,16 @@ inline std::optional<OrderFamily> order_family(core::PropertyType type) {
     }
 }
 
+struct OrderType {
+    OrderFamily family;
+    bool list;
+
+    bool operator==(const OrderType &) const = default;
+};
+
 struct OrderField {
     core::SortTerm term;
-    OrderFamily family;
+    OrderType type;
 };
 
 template <class Reader>
@@ -43,14 +52,24 @@ std::vector<OrderField> validate_order(const Reader &reader, core::Uuid concept_
     const auto invalid = [] { return core::ValueError(core::ValueFault::invalid_query_order); };
     const auto field = [&](core::Uuid owner, const core::SortTerm &term) {
         const auto definition = schema::property_definition(reader, owner, term.property);
-        if (!definition || (definition->shape && *definition->shape != "scalar")) {
+        if (!definition ||
+            (definition->shape && *definition->shape != "scalar" && *definition->shape != "list")) {
             throw invalid();
         }
-        const auto family = order_family(definition->type);
+        const bool list = definition->shape == "list";
+        auto type = definition->type;
+        if (list) {
+            try {
+                type = schema::entry_type(*definition);
+            } catch (const core::ValueError &) {
+                throw invalid();
+            }
+        }
+        const auto family = order_family(type);
         if (!family) {
             throw invalid();
         }
-        return *family;
+        return OrderType{*family, list};
     };
     std::vector<OrderField> fields;
     if (order.empty()) {
@@ -65,8 +84,8 @@ std::vector<OrderField> validate_order(const Reader &reader, core::Uuid concept_
              term.missing != core::MissingPlacement::last)) {
             throw invalid();
         }
-        const auto family = field(concept_id, term);
-        fields.push_back({std::move(term), family});
+        const auto type = field(concept_id, term);
+        fields.push_back({std::move(term), type});
     }
     for (const auto derived_concept : reader.instances_of(core::builtins::concept_id)) {
         if (derived_concept == concept_id ||
@@ -75,7 +94,7 @@ std::vector<OrderField> validate_order(const Reader &reader, core::Uuid concept_
             continue;
         }
         for (const auto &item : fields) {
-            if (field(derived_concept, item.term) != item.family) {
+            if (field(derived_concept, item.term) != item.type) {
                 throw invalid();
             }
         }
@@ -321,10 +340,61 @@ template <class Context> class Provider final : public core::CursorProvider {
                 candidate.migration_aware};
     }
 
+    using OrderValues = std::vector<core::Value>;
+    using OrderValue = std::variant<std::monostate, core::Value, OrderValues>;
+
     struct Ranked {
         Candidate candidate;
-        std::vector<std::optional<core::Value>> values;
+        std::vector<OrderValue> values;
     };
+
+    OrderValue order_value(core::Uuid instance, const OrderField &field) const {
+        const auto &reader = context_->matching;
+        const auto &property = field.term.property;
+        const auto get = [&](const core::Key &key) {
+            auto value = reader.try_get(instance, property, key);
+            if (value && (value->is_null() || core::QueryBinding::is_nan(*value))) {
+                value.reset();
+            }
+            if (value && order_family(value->type()) != field.type.family) {
+                throw core::ValueError(core::ValueFault::invalid_query_order);
+            }
+            return value;
+        };
+        if (!field.type.list) {
+            auto value = get(core::Key::none());
+            return value ? OrderValue(std::move(*value)) : OrderValue{};
+        }
+        auto keys = reader.keys(instance, property);
+        if (keys.empty()) {
+            return {};
+        }
+        std::sort(keys.begin(), keys.end());
+        OrderValues values;
+        values.reserve(keys.size());
+        for (const auto &key : keys) {
+            if (key.kind() != core::KeyKind::integer ||
+                key.as_integer().sign() == bigint::Sign::negative) {
+                throw core::ValueError(core::ValueFault::invalid_query_order);
+            }
+            auto value = get(key);
+            if (!value) {
+                return {};
+            }
+            values.push_back(std::move(*value));
+        }
+        return OrderValue(std::move(values));
+    }
+
+    static std::partial_ordering compare_present(const OrderValue &left, const OrderValue &right) {
+        if (const auto *scalar = std::get_if<core::Value>(&left)) {
+            return core::QueryBinding::compare(*scalar, std::get<core::Value>(right));
+        }
+        const auto &a = std::get<OrderValues>(left);
+        const auto &b = std::get<OrderValues>(right);
+        return std::lexicographical_compare_three_way(a.begin(), a.end(), b.begin(), b.end(),
+                                                      core::QueryBinding::compare);
+    }
 
     void prepare_ordered() {
         std::vector<Ranked> ranked;
@@ -336,15 +406,7 @@ template <class Context> class Provider final : public core::CursorProvider {
             Ranked row{candidate, {}};
             row.values.reserve(order_.size());
             for (const auto &field : order_) {
-                auto value = context_->matching.try_get(candidate.instance, field.term.property,
-                                                        core::Key::none());
-                if (value && (value->is_null() || core::QueryBinding::is_nan(*value))) {
-                    value.reset();
-                }
-                if (value && order_family(value->type()) != field.family) {
-                    throw core::ValueError(core::ValueFault::invalid_query_order);
-                }
-                row.values.push_back(std::move(value));
+                row.values.push_back(order_value(candidate.instance, field));
             }
             ranked.push_back(std::move(row));
         }
@@ -353,13 +415,15 @@ template <class Context> class Provider final : public core::CursorProvider {
                 const auto &left = a.values[index];
                 const auto &right = b.values[index];
                 const auto &term = order_[index].term;
-                if (!left || !right) {
-                    if (left.has_value() != right.has_value()) {
-                        return left.has_value() != (term.missing == core::MissingPlacement::first);
+                const bool left_missing = std::holds_alternative<std::monostate>(left);
+                const bool right_missing = std::holds_alternative<std::monostate>(right);
+                if (left_missing || right_missing) {
+                    if (left_missing != right_missing) {
+                        return left_missing == (term.missing == core::MissingPlacement::first);
                     }
                     continue;
                 }
-                const auto compared = core::QueryBinding::compare(*left, *right);
+                const auto compared = compare_present(left, right);
                 if (compared != 0) {
                     return term.direction == core::SortDirection::ascending ? compared < 0
                                                                             : compared > 0;

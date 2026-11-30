@@ -1220,8 +1220,11 @@ Decisions that go with them, to be made then:
    pending creations, with nearest-layer UUID deduplication. Merged new
    identities append to the parent's local sequence in relative child order.
    No global creation counter or preserved absolute cross-unit position is
-   required. An explicit query order uses the captured scalar sort keys
-   and UUID tie-breaker in CORE-122 and CORE-146.
+   required. An explicit query order uses captured scalar or typed list keys
+   and a UUID tie-breaker. Lists of numbers, big integers, strings or booleans
+   compare in index order using the corresponding scalar comparison. A
+   shorter equal prefix sorts first in ascending order. A list with no
+   entries or a NaN entry uses the term's missing-value placement.
 4. **Resolved: Engine enforces reference targets** (ENG-55, CORE-89). Accept
    the target concept and all its transitive descendants; refuse unrelated
    concepts by value error. This check belongs to Engine, including merge
