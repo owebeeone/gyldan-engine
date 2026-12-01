@@ -92,15 +92,6 @@ inline bool permits_key(const PropertyDefinition &definition, const Key &key) {
     return key.is_none();
 }
 
-inline core::PropertyType entry_type(const PropertyDefinition &definition) {
-    if (definition.type != core::PropertyType::unknown || !definition.shape) {
-        return definition.type;
-    }
-    const auto &type =
-        *definition.shape == "list" ? definition.element_type : definition.value_type;
-    return type ? core::parse_type(*type) : definition.type;
-}
-
 inline bool derives_from(const Graph &graph, Uuid actual, Uuid target) {
     std::set<Uuid> seen;
     std::vector<Uuid> pending{actual};
@@ -129,7 +120,7 @@ void validate_value(const View &view, const Graph &graph, const PropertyDefiniti
     if (!permits_key(definition, key)) {
         throw core::ValueError(core::ValueFault::wrong_key_kind);
     }
-    const auto type = key.is_none() ? definition.type : entry_type(definition);
+    const auto type = key.is_none() ? definition.type : schema::entry_type(definition);
     if (type != core::PropertyType::unknown && value.type() != type) {
         throw core::ValueError(core::ValueFault::wrong_value_kind);
     }
@@ -168,13 +159,13 @@ void validate_definition(const View &view, const Graph &graph,
         (void)core::parse_type(*definition.value_type);
     }
     if (definition.shape && (*definition.shape == "list" || *definition.shape == "map") &&
-        entry_type(definition) == core::PropertyType::unknown) {
+        schema::entry_type(definition) == core::PropertyType::unknown) {
         invalid();
     }
     if (definition.target_concept &&
         (!descriptor(graph, *definition.target_concept) ||
          (definition.type != core::PropertyType::concept_instance &&
-          entry_type(definition) != core::PropertyType::concept_instance))) {
+          schema::entry_type(definition) != core::PropertyType::concept_instance))) {
         throw core::ValueError(core::ValueFault::wrong_reference_target);
     }
     if (definition.validator) {
