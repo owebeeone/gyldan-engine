@@ -16,6 +16,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <new>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -155,6 +156,70 @@ struct Limits {
     EntryLimit derived_sets = EntryLimit::standard_derived_sets();
 };
 
+struct OrderedMapLayer {
+    core::Uuid handle;
+    Lineage lineage;
+    core::ChangeNumber change;
+
+    friend auto operator<=>(const OrderedMapLayer &, const OrderedMapLayer &) = default;
+};
+
+struct OrderedMapAddress {
+    std::vector<OrderedMapLayer> layers;
+    core::Uuid instance;
+    std::string property;
+
+    friend auto operator<=>(const OrderedMapAddress &, const OrderedMapAddress &) = default;
+};
+
+// One result accounts for its keys and an entry even when the map is empty.
+// An exact capture never changes, so eviction is only a space policy.
+class OrderedMapCache {
+  public:
+    using Keys = std::vector<core::Key>;
+
+    std::shared_ptr<const Keys> find(const OrderedMapAddress &address) {
+        const std::lock_guard guard(mutex_);
+        const auto found = entries_.find(address);
+        return found == entries_.end() ? nullptr : found->second;
+    }
+
+    void keep(OrderedMapAddress address, const Keys &keys, const Limits &limits,
+              const std::atomic<bool> &enabled) {
+        const auto weight = keys.size() + 1;
+        if (limits.values.below(weight) || limits.derived_sets.below(1)) {
+            return;
+        }
+        try {
+            auto result = std::make_shared<const Keys>(keys);
+            const std::lock_guard guard(mutex_);
+            if (!enabled.load(std::memory_order_acquire) || entries_.contains(address)) {
+                return;
+            }
+            if (limits.values.below(kept_ + weight) ||
+                limits.derived_sets.below(entries_.size() + 1)) {
+                entries_.clear();
+                kept_ = 0;
+            }
+            entries_.emplace(std::move(address), std::move(result));
+            kept_ += weight;
+        } catch (const std::bad_alloc &) {
+            // The caller already has the complete result.
+        }
+    }
+
+    void clear() {
+        const std::lock_guard guard(mutex_);
+        entries_.clear();
+        kept_ = 0;
+    }
+
+  private:
+    std::mutex mutex_;
+    std::map<OrderedMapAddress, std::shared_ptr<const Keys>> entries_;
+    std::size_t kept_ = 0;
+};
+
 // Why a layer read its storage directly.
 enum class Bypass {
     switched_off,
@@ -173,6 +238,7 @@ struct Statistics {
     EventCount history_fetches = EventCount::none();
     EventCount derived_hits = EventCount::none();
     EventCount derived_computed = EventCount::none();
+    EventCount ordered_map_hits = EventCount::none();
     EventCount bypass_switched_off = EventCount::none();
     EventCount bypass_no_stamp = EventCount::none();
     EventCount bypass_older_stamp = EventCount::none();
@@ -243,7 +309,7 @@ using HistorySource = std::function<HistoryFetch(const core::Uuid &handle, core:
 namespace detail {
 struct Counters {
     Tally hits, fetches, absorbed_changes, restarts, value_drops, history_fetches, derived_hits,
-        derived_computed, bypass_switched_off, bypass_no_stamp, bypass_older_stamp,
+        derived_computed, ordered_map_hits, bypass_switched_off, bypass_no_stamp, bypass_older_stamp,
         bypass_below_range, bypass_catching_up;
 
     void bypass(Bypass reason) noexcept {
@@ -276,6 +342,7 @@ struct Shared {
     ChangeGap gap_limit = ChangeGap::standard();
     Limits limits;
     DerivedStore<RestartGeneration> derived;
+    OrderedMapCache ordered_maps;
 
     bool is_on() const noexcept {
         return on.load(std::memory_order_acquire);
@@ -796,6 +863,7 @@ class ReadIndex {
         shared_->on.store(chosen == Switch::on, std::memory_order_release);
         if (chosen == Switch::off) {
             shared_->derived.clear();
+            shared_->ordered_maps.clear();
             const std::lock_guard lock(registry_);
             for (auto &record : records_) {
                 if (record.second.index) {
@@ -830,6 +898,7 @@ class ReadIndex {
         result.history_fetches = counters.history_fetches.count();
         result.derived_hits = counters.derived_hits.count();
         result.derived_computed = counters.derived_computed.count();
+        result.ordered_map_hits = counters.ordered_map_hits.count();
         result.bypass_switched_off = counters.bypass_switched_off.count();
         result.bypass_no_stamp = counters.bypass_no_stamp.count();
         result.bypass_older_stamp = counters.bypass_older_stamp.count();

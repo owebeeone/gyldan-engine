@@ -30,7 +30,7 @@ if(GYLDAN_ENGINE_READ_INDEX)
     # one is slow in a checked debug build. They run as separate tests so that they share
     # the available cores.
     foreach(case ordinary bootstrap children schema retained transactions served owners
-            concurrent)
+            concurrent ordered)
         add_test(NAME engine.read_index.${case} COMMAND gyldan_engine_read_index_test ${case})
     endforeach()
 endif()

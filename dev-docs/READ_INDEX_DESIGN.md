@@ -512,6 +512,17 @@ storage study's decision D1, below.
   and a test or benchmark may switch one database's index off and on.
   Switching it off drops every layer's entries and every derived set.
 
+### Ordered map reads
+
+Ordered map keys are cached per database for exact committed captures. The
+cache keys include the ordered layer identities, their lineages and change
+numbers, and the collection address. Pending, projected, and unstamped views
+resolve directly. Each cache entry counts the result keys and one entry for the
+collection itself. The cache uses the value and derived-set count limits and
+clears its entries when either limit is reached or the index is switched off.
+On a miss, a collection read shares its scope and activation lookups across
+keys while checking each key's winning incarnation.
+
 ## Assemblies and processes
 
 The index sits in Engine, so it serves the Memory and Shared assemblies and

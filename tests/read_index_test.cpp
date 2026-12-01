@@ -243,6 +243,78 @@ void rewrite_and_remove(World &world) {
     root.commit();
 }
 
+void ordered_maps_follow_the_full_capture() {
+    Pair pair;
+    pair.apply(populate);
+    const auto first = Key::index(core::NumericCodec::position(2));
+    const auto second = Key::index(core::NumericCodec::position(8));
+    const std::vector initial{first, second};
+    const std::vector moved{second, first};
+    const auto check = [&](const std::string &view, const std::vector<Key> &expected) {
+        pair.apply([&](World &world) {
+            require(world.at(view).ordered_map_keys(world.id("a"), "tags") == expected,
+                    "wrong ordered map keys in " + view);
+        });
+    };
+
+    pair.apply([&](World &world) {
+        auto &root = world.at("root");
+        root.start_transaction();
+        root.set(world.id("tags"), "shape", Key::none(), Value::string("list"));
+        root.set(world.id("a"), "tags", second, integer(8));
+        root.set(world.id("a"), "tags", first, integer(2));
+        root.commit();
+        root.start_transaction();
+        root.set(world.id("tags"), "shape", Key::none(), Value::string("map"));
+    });
+    check("root", initial);
+    check("root", initial);
+    require(pair.indexed.database.read_index().statistics().ordered_map_hits.is_none(),
+            "pending list activation used the committed cache");
+
+    pair.apply([](World &world) {
+        auto &root = world.at("root");
+        root.commit();
+        world.handles.emplace("overlay", root.create_handle(core::HandleMode::overlay));
+        auto &overlay = world.at("overlay");
+        world.handles.emplace("fixed", overlay.at(overlay.version()));
+    });
+    check("overlay", initial);
+    const auto before = pair.indexed.database.read_index().statistics().ordered_map_hits;
+    check("overlay", initial);
+    require(pair.indexed.database.read_index().statistics().ordered_map_hits > before,
+            "a repeated committed read missed the ordered map cache");
+
+    const auto own = current(pair.indexed.at("overlay"));
+    pair.apply([&](World &world) {
+        auto &root = world.at("root");
+        root.start_transaction();
+        root.move_map_entry(world.id("a"), "tags", first, integer(2));
+        root.commit();
+    });
+    require(own == current(pair.indexed.at("overlay")), "parent update advanced the overlay");
+    check("overlay", moved);
+    check("fixed", initial);
+
+    pair.apply([&](World &world) {
+        auto &overlay = world.at("overlay");
+        overlay.start_transaction();
+        overlay.move_map_entry(world.id("a"), "tags", second, integer(8));
+    });
+    check("overlay", initial);
+    pair.apply([](World &world) { world.at("overlay").rollback(); });
+    check("overlay", moved);
+    require(pair.direct.database.read_index().statistics().ordered_map_hits.is_none(),
+            "the direct world used the ordered map cache");
+
+    auto &index = pair.indexed.database.read_index();
+    index.set(Switch::off);
+    index.set(Switch::on);
+    const auto hits = index.statistics().ordered_map_hits;
+    check("overlay", moved);
+    require(index.statistics().ordered_map_hits == hits, "a dropped result was served");
+}
+
 void ordinary_commits_and_older_versions() {
     Pair pair;
     pair.agree_everywhere("fresh database");
@@ -679,6 +751,7 @@ int main(int count, char **arguments) {
         {"an ordinary view is served", an_ordinary_view_is_served},
         {"owners over one storage agree", owners_over_one_storage_agree},
         {"concurrent readers and a writer", concurrent_readers_and_a_writer},
+        {"ordered maps follow the full capture", ordered_maps_follow_the_full_capture},
     };
     bool ran = false;
     for (const auto &[name, run] : cases) {

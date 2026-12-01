@@ -762,10 +762,12 @@ template <class Storage> class ModelView {
                a.type == b.type && a.value_type == b.value_type && a.target_concept == b.target_concept;
     }
 
+    struct PlacementRead;
+
     std::optional<core::MapPlacement> retained_raw_before_activation(const core::PropertyRef &slot,
         const core::PlacementToken &incarnation, const core::PropertyDefinition &full,
-        std::size_t lower_index, const core::MapActivation &activation) const {
-        const auto binding = map_binding(slot.instance, slot.property);
+        std::size_t lower_index, const core::MapActivation &activation, PlacementRead *read) const {
+        const auto binding = placement_binding(slot, read);
         if (!binding || *binding == activation.binding) {
             return std::nullopt;
         }
@@ -845,56 +847,150 @@ template <class Storage> class ModelView {
         core::Version before;
     };
 
+    struct ScopedActivation {
+        core::MapBinding binding;
+        std::optional<core::ChangeNumber> takeover;
+        const core::MapActivation *staged = nullptr;
+        std::optional<core::MapActivation> latest{};
+        std::vector<ActivationPredecessor> predecessors{};
+        std::map<core::Key, std::size_t> rows{};
+
+        const core::MapActivation *header() const {
+            return staged ? staged : latest ? &*latest : nullptr;
+        }
+    };
+
+    // Local to one collection in one capture. Historic predecessor views
+    // resolve independently because their visible placements can differ.
+    struct PlacementRead {
+        struct Scope {
+            std::unique_ptr<ModelView> view;
+            std::optional<std::optional<core::PropertyDefinition>> definition;
+            std::optional<ScopedActivation> activation;
+            std::optional<bool> has_activation;
+        };
+        std::vector<Scope> scopes;
+        std::optional<std::optional<core::MapBinding>> binding;
+
+        explicit PlacementRead(std::size_t layers) : scopes(layers) {}
+    };
+
+    const ModelView &placement_scope(std::size_t index, PlacementRead *read,
+                                     std::optional<ModelView> &local) const {
+        if (!read) {
+            return local.emplace(scope_view(index));
+        }
+        auto &view = read->scopes[index].view;
+        if (!view) {
+            view = std::make_unique<ModelView>(scope_view(index));
+        }
+        return *view;
+    }
+
+    const std::optional<core::PropertyDefinition> &placement_definition(
+        const ModelView &scope, std::size_t index, const core::PropertyRef &slot,
+        PlacementRead *read, std::optional<std::optional<core::PropertyDefinition>> &local) const {
+        auto &definition = read ? read->scopes[index].definition : local;
+        if (!definition) {
+            definition.emplace(scope.collection_definition(slot.instance, slot.property));
+        }
+        return *definition;
+    }
+
+    std::optional<core::MapBinding> placement_binding(const core::PropertyRef &slot,
+                                                       PlacementRead *read) const {
+        if (!read) {
+            return map_binding(slot.instance, slot.property);
+        }
+        if (!read->binding) {
+            read->binding.emplace(map_binding(slot.instance, slot.property));
+        }
+        return *read->binding;
+    }
+
+    ScopedActivation select_map_activation(const core::PropertyRef &slot,
+        const core::PropertyDefinition &definition, std::span<const core::MapActivation> planned,
+        bool index_rows) const {
+        std::optional<core::ChangeNumber> takeover;
+        auto binding = concept_map_binding(concept_of(slot.instance), definition, &takeover);
+        ScopedActivation selected{std::move(binding), takeover};
+        const auto staged = std::ranges::find_if(planned, [&](const auto &entry) {
+            return entry.scope == layers_.front().handle && entry.instance == slot.instance &&
+                   entry.property == slot.property && entry.binding == selected.binding;
+        });
+        if (staged != planned.end()) {
+            selected.staged = &*staged;
+        } else {
+            for (const auto &layer : layers_) {
+                auto candidate = activation_for_capture(layer, slot, selected.binding,
+                                                        selected.predecessors);
+                if (!candidate || selected.binding != candidate->binding) {
+                    continue;
+                }
+                if (!selected.latest || covers(*candidate, *selected.latest)) {
+                    selected.latest = std::move(candidate);
+                } else if (!covers(*selected.latest, *candidate)) {
+                    throw base::Damaged(base::Damage::inconsistent, "incomparable map activations");
+                }
+            }
+        }
+        if (const auto *header = selected.header(); index_rows && header) {
+            for (std::size_t row = 0; row < header->entries.size(); ++row) {
+                selected.rows.try_emplace(header->entries[row].key, row);
+            }
+        }
+        return selected;
+    }
+
     std::optional<core::MapPlacement> recorded_map_placement(const core::PropertyRef &slot,
         const core::PlacementToken &incarnation, const core::PropertyDefinition &full,
-        std::span<const core::MapActivation> planned = {}) const {
+        std::span<const core::MapActivation> planned = {}, PlacementRead *read = nullptr) const {
         std::vector<ActivationPredecessor> predecessors;
         for (std::size_t index = 0; index < layers_.size(); ++index) {
-            const auto scope = scope_view(index);
+            std::optional<ModelView> local_scope;
+            const auto &scope = placement_scope(index, read, local_scope);
             const auto local = scope.resolve_slot(slot.instance, slot.property, slot.key);
             if (!local.placement || local.placement->incarnation != incarnation) {
                 continue;
             }
-            const auto definition = scope.collection_definition(slot.instance, slot.property);
+            std::optional<std::optional<core::PropertyDefinition>> local_definition;
+            const auto &definition = placement_definition(scope, index, slot, read, local_definition);
             if (definition && same_map_definition(*definition, full)) {
-                std::optional<core::MapActivation> latest;
-                std::optional<core::ChangeNumber> takeover;
-                const auto binding = scope.concept_map_binding(scope.concept_of(slot.instance), *definition,
-                                                               &takeover);
-                const auto scoped = scope.layers_.front().handle;
-                const auto staged = std::ranges::find_if(planned, [&](const auto &entry) {
-                    return entry.scope == scoped && entry.instance == slot.instance &&
-                           entry.property == slot.property && entry.binding == binding;
-                });
-                if (staged == planned.end()) {
-                    for (const auto &layer : scope.layers_) {
-                        auto candidate = scope.activation_for_capture(layer, slot, binding, predecessors);
-                        if (!candidate || binding != candidate->binding) {
-                            continue;
+                std::optional<ScopedActivation> local_activation;
+                auto &selected = read ? read->scopes[index].activation : local_activation;
+                if (!selected) {
+                    selected.emplace(scope.select_map_activation(slot, *definition, planned, read != nullptr));
+                }
+                predecessors.insert(predecessors.end(), selected->predecessors.begin(),
+                                    selected->predecessors.end());
+                const auto &binding = selected->binding;
+                if (const auto *header = selected->header()) {
+                    const core::MapActivationEntry *row = nullptr;
+                    if (read) {
+                        const auto found = selected->rows.find(slot.key);
+                        if (found != selected->rows.end()) {
+                            row = &header->entries[found->second];
                         }
-                        if (!latest || covers(*candidate, *latest)) {
-                            latest = std::move(candidate);
-                        } else if (!covers(*latest, *candidate)) {
-                            throw base::Damaged(base::Damage::inconsistent, "incomparable map activations");
+                    } else {
+                        const auto found = std::ranges::find(header->entries, slot.key,
+                                                             &core::MapActivationEntry::key);
+                        if (found != header->entries.end()) {
+                            row = &*found;
                         }
                     }
-                }
-                const auto *header = staged != planned.end() ? &*staged : latest ? &*latest : nullptr;
-                if (header) {
-                    const auto row = std::ranges::find(header->entries, slot.key, &core::MapActivationEntry::key);
-                    if (row != header->entries.end() && row->incarnation == incarnation) {
+                    if (row && row->incarnation == incarnation) {
                         // Compare with the planned lower position before applying
                         // any historical fallback in the continuing upper view.
-                        if (index != 0 && staged == planned.end()) {
+                        if (index != 0 && !selected->staged) {
                             if (const auto established = retained_raw_before_activation(
-                                    slot, incarnation, full, index, *latest)) {
+                                    slot, incarnation, full, index, *header, read)) {
                                 return established;
                             }
                         }
                         return row->placement;
                     }
                 }
-                if (takeover) {
+                if (selected->takeover) {
                     // The ordinary lower scope still owns this exact binding
                     // while its proof is unchanged. Consult history only when
                     // current ancestry can no longer supply that occurrence.
@@ -908,7 +1004,7 @@ template <class Storage> class ModelView {
                             continue;
                         }
                     }
-                    if (const auto predecessor = scope.binding_predecessor(*takeover)) {
+                    if (const auto predecessor = scope.binding_predecessor(*selected->takeover)) {
                         const auto old = predecessor->collection_definition(slot.instance, slot.property);
                         if (old && same_map_definition(*old, *definition) &&
                             predecessor->map_binding(slot.instance, slot.property) == std::optional(binding)) {
@@ -921,7 +1017,7 @@ template <class Storage> class ModelView {
             }
         }
         if (!predecessors.empty()) {
-            const auto binding = map_binding(slot.instance, slot.property);
+            const auto binding = placement_binding(slot, read);
             for (const auto &point : predecessors) {
                 if (const auto before = activation_predecessor(point)) {
                     const auto old = before->collection_definition(slot.instance, slot.property);
@@ -1011,18 +1107,27 @@ template <class Storage> class ModelView {
     }
 
     std::optional<core::MapPlacement> retained_lower_activation(const core::PropertyRef &slot,
-        const core::PlacementToken &incarnation, const core::PropertyDefinition &full) const {
-        const auto binding = map_binding(slot.instance, slot.property);
+        const core::PlacementToken &incarnation, const core::PropertyDefinition &full,
+        PlacementRead *read) const {
+        const auto binding = placement_binding(slot, read);
         for (std::size_t index = 1; index < layers_.size(); ++index) {
-            const auto scope = scope_view(index);
-            const auto lower = scope.collection_definition(slot.instance, slot.property);
+            std::optional<ModelView> local_scope;
+            const auto &scope = placement_scope(index, read, local_scope);
+            std::optional<std::optional<core::PropertyDefinition>> local_definition;
+            const auto &lower = placement_definition(scope, index, slot, read, local_definition);
             const auto raw = scope.resolve_slot(slot.instance, slot.property, slot.key).placement;
-            if ((lower && same_map_definition(*lower, full)) || !raw ||
-                raw->incarnation != incarnation ||
-                !std::ranges::any_of(scope.layers_, [&](const auto &layer) {
+            if ((lower && same_map_definition(*lower, full)) || !raw || raw->incarnation != incarnation) {
+                continue;
+            }
+            std::optional<bool> local_presence;
+            auto &has_activation = read ? read->scopes[index].has_activation : local_presence;
+            if (!has_activation) {
+                has_activation = std::ranges::any_of(scope.layers_, [&](const auto &layer) {
                     return Layout::activation(layer.storage, scope.layers_.front().handle,
                                               slot.instance, slot.property).has_value();
-                })) {
+                });
+            }
+            if (!*has_activation) {
                 continue;
             }
             const auto &head = scope.layers_.front();
@@ -1133,11 +1238,18 @@ template <class Storage> class ModelView {
         if (!full || full->shape != "map") {
             throw core::ValueError(core::ValueFault::wrong_value_kind);
         }
-        if (const auto recorded = recorded_map_placement(slot, raw.placement->incarnation, *full, planned)) {
+        return resolved_map_placement(slot, raw, *full, planned, nullptr);
+    }
+
+    std::optional<core::MapPlacement> resolved_map_placement(const core::PropertyRef &slot,
+        const ResolvedSlot &raw, const core::PropertyDefinition &full,
+        std::span<const core::MapActivation> planned, PlacementRead *read) const {
+        if (const auto recorded = recorded_map_placement(slot, raw.placement->incarnation, full,
+                                                         planned, read)) {
             return recorded;
         }
         if (!pending_ && layers_.size() > 1) {
-            if (const auto retained = retained_lower_activation(slot, raw.placement->incarnation, *full)) {
+            if (const auto retained = retained_lower_activation(slot, raw.placement->incarnation, full, read)) {
                 return retained;
             }
         }
@@ -1145,12 +1257,15 @@ template <class Storage> class ModelView {
             return *raw.placement->authored;
         }
         const auto owner = std::ranges::find(layers_, *raw.layer, &Layer::handle);
-        const auto author = scope_view(static_cast<std::size_t>(owner - layers_.begin()));
-        const auto authored_binding = author.collection_definition(slot.instance, slot.property);
+        const auto index = static_cast<std::size_t>(owner - layers_.begin());
+        std::optional<ModelView> local_scope;
+        const auto &author = placement_scope(index, read, local_scope);
+        std::optional<std::optional<core::PropertyDefinition>> local_definition;
+        const auto &authored_binding = placement_definition(author, index, slot, read, local_definition);
         if (!authored_binding || authored_binding->shape != "map") {
             return core::MapPlacement{raw.placement->incarnation, {}};
         }
-        if (owner != layers_.begin() && !same_map_definition(*authored_binding, *full) &&
+        if (owner != layers_.begin() && !same_map_definition(*authored_binding, full) &&
             author.authored_as_non_map(slot, raw.placement->incarnation)) {
             return core::MapPlacement{raw.placement->incarnation, {}};
         }
@@ -1168,6 +1283,12 @@ template <class Storage> class ModelView {
     std::vector<core::MapActivationEntry> initialize_map(const ModelView &before, core::Uuid instance,
                                                         std::string_view property, core::Uuid owner,
                                                         std::uint64_t &rank) const {
+        return initialize_map(before, instance, property, owner, rank, keys(instance, property));
+    }
+
+    std::vector<core::MapActivationEntry> initialize_map(const ModelView &before, core::Uuid instance,
+        std::string_view property, core::Uuid owner, std::uint64_t &rank,
+        std::span<const core::Key> visible) const {
         const auto address = [&](const auto &key) {
             return core::PropertyRef{instance, std::string(property), key};
         };
@@ -1179,7 +1300,8 @@ template <class Storage> class ModelView {
         };
         std::vector<Member> members;
         const auto previous = before.collection_definition(instance, property);
-        for (const auto &key : keys(instance, property)) {
+        members.reserve(visible.size());
+        for (const auto &key : visible) {
             const auto now = resolve_slot(instance, property, key).placement;
             if (!now) {
                 throw base::Damaged(base::Damage::inconsistent, "no incarnation at activation");
@@ -1236,19 +1358,28 @@ template <class Storage> class ModelView {
         if (pending_activations_) {
             return persisted_map_placement(slot, *pending_activations_);
         }
-        if (pending_) {
-            const auto before = committed();
-            if (activation_binding(before, slot.instance, slot.property)) {
-                std::uint64_t rank{};
-                const auto rows = initialize_map(before, slot.instance, slot.property,
-                                                 layers_[pending_position_].handle, rank);
-                const auto found = std::ranges::find(rows, slot.key, &core::MapActivationEntry::key);
-                if (found != rows.end()) {
-                    return found->placement;
-                }
+        if (const auto rows = pending_map_order(slot.instance, slot.property)) {
+            const auto found = std::ranges::find(*rows, slot.key, &core::MapActivationEntry::key);
+            if (found != rows->end()) {
+                return found->placement;
             }
         }
         return persisted_map_placement(slot);
+    }
+
+    std::optional<std::vector<core::MapActivationEntry>>
+    pending_map_order(core::Uuid instance, std::string_view property,
+                      std::optional<std::span<const core::Key>> visible = std::nullopt) const {
+        if (pending_ && !pending_activations_) {
+            const auto before = committed();
+            if (activation_binding(before, instance, property)) {
+                std::uint64_t rank{};
+                const auto owner = layers_[pending_position_].handle;
+                return visible ? initialize_map(before, instance, property, owner, rank, *visible)
+                               : initialize_map(before, instance, property, owner, rank);
+            }
+        }
+        return std::nullopt;
     }
 
     std::optional<core::MapPlacement> inherited_map_fallback(const core::PropertyRef &slot,
@@ -1266,26 +1397,73 @@ template <class Storage> class ModelView {
     }
 
     std::vector<core::Key> ordered_map_keys(core::Uuid instance, std::string_view property) const {
+        const auto compute = [&] { return compute_ordered_map_keys(instance, property); };
+        if (pending_ || pending_activations_ || staged_schema_ || !counters_ || !counters_->is_on()) {
+            return compute();
+        }
+        read_index::OrderedMapAddress address{{}, instance, std::string(property)};
+        address.layers.reserve(layers_.size());
+        for (const auto &layer : layers_) {
+            if (!layer.stamp.index_for(layer.handle, layer.change) || layer.stamp.shared() != counters_) {
+                return compute();
+            }
+            address.layers.push_back({layer.handle, layer.stamp.lineage(), layer.change});
+        }
+        if (auto kept = counters_->ordered_maps.find(address)) {
+            counters_->counters.ordered_map_hits.add();
+            return *kept;
+        }
+        auto result = compute();
+        if (counters_->is_on()) {
+            counters_->ordered_maps.keep(std::move(address), result, counters_->limits, counters_->on);
+        }
+        return result;
+    }
+
+    std::vector<core::Key> compute_ordered_map_keys(core::Uuid instance, std::string_view property) const {
         const auto definition = schema::property_definition(*this, concept_of(instance), property);
         if (!definition || definition->shape != "map") {
             throw core::ValueError(core::ValueFault::wrong_value_kind);
         }
+        auto visible = keys(instance, property);
+        if (visible.empty()) {
+            return visible;
+        }
+        if (auto rows = pending_map_order(instance, property, std::span<const core::Key>(visible))) {
+            // initialize_map emits every visible key in strictly increasing token order.
+            visible.clear();
+            for (auto &row : *rows) {
+                visible.push_back(std::move(row.key));
+            }
+            return visible;
+        }
+        const auto planned = pending_activations_ ? std::span<const core::MapActivation>(*pending_activations_)
+                                                   : std::span<const core::MapActivation>{};
+        PlacementRead read(layers_.size());
         std::vector<std::pair<core::PlacementToken, core::Key>> placed;
         std::set<core::PlacementToken> tokens;
-        for (const auto &key : keys(instance, property)) {
-            const auto position = map_placement({instance, std::string(property), key}).token;
-            if (!tokens.insert(position).second) {
+        placed.reserve(visible.size());
+        for (auto &key : visible) {
+            const core::PropertyRef slot{instance, std::string(property), key};
+            const auto raw = resolve_slot(instance, property, key);
+            if (!raw.value || !raw.placement) {
+                throw base::Damaged(base::Damage::inconsistent, "missing keyed placement");
+            }
+            const auto position = resolved_map_placement(slot, raw, *definition, planned, &read);
+            if (!position) {
+                throw base::Damaged(base::Damage::inconsistent, "missing map placement");
+            }
+            if (!tokens.insert(position->token).second) {
                 throw base::Damaged(base::Damage::inconsistent, "duplicate map placement");
             }
-            placed.emplace_back(position, key);
+            placed.emplace_back(position->token, std::move(key));
         }
         std::ranges::sort(placed, {}, &decltype(placed)::value_type::first);
-        std::vector<core::Key> result;
-        result.reserve(placed.size());
+        visible.clear();
         for (auto &row : placed) {
-            result.push_back(std::move(row.second));
+            visible.push_back(std::move(row.second));
         }
-        return result;
+        return visible;
     }
 
     std::vector<core::Uuid> own_creations() const {
