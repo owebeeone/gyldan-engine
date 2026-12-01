@@ -9,6 +9,7 @@
 #include <map>
 #include <optional>
 #include <utility>
+#include <variant>
 #include <vector>
 #include <gyldan/core/numbers.h>
 
@@ -35,8 +36,13 @@ class Segment {
 
 enum class Touch { recorded, already_recorded };
 
-template <class Value> class VersionedEntry {
+template <class Value, class Ticket = std::monostate> class VersionedEntry {
   public:
+    struct Kept {
+        Value value;
+        Ticket ticket;
+    };
+
     // Records that `change` rewrote this entry. Changes arrive in ascending
     // order, because a layer absorbs its history in order.
     Touch touch(core::ChangeNumber change) {
@@ -55,13 +61,22 @@ template <class Value> class VersionedEntry {
 
     const Value *find(Segment segment) const {
         const auto found = values_.find(segment);
+        return found == values_.end() ? nullptr : &found->second.value;
+    }
+
+    Kept *find_kept(Segment segment) {
+        const auto found = values_.find(segment);
         return found == values_.end() ? nullptr : &found->second;
     }
 
     // Keeps the value read for `segment`. The first value kept for a segment
     // stays: every reader of one segment reads the same stored state.
     const Value &keep(Segment segment, Value value) {
-        return values_.try_emplace(segment, std::move(value)).first->second;
+        return keep_entry(segment, std::move(value), Ticket{}).value;
+    }
+
+    Kept &keep_entry(Segment segment, Value value, Ticket ticket) {
+        return values_.try_emplace(segment, std::move(value), std::move(ticket)).first->second;
     }
 
     bool holds_values() const noexcept {
@@ -72,12 +87,16 @@ template <class Value> class VersionedEntry {
         return !touches_.empty();
     }
 
-    void drop_values() noexcept {
-        values_.clear();
+    bool empty() const noexcept {
+        return !has_touches() && !holds_values();
+    }
+
+    void forget(Segment segment) {
+        values_.erase(segment);
     }
 
   private:
     std::vector<core::ChangeNumber> touches_;
-    std::map<Segment, Value> values_;
+    std::map<Segment, Kept> values_;
 };
 } // namespace gyldan::engine::read_index

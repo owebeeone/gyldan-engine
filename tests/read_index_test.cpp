@@ -6,9 +6,11 @@
 #include <map>
 #include <memory>
 #include <optional>
+#include <random>
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <tuple>
 #include <utility>
 #include <vector>
 #include <gyldan/engine/database.h>
@@ -296,23 +298,177 @@ void ordered_maps_follow_the_full_capture() {
     check("overlay", moved);
     check("fixed", initial);
 
+    const auto third = Key::index(core::NumericCodec::position(5));
+    pair.apply([&](World &world) {
+        auto &root = world.at("root");
+        root.start_transaction();
+        root.remove(world.id("a"), "tags", second);
+        root.set(world.id("a"), "tags", third, integer(5));
+        root.commit();
+    });
+    const std::vector edited{first, third};
+    check("overlay", edited);
+    check("fixed", initial);
+
     pair.apply([&](World &world) {
         auto &overlay = world.at("overlay");
         overlay.start_transaction();
-        overlay.move_map_entry(world.id("a"), "tags", second, integer(8));
+        overlay.move_map_entry(world.id("a"), "tags", first, integer(2));
     });
-    check("overlay", initial);
+    check("overlay", {third, first});
     pair.apply([](World &world) { world.at("overlay").rollback(); });
-    check("overlay", moved);
+    check("overlay", edited);
     require(pair.direct.database.read_index().statistics().ordered_map_hits.is_none(),
             "the direct world used the ordered map cache");
 
     auto &index = pair.indexed.database.read_index();
+    index.history_replaced(pair.indexed.at("root").uuid());
+    const auto before_replacement = index.statistics().ordered_map_hits;
+    check("overlay", edited);
+    require(index.statistics().ordered_map_hits == before_replacement,
+            "a result from the old lineage was served");
+    check("overlay", edited);
+    require(index.statistics().ordered_map_hits > before_replacement,
+            "the fresh lineage did not cache its result");
     index.set(Switch::off);
     index.set(Switch::on);
     const auto hits = index.statistics().ordered_map_hits;
-    check("overlay", moved);
+    check("overlay", edited);
     require(index.statistics().ordered_map_hits == hits, "a dropped result was served");
+}
+
+void pending_activation_and_mixed_placement_origins() {
+    Pair pair;
+    pair.apply(populate);
+    const auto key = [](int n) { return Key::index(core::NumericCodec::position(n)); };
+    const auto a = key(1), b = key(2), c = key(3), fresh = key(4), historical = key(5),
+               authored = key(6);
+    pair.apply([&](World &world) {
+        auto &root = world.at("root");
+        root.start_transaction();
+        root.set(world.id("tags"), "shape", Key::none(), Value::string("list"));
+        root.set(world.id("a"), "tags", a, integer(1));
+        root.set(world.id("a"), "tags", b, integer(2));
+        root.set(world.id("a"), "tags", c, integer(3));
+        root.commit();
+        auto &overlay =
+            world.handles.emplace("overlay", root.create_handle(core::HandleMode::overlay))
+                .first->second;
+        overlay.start_transaction();
+        overlay.set(world.id("a"), "tags", historical, integer(5));
+        overlay.commit();
+        root.start_transaction();
+        root.set(world.id("tags"), "shape", Key::none(), Value::string("map"));
+        root.remove(world.id("a"), "tags", b);
+        root.set(world.id("a"), "tags", fresh, integer(4));
+        root.move_map_entry(world.id("a"), "tags", a, integer(11));
+    });
+    const std::vector pending{c, fresh, a};
+    pair.apply([&](World &world) {
+        auto &root = world.at("root");
+        const auto ordered = [&] { return root.ordered_map_keys(world.id("a"), "tags"); };
+        require(ordered() == pending, "pending set, remove and move order");
+        require(ordered() == pending, "repeat pending order");
+        root.commit();
+        require(ordered() == pending, "pending and committed order disagree");
+        auto &overlay = world.at("overlay");
+        overlay.start_transaction();
+        overlay.set(world.id("a"), "tags", authored, integer(6));
+        overlay.commit();
+    });
+    const auto ordered = [](World &world) {
+        return world.at("overlay").ordered_map_keys(world.id("a"), "tags");
+    };
+    // The per-key placement resolver yields this order for the mixed capture.
+    const std::vector expected{c, historical, fresh, a, authored};
+    require(ordered(pair.direct) == expected, "wrong placement order in the direct view");
+    require(ordered(pair.indexed) == expected && ordered(pair.indexed) == expected,
+            "mixed activation, historical and authored placements disagree");
+}
+
+void differential_reads_under_cache_pressure() {
+    Pair pair;
+    namespace index = engine::read_index;
+    pair.indexed.database.read_index().limits({base::NumberAccess::make<index::EntryLimit>(8),
+                                               index::EntryLimit::standard_marks(),
+                                               index::EntryLimit::standard_derived_sets()});
+    pair.apply(populate);
+    const auto check = [&](const std::string &name, bool map, int step) {
+        const auto observe_map = [&](World &world) {
+            const auto &handle = world.at(name);
+            const auto members = handle.instance_ids(world.id("Thing"));
+            const auto keys = handle.keys(world.id("a"), "tags");
+            std::vector<std::optional<Value>> values;
+            for (int i = 0; i < 12; ++i) {
+                values.push_back(handle.try_get(world.id("a"), "tags",
+                                                Key::index(core::NumericCodec::position(i))));
+            }
+            auto ordered =
+                map ? handle.ordered_map_keys(world.id("a"), "tags") : std::vector<Key>{};
+            return std::tuple{members, keys, std::move(ordered), std::move(values)};
+        };
+        const auto direct = observe_map(pair.direct);
+        require(observe_map(pair.indexed) == direct && observe_map(pair.indexed) == direct,
+                "pressure at step " + std::to_string(step) + " in " + name);
+    };
+
+    pair.apply([](World &world) {
+        auto &root = world.at("root");
+        root.start_transaction();
+        root.set(world.id("tags"), "shape", Key::none(), Value::string("map"));
+        for (int i = 0; i < 12; ++i) {
+            root.set(world.id("a"), "tags", Key::index(core::NumericCodec::position(i)),
+                     integer(i));
+        }
+        root.commit();
+        world.handles.emplace("overlay", root.create_handle(core::HandleMode::overlay));
+        const auto &overlay = world.at("overlay");
+        world.handles.emplace("pinned", overlay.at(overlay.version()));
+    });
+    std::mt19937 random(8128);
+    bool map = true;
+    for (int step = 0; step < 64; ++step) {
+        const auto member =
+            Key::index(core::NumericCodec::position(static_cast<int>(random() % 12)));
+        const auto action = random() % 3;
+        if (step % 11 == 0) {
+            map = !map;
+            pair.apply([&](World &world) {
+                auto &root = world.at("root");
+                root.start_transaction();
+                root.set(world.id("tags"), "shape", Key::none(),
+                         Value::string(map ? "map" : "list"));
+                root.commit();
+            });
+        } else {
+            const auto target = random() % 2 == 0 ? "root" : "overlay";
+            pair.apply([&](World &world) {
+                auto &handle = world.at(target);
+                const auto present = handle.try_get(world.id("a"), "tags", member).has_value();
+                handle.start_transaction();
+                if (action == 0 && present) {
+                    handle.remove(world.id("a"), "tags", member);
+                } else if (action == 1 && map && present) {
+                    handle.move_map_entry(world.id("a"), "tags", member, integer(step));
+                } else {
+                    handle.set(world.id("a"), "tags", member, integer(step));
+                }
+                handle.commit();
+            });
+        }
+        if (step % 13 == 0) {
+            auto &cache = pair.indexed.database.read_index();
+            cache.set(Switch::off);
+            cache.set(Switch::on);
+        }
+        check("root", map, step);
+        check("overlay", map, step);
+        check("pinned", true, step);
+    }
+    const auto stats = pair.indexed.database.read_index().statistics();
+    require(!stats.value_drops.is_none(), "the differential run never evicted a value");
+    require(!stats.ordered_map_hits.is_none(), "the differential run never hit the order cache");
+    pair.served();
 }
 
 void ordinary_commits_and_older_versions() {
@@ -752,6 +908,9 @@ int main(int count, char **arguments) {
         {"owners over one storage agree", owners_over_one_storage_agree},
         {"concurrent readers and a writer", concurrent_readers_and_a_writer},
         {"ordered maps follow the full capture", ordered_maps_follow_the_full_capture},
+        {"ordered maps during activation and across placement origins",
+         pending_activation_and_mixed_placement_origins},
+        {"differential reads under pressure", differential_reads_under_cache_pressure},
     };
     bool ran = false;
     for (const auto &[name, run] : cases) {

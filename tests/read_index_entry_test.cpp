@@ -59,17 +59,19 @@ void repeated_and_out_of_order_touches_are_ignored() {
     require(entry.segment(change(5)) == Segment::from(change(5)), "one split");
 }
 
-void first_kept_value_stays_and_values_can_be_dropped() {
+void first_kept_value_stays_and_versions_are_forgotten_individually() {
     Entry entry;
+    entry.keep(entry.segment(change(1)), "earlier");
     entry.touch(change(2));
     const auto segment = entry.segment(change(2));
     require(entry.keep(segment, "first") == "first", "kept");
     require(entry.keep(segment, "second") == "first", "first value stays");
-    entry.drop_values();
-    require(!entry.holds_values(), "values dropped");
+    entry.forget(segment);
+    require(entry.holds_values(), "earlier value retained");
     require(entry.has_touches(), "touches survive dropping values");
     require(entry.segment(change(3)) == segment, "segments unchanged by dropping values");
     require(entry.find(segment) == nullptr, "dropped value is not served");
+    require(*entry.find(entry.segment(change(1))) == "earlier", "earlier version still served");
 }
 } // namespace
 
@@ -78,7 +80,7 @@ int main() {
         untouched_entry_has_one_segment();
         touches_split_segments();
         repeated_and_out_of_order_touches_are_ignored();
-        first_kept_value_stays_and_values_can_be_dropped();
+        first_kept_value_stays_and_versions_are_forgotten_individually();
     } catch (const std::exception &error) {
         std::cerr << error.what() << '\n';
         return 1;

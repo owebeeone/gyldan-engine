@@ -489,13 +489,16 @@ storage study's decision D1, below.
   state is unchanged. Without a restart this is safe as it stands:
   marks are appended only above the absorbed high, which is at or above any
   reader's change, so a late store never lands in a split segment.
-- **Memory.** One budget per database covers values, touch marks and derived
-  sets. Values are evicted least recently used first; evicting a value cannot
-  make a result wrong. Touch marks grow with every slot written while the
-  process runs, three marked entries per touched slot. When a layer's marks
-  exceed their share, the layer restarts. Derived sets are evicted whole,
-  least recently used first. The storage study proposes 64 MiB of caches per
-  process (its decision D7); the default here is set in plan step 5.3.
+- **Memory.** Each layer has separate entry limits for cached value versions
+  and touch marks. New values enter a probation queue. A hit promotes the
+  version to a protected queue, which holds at most four fifths of the value
+  budget, rounded down. Probation can borrow unused protected capacity.
+  Promotion demotes the least recently used protected version if needed.
+  Admission at capacity evicts the least recently used probationary version,
+  preserving its touch marks and pruning empty table entries. The evictions
+  count individual versions in `value_drops`. Touch marks grow as slots are
+  written. When a layer exceeds its mark limit, it restarts. Derived sets
+  have their own per-database limit.
 - **Catching up.** Absorbing K changes reads K change lists on the reading
   thread. ENG-70 says the cost of reading the newest state does not grow with
   the number of changes. A gap above a stated size therefore restarts the

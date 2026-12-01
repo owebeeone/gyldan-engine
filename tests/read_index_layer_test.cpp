@@ -1,15 +1,16 @@
 // The read index's own rules (ENG-48), exercised without a database: lineage
 // and stamps, the absorbed range, catching up from a history source, and
-// every way a layer restarts. The interleavings that need a second reader are
-// made deterministic by acting from inside a fetch, which runs outside the
-// layer's lock.
+// every way a layer restarts. The tests coordinate interleavings during
+// fetches, which run outside the layer's lock.
 #include <cstdint>
 #include <functional>
 #include <iostream>
+#include <latch>
 #include <map>
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 #include <gyldan/core/definition.h>
@@ -355,6 +356,9 @@ void switching_off_drops_entries_and_generations_only_increase() {
     const auto stamp = fixture.stamp(5);
     auto *layer = stamp.index_for(fixture.handle, change(5));
     require(held(fixture.read(stamp, 5, item, "kept")) == "kept", "seed");
+    require(held(fixture.read(stamp, 5, item, "wrong")) == "kept", "protected resident");
+    const auto other = slot(2, "name");
+    require(held(fixture.read(stamp, 5, other, "cold")) == "cold", "probationary resident");
     const auto before = layer->generation();
     fixture.index.set(read_index::Switch::off);
     require(!fixture.read(stamp, 5, item, "off"), "a switched-off index serves nothing");
@@ -369,20 +373,164 @@ read_index::EntryLimit limit(std::uint64_t entries) {
     return base::NumberAccess::make<read_index::EntryLimit>(entries);
 }
 
-void kept_values_are_shed_at_the_bound_and_read_again() {
+void values_are_evicted_one_at_a_time_and_old_hot_values_age_out() {
     Fixture fixture;
     fixture.index.limits({limit(3), limit(1000), limit(8)});
     require(held(fixture.read(5, slot(1, "name"), "one")) == "one", "first");
+    require(held(fixture.read(5, slot(1, "name"), "wrong")) == "one", "promote first");
     require(held(fixture.read(5, slot(2, "name"), "two")) == "two", "second");
     require(held(fixture.read(5, slot(3, "name"), "three")) == "three", "third");
     require(count(fixture.index.statistics().value_drops) == 0, "within the bound");
-    require(held(fixture.read(5, slot(4, "name"), "four")) == "four", "fourth sheds the others");
-    require(count(fixture.index.statistics().value_drops) == 1, "one shedding");
-    require(count(fixture.layer().restarts) == 0, "shedding values is not a restart");
-    const auto fetched = fixture.value_fetches;
-    require(held(fixture.read(5, slot(1, "name"), "one")) == "one", "read again from storage");
-    require(fixture.value_fetches == fetched + 1, "the shed value was fetched again");
-    require(held(fixture.read(5, slot(4, "name"), "wrong")) == "four", "the newest was kept");
+    require(held(fixture.read(5, slot(4, "name"), "four")) == "four", "evict oldest in probation");
+    require(count(fixture.index.statistics().value_drops) == 1, "one eviction");
+    require(held(fixture.read(5, slot(1, "name"), "wrong")) == "one", "first remains protected");
+    require(held(fixture.read(5, slot(3, "name"), "wrong")) == "three", "promote third");
+    require(held(fixture.read(5, slot(4, "name"), "wrong")) == "four",
+            "promote fourth, demote first");
+    require(fixture.value_fetches == 4, "three residents survived");
+    require(held(fixture.read(5, slot(5, "name"), "five")) == "five", "evict demoted first");
+    require(held(fixture.read(5, slot(1, "name"), "one")) == "one",
+            "read first from storage again");
+    require(fixture.value_fetches == 6, "the demoted entry was fetched again");
+    require(held(fixture.read(5, slot(2, "name"), "two")) == "two",
+            "read second from storage again");
+    require(fixture.value_fetches == 7, "the earliest probationary entry was fetched again");
+    require(count(fixture.layer().restarts) == 0, "evictions keep the absorbed range");
+}
+
+void eviction_retains_touches_and_distinguishes_versions() {
+    Fixture fixture;
+    fixture.index.limits({limit(3), limit(1000), limit(8)});
+    const auto item = slot(1, "name");
+    const auto pinned = fixture.stamp(5);
+    require(held(fixture.read(pinned, 5, item, "before")) == "before", "read older value");
+    require(held(fixture.read(pinned, 5, item, "wrong")) == "before", "protect older value");
+    fixture.commit(6, {item});
+    const auto middle = fixture.stamp(6);
+    require(held(fixture.read(middle, 6, item, "middle")) == "middle", "read middle segment");
+    fixture.commit(7, {item});
+    require(held(fixture.read(7, item, "after")) == "after", "read newest segment");
+    require(held(fixture.read(7, item, "wrong")) == "after", "protect newest segment");
+    for (std::uint16_t i = 2; i <= 8; ++i) {
+        require(held(fixture.read(7, slot(i, "name"), "cold")) == "cold", "scan a cold slot");
+    }
+    require(held(fixture.read(pinned, 5, item, "wrong")) == "before",
+            "older segment is still cached");
+    require(held(fixture.read(7, item, "wrong")) == "after", "newest segment is still cached");
+    require(held(fixture.read(middle, 6, item, "middle")) == "middle",
+            "reload exact middle segment");
+    require(fixture.value_fetches == 11, "only the middle version was fetched again");
+    require(count(fixture.layer().restarts) == 0 && fixture.layer().range_low == change(5),
+            "eviction never reset the pinned range");
+}
+
+void overlapping_fills_keep_the_first_value_without_unnecessary_eviction() {
+    Fixture fixture;
+    fixture.index.limits({limit(2), limit(1000), limit(8)});
+    const auto seed = fixture.stamp(5);
+    const auto first = slot(1, "name");
+    const auto second = slot(2, "name");
+    require(held(fixture.read(seed, 5, first, "first")) == "first", "one free entry");
+    auto *layer = seed.index_for(fixture.handle, change(5));
+    std::latch first_missed(1);
+    std::latch second_stored(1);
+    std::optional<SlotState> later_fill;
+    std::jthread first_reader([&] {
+        later_fill = layer->read(read_index::SlotAt{second}, seed.claim(), change(5), [&] {
+            first_missed.count_down();
+            second_stored.wait();
+            return holding("later fill");
+        });
+    });
+    first_missed.wait();
+    const auto first_fill = fixture.read(seed, 5, second, "first fill");
+    second_stored.count_down();
+    first_reader.join();
+    require(held(first_fill) == "first fill" && held(later_fill) == "first fill",
+            "both fetches return the first resident copy");
+    require(count(fixture.index.statistics().value_drops) == 0, "duplicate fill evicted nothing");
+    require(count(fixture.index.statistics().fetches) == 3, "both misses were counted");
+    require(held(fixture.read(seed, 5, first, "wrong")) == "first",
+            "original resident still cached");
+    require(held(fixture.read(seed, 5, slot(3, "name"), "third")) == "third",
+            "pressure after race");
+    require(count(fixture.index.statistics().value_drops) == 1, "one victim after the race");
+    require(held(fixture.read(seed, 5, first, "wrong")) == "first", "protected resident stays");
+    require(held(fixture.read(seed, 5, second, "reload")) == "reload", "racing fill was evicted");
+}
+
+void value_capacity_zero_and_one() {
+    const auto item = slot(1, "name");
+    Fixture uncached;
+    uncached.index.limits({limit(0), limit(1000), limit(8)});
+    require(held(uncached.read(5, item, "value")) == "value", "read at zero capacity");
+    require(held(uncached.read(5, item, "value")) == "value", "reread at zero capacity");
+    require(uncached.value_fetches == 2, "zero capacity never caches");
+
+    Fixture single;
+    single.index.limits({limit(1), limit(1000), limit(8)});
+    require(held(single.read(5, item, "first")) == "first", "fill the only entry");
+    require(held(single.read(5, item, "wrong")) == "first", "hit the only entry");
+    require(held(single.read(5, slot(2, "name"), "second")) == "second", "replace the only entry");
+    require(held(single.read(5, item, "first")) == "first", "reload the evicted entry");
+    require(single.value_fetches == 3, "hits remain possible at capacity one");
+}
+
+void all_value_kinds_share_the_layer_budget() {
+    Fixture fixture;
+    fixture.index.limits({limit(1), limit(1000), limit(8)});
+    const auto item = slot(1, "name");
+    const auto stamp = fixture.stamp(5);
+    auto *layer = stamp.index_for(fixture.handle, change(5));
+    const auto read = [&]<class At>(const At &at) {
+        require(layer
+                    ->read(at, stamp.claim(), change(5),
+                           [&] {
+                               ++fixture.value_fetches;
+                               return typename At::Value{};
+                           })
+                    .has_value(),
+                "read value");
+    };
+    for (int pass = 0; pass < 2; ++pass) {
+        read(read_index::SlotAt{item});
+        read(read_index::ListingAt{item.instance, item.property});
+        read(read_index::InstanceAt{item.instance});
+        read(read_index::MembersAt{item.instance});
+    }
+    require(fixture.value_fetches == 8, "each kind had to be fetched again");
+    require(count(fixture.index.statistics().value_drops) == 7, "one shared resident");
+}
+
+void a_large_scan_does_not_displace_the_hot_set() {
+    constexpr std::uint16_t hot = 128;
+    constexpr std::uint16_t cold = 40'000;
+    constexpr std::uint64_t capacity = 20'000;
+    Fixture fixture;
+    fixture.index.limits({limit(capacity), limit(1000), limit(8)});
+    const auto seed = fixture.stamp(5);
+    std::vector<core::PropertyRef> hot_slots;
+    for (std::uint16_t i = 0; i < hot; ++i) {
+        hot_slots.push_back(slot(i, "name"));
+        require(held(fixture.read(seed, 5, hot_slots.back(), "hot")) == "hot", "fill hot slot");
+        require(held(fixture.read(seed, 5, hot_slots.back(), "wrong")) == "hot",
+                "protect hot slot");
+    }
+    for (std::uint16_t i = 0; i < cold; ++i) {
+        require(held(fixture.read(seed, 5, slot(static_cast<std::uint16_t>(hot + i), "name"),
+                                  "cold")) == "cold",
+                "scan a distinct value");
+        if (i % 250 == 249) {
+            for (const auto &item : hot_slots) {
+                require(held(fixture.read(seed, 5, item, "wrong")) == "hot",
+                        "hot read during the scan");
+            }
+        }
+    }
+    require(fixture.value_fetches == hot + cold, "every interleaved hot read hit");
+    require(count(fixture.index.statistics().value_drops) == hot + cold - capacity,
+            "each admission at capacity evicted exactly one value");
+    require(count(fixture.layer().restarts) == 0, "cache pressure did not restart the layer");
 }
 
 void marks_over_the_bound_restart_the_layer() {
@@ -398,6 +546,74 @@ void marks_over_the_bound_restart_the_layer() {
     require(held(fixture.read(7, item, "current")) == "current", "six marks restart the layer");
     require(count(fixture.layer().restarts) == 1 && fixture.layer().range_low == change(7),
             "restarted at the requested change");
+}
+
+void teardown_during_an_unlocked_fetch_clears_both_queues() {
+    enum class Reset { gap, marks, drop, off };
+    for (const auto reset : {Reset::gap, Reset::marks, Reset::drop, Reset::off}) {
+        Fixture fixture;
+        fixture.index.limits({limit(2), limit(1), limit(8)});
+        fixture.index.gap_limit(read_index::ChangeGap::between(change(0), change(2)));
+        const auto hot = slot(1, "name");
+        const auto cold = slot(2, "name");
+        const auto missed = slot(3, "name");
+        const auto seed = fixture.stamp(5);
+        auto *layer = seed.index_for(fixture.handle, change(5));
+        fixture.read(seed, 5, hot, "old hot");
+        fixture.read(seed, 5, hot, "promote hot");
+        fixture.read(seed, 5, cold, "old cold");
+        const auto generation = layer->generation();
+        std::latch fetching(1);
+        std::latch finish(1);
+        std::optional<SlotState> pending;
+        std::jthread reader([&] {
+            pending = layer->read(read_index::SlotAt{missed}, seed.claim(), change(5), [&] {
+                fetching.count_down();
+                finish.wait();
+                return holding("original snapshot");
+            });
+        });
+        fetching.wait();
+        const auto teardown = [&] {
+            switch (reset) {
+            case Reset::gap:
+                fixture.read(8, hot, "new hot");
+                return 8U;
+            case Reset::marks:
+                fixture.commit(6, {hot});
+                fixture.read(6, hot, "new hot");
+                return 6U;
+            case Reset::drop:
+                layer->drop();
+                return 5U;
+            case Reset::off:
+                fixture.index.set(read_index::Switch::off);
+                fixture.index.set(read_index::Switch::on);
+                return 5U;
+            }
+            throw std::logic_error("unknown reset");
+        };
+        auto at = 5U;
+        try {
+            at = teardown();
+        } catch (...) {
+            finish.count_down();
+            throw;
+        }
+        finish.count_down();
+        reader.join();
+        require(held(pending) == "original snapshot", "unlocked read returns its own snapshot");
+        require(layer->generation() > generation, "the layer restarted during the fetch");
+        require(held(fixture.read(at, hot, "new hot")) == "new hot", "old protected value cleared");
+        require(held(fixture.read(at, cold, "new cold")) == "new cold",
+                "old probation value cleared");
+        require(count(fixture.index.statistics().value_drops) == 0,
+                "late fetch was never admitted");
+        require(held(fixture.read(at, missed, "new snapshot")) == "new snapshot",
+                "the late fetch was not cached");
+        require(count(fixture.index.statistics().value_drops) == 1,
+                "the restarted queues reached capacity");
+    }
 }
 
 void derived_sets_are_forgotten_at_the_bound() {
@@ -465,8 +681,14 @@ int main() {
         {"failures to absorb", every_failure_to_absorb_restarts_at_the_requested_change},
         {"the gap limit", a_gap_above_the_limit_restarts_without_reading_history},
         {"the switch", switching_off_drops_entries_and_generations_only_increase},
-        {"value bound", kept_values_are_shed_at_the_bound_and_read_again},
+        {"value bound and aging", values_are_evicted_one_at_a_time_and_old_hot_values_age_out},
+        {"versions under eviction", eviction_retains_touches_and_distinguishes_versions},
+        {"overlapping fills", overlapping_fills_keep_the_first_value_without_unnecessary_eviction},
+        {"small capacities", value_capacity_zero_and_one},
+        {"a shared layer budget", all_value_kinds_share_the_layer_budget},
+        {"scan resistance at 20,000 entries", a_large_scan_does_not_displace_the_hot_set},
         {"mark bound", marks_over_the_bound_restart_the_layer},
+        {"teardown during fetch", teardown_during_an_unlocked_fetch_clears_both_queues},
         {"derived set bound", derived_sets_are_forgotten_at_the_bound},
         {"schema positions", schema_positions_follow_classification_in_order},
     };

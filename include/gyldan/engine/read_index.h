@@ -234,7 +234,7 @@ struct Statistics {
     EventCount fetches = EventCount::none();
     EventCount absorbed_changes = EventCount::none();
     EventCount restarts = EventCount::none();
-    EventCount value_drops = EventCount::none();
+    EventCount value_drops = EventCount::none(); // Individual versions evicted at capacity.
     EventCount history_fetches = EventCount::none();
     EventCount derived_hits = EventCount::none();
     EventCount derived_computed = EventCount::none();
@@ -362,40 +362,145 @@ struct Claim {
     FirstChange first_change;
 };
 
+enum class CachedValueKind { slot, listing, instance, members };
+
+// The property and key, if used, borrow the table's own keys. Those nodes
+// stay alive while any cached version or touch mark refers to them.
+struct CachedValueAddress {
+    CachedValueKind kind;
+    core::Uuid instance;
+    std::string_view property{};
+    const core::Key *key = nullptr;
+};
+
+struct ValueRecency {
+    CachedValueAddress address;
+    Segment segment;
+    ValueRecency *newer = nullptr;
+    ValueRecency *older = nullptr;
+    bool protected_value = false;
+};
+
+// Intrusive links live in the segment's value node. All queue operations
+// require the layer mutex, which already guards access to that node.
+class ValueQueue {
+  public:
+    ValueQueue() = default;
+    ValueQueue(const ValueQueue &) = delete;
+    ValueQueue &operator=(const ValueQueue &) = delete;
+
+    ~ValueQueue() {
+        clear();
+    }
+
+    void push_front(ValueRecency &value) noexcept {
+        value.older = first_;
+        if (first_) {
+            first_->newer = &value;
+        } else {
+            last_ = &value;
+        }
+        first_ = &value;
+        ++size_;
+    }
+
+    void unlink(ValueRecency &value) noexcept {
+        if (value.newer) {
+            value.newer->older = value.older;
+        } else {
+            first_ = value.older;
+        }
+        if (value.older) {
+            value.older->newer = value.newer;
+        } else {
+            last_ = value.newer;
+        }
+        value.newer = nullptr;
+        value.older = nullptr;
+        --size_;
+    }
+
+    ValueRecency &back() const noexcept {
+        return *last_;
+    }
+
+    std::uint64_t size() const noexcept {
+        return size_;
+    }
+
+    void clear() noexcept {
+        while (first_) {
+            unlink(*first_);
+        }
+    }
+
+  private:
+    ValueRecency *first_ = nullptr;
+    ValueRecency *last_ = nullptr;
+    std::uint64_t size_ = 0;
+};
+
+template <class Value> using CachedEntry = VersionedEntry<Value, ValueRecency>;
+
+template <class Value> struct CacheLocation {
+    CachedEntry<Value> &entry;
+    CachedValueAddress address;
+};
+
 // A layer's entries, by the identities the model already uses. No lookup
 // builds a key or allocates.
 struct PropertyEntries {
-    VersionedEntry<KeyListing> listing;
-    std::map<core::Key, VersionedEntry<SlotState>> slots;
+    CachedEntry<KeyListing> listing;
+    std::map<core::Key, CachedEntry<SlotState>> slots;
 };
 
 struct InstanceEntries {
-    VersionedEntry<InstanceState> row;
+    CachedEntry<InstanceState> row;
     std::map<std::string, PropertyEntries, std::less<>> properties;
 };
 
 struct Tables {
     std::unordered_map<core::Uuid, InstanceEntries> instances;
-    std::unordered_map<core::Uuid, VersionedEntry<MemberListing>> members;
+    std::unordered_map<core::Uuid, CachedEntry<MemberListing>> members;
 
     void clear() noexcept {
         instances.clear();
         members.clear();
     }
 
-    // Values can always be read again; marks cannot be reconstructed.
-    void drop_values() noexcept {
-        for (auto &instance : instances) {
-            instance.second.row.drop_values();
-            for (auto &property : instance.second.properties) {
-                property.second.listing.drop_values();
-                for (auto &slot : property.second.slots) {
-                    slot.second.drop_values();
+    // Lose only this payload. Prune entries created by reads when they no
+    // longer hold data, while preserving the marks that select each segment.
+    void forget(CachedValueAddress address, Segment segment) {
+        if (address.kind == CachedValueKind::members) {
+            const auto found = members.find(address.instance);
+            found->second.forget(segment);
+            if (found->second.empty()) {
+                members.erase(found);
+            }
+            return;
+        }
+        const auto instance = instances.find(address.instance);
+        auto &record = instance->second;
+        if (address.kind == CachedValueKind::instance) {
+            record.row.forget(segment);
+        } else {
+            const auto property = record.properties.find(address.property);
+            auto &entries = property->second;
+            if (address.kind == CachedValueKind::listing) {
+                entries.listing.forget(segment);
+            } else {
+                const auto slot = entries.slots.find(*address.key);
+                slot->second.forget(segment);
+                if (slot->second.empty()) {
+                    entries.slots.erase(slot);
                 }
             }
+            if (entries.listing.empty() && entries.slots.empty()) {
+                record.properties.erase(property);
+            }
         }
-        for (auto &listing : members) {
-            listing.second.drop_values();
+        if (record.row.empty() && record.properties.empty()) {
+            instances.erase(instance);
         }
     }
 };
@@ -406,7 +511,7 @@ struct SlotAt {
     using Value = SlotState;
     const core::PropertyRef &slot;
 
-    VersionedEntry<Value> *find(Tables &tables) const {
+    CachedEntry<Value> *find(Tables &tables) const {
         const auto instance = tables.instances.find(slot.instance);
         if (instance == tables.instances.end()) {
             return nullptr;
@@ -419,10 +524,12 @@ struct SlotAt {
         return found == property->second.slots.end() ? nullptr : &found->second;
     }
 
-    VersionedEntry<Value> &make(Tables &tables) const {
-        auto &property =
-            tables.instances[slot.instance].properties.try_emplace(slot.property).first->second;
-        return property.slots.try_emplace(slot.key).first->second;
+    CacheLocation<Value> make(Tables &tables) const {
+        const auto property =
+            tables.instances[slot.instance].properties.try_emplace(slot.property).first;
+        const auto entry = property->second.slots.try_emplace(slot.key).first;
+        return {entry->second,
+                {CachedValueKind::slot, slot.instance, property->first, &entry->first}};
     }
 };
 
@@ -431,7 +538,7 @@ struct ListingAt {
     core::Uuid instance;
     std::string_view property;
 
-    VersionedEntry<Value> *find(Tables &tables) const {
+    CachedEntry<Value> *find(Tables &tables) const {
         const auto found = tables.instances.find(instance);
         if (found == tables.instances.end()) {
             return nullptr;
@@ -440,10 +547,10 @@ struct ListingAt {
         return entries == found->second.properties.end() ? nullptr : &entries->second.listing;
     }
 
-    VersionedEntry<Value> &make(Tables &tables) const {
-        return tables.instances[instance]
-            .properties.try_emplace(std::string(property))
-            .first->second.listing;
+    CacheLocation<Value> make(Tables &tables) const {
+        const auto entry =
+            tables.instances[instance].properties.try_emplace(std::string(property)).first;
+        return {entry->second.listing, {CachedValueKind::listing, instance, entry->first}};
     }
 };
 
@@ -451,13 +558,13 @@ struct InstanceAt {
     using Value = InstanceState;
     core::Uuid instance;
 
-    VersionedEntry<Value> *find(Tables &tables) const {
+    CachedEntry<Value> *find(Tables &tables) const {
         const auto found = tables.instances.find(instance);
         return found == tables.instances.end() ? nullptr : &found->second.row;
     }
 
-    VersionedEntry<Value> &make(Tables &tables) const {
-        return tables.instances[instance].row;
+    CacheLocation<Value> make(Tables &tables) const {
+        return {tables.instances[instance].row, {CachedValueKind::instance, instance}};
     }
 };
 
@@ -465,13 +572,13 @@ struct MembersAt {
     using Value = MemberListing;
     core::Uuid concept_id;
 
-    VersionedEntry<Value> *find(Tables &tables) const {
+    CachedEntry<Value> *find(Tables &tables) const {
         const auto found = tables.members.find(concept_id);
         return found == tables.members.end() ? nullptr : &found->second;
     }
 
-    VersionedEntry<Value> &make(Tables &tables) const {
-        return tables.members[concept_id];
+    CacheLocation<Value> make(Tables &tables) const {
+        return {tables.members[concept_id], {CachedValueKind::members, concept_id}};
     }
 };
 
@@ -497,11 +604,12 @@ class LayerIndex {
             shared_->counters.bypass(*refused);
             return std::nullopt;
         }
-        if (const auto *entry = at.find(tables_)) {
-            if (const auto *kept = entry->find(entry->segment(change))) {
+        if (auto *entry = at.find(tables_)) {
+            if (auto *kept = entry->find_kept(entry->segment(change))) {
+                refresh_value(kept->ticket);
                 hits_.add();
                 shared_->counters.hits.add();
-                return *kept;
+                return kept->value;
             }
         }
         const auto started = generation_;
@@ -512,20 +620,15 @@ class LayerIndex {
         shared_->counters.fetches.add();
         // A value fetched outside the lock is kept only if the layer did not
         // restart meanwhile and the reader's change is still inside the range.
-        if (generation_ == started && covers(change)) {
-            if (shared_->limits.values.below(values_ + 1)) {
-                // Over the bound: shed every kept value. The marks stay, so
-                // each entry still selects the right segment when read again.
-                tables_.drop_values();
-                values_ = 0;
-                shared_->counters.value_drops.add();
+        const auto capacity = base::NumberAccess::raw(shared_->limits.values);
+        if (generation_ == started && covers(change) && capacity != 0) {
+            // Another reader can fill the same segment while fetch is unlocked.
+            if (const auto *entry = at.find(tables_)) {
+                if (const auto *kept = entry->find(entry->segment(change))) {
+                    return *kept;
+                }
             }
-            auto &entry = at.make(tables_);
-            const auto segment = entry.segment(change);
-            if (!entry.find(segment)) {
-                ++values_;
-            }
-            return entry.keep(segment, std::move(value));
+            return keep_value(at, change, std::move(value), capacity);
         }
         return value;
     }
@@ -618,6 +721,55 @@ class LayerIndex {
     }
 
   private:
+    void refresh_value(ValueRecency &value) {
+        if (value.protected_value) {
+            protected_.unlink(value);
+            protected_.push_front(value);
+            return;
+        }
+        // Reserve a fifth for probation, rounding up so there is always
+        // somewhere to admit a cold value. Probation may borrow unused space.
+        const auto capacity = base::NumberAccess::raw(shared_->limits.values);
+        const auto protected_limit = capacity - capacity / 5 - (capacity % 5 != 0 ? 1U : 0U);
+        probation_.unlink(value);
+        if (protected_limit == 0) {
+            probation_.push_front(value);
+            return;
+        }
+        value.protected_value = true;
+        protected_.push_front(value);
+        if (protected_.size() > protected_limit) {
+            auto &oldest = protected_.back();
+            protected_.unlink(oldest);
+            oldest.protected_value = false;
+            probation_.push_front(oldest);
+        }
+    }
+
+    template <class At>
+    const typename At::Value &keep_value(const At &at, core::ChangeNumber change,
+                                         typename At::Value value, std::uint64_t capacity) {
+        auto [entry, address] = at.make(tables_);
+        const auto segment = entry.segment(change);
+        typename CachedEntry<typename At::Value>::Kept *kept = nullptr;
+        try {
+            kept = &entry.keep_entry(segment, std::move(value), {address, segment});
+        } catch (...) {
+            tables_.forget(address, segment);
+            throw;
+        }
+        probation_.push_front(kept->ticket);
+        if (probation_.size() + protected_.size() > capacity) {
+            // A cache at capacity has at least one probationary value, so
+            // this never evicts the value just inserted at the front.
+            auto &victim = probation_.back();
+            probation_.unlink(victim);
+            tables_.forget(victim.address, victim.segment);
+            shared_->counters.value_drops.add();
+        }
+        return kept->value;
+    }
+
     struct Range {
         core::ChangeNumber low;
         core::ChangeNumber high;
@@ -742,7 +894,7 @@ class LayerIndex {
     }
 
     template <class At> void mark(const At &at, core::ChangeNumber change) {
-        if (at.make(tables_).touch(change) == Touch::recorded) {
+        if (at.make(tables_).entry.touch(change) == Touch::recorded) {
             ++marks_;
         }
     }
@@ -750,8 +902,9 @@ class LayerIndex {
     // Drops the entries and marks. With a change, the range restarts there;
     // without one it is left empty for the next eligible layer to seed.
     void restart(std::optional<core::ChangeNumber> change) {
+        probation_.clear();
+        protected_.clear();
         tables_.clear();
-        values_ = 0;
         marks_ = 0;
         unclassified_.clear();
         schema_changes_.clear();
@@ -767,8 +920,10 @@ class LayerIndex {
     std::optional<Lineage> lineage_;
     std::optional<Range> range_;
     RestartGeneration generation_ = RestartGeneration::first();
+    // The queues unlink their hooks before the tables destroy them.
     Tables tables_;
-    std::uint64_t values_ = 0;
+    ValueQueue probation_;
+    ValueQueue protected_;
     std::uint64_t marks_ = 0;
     std::vector<Unclassified> unclassified_;
     std::vector<core::ChangeNumber> schema_changes_;

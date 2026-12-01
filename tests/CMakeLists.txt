@@ -24,13 +24,14 @@ find_package(Threads REQUIRED)
 target_link_libraries(gyldan_engine_database_test PRIVATE Threads::Threads)
 if(GYLDAN_ENGINE_READ_INDEX)
     target_link_libraries(gyldan_engine_read_index_test PRIVATE Threads::Threads)
+    target_link_libraries(gyldan_engine_read_index_layer_test PRIVATE Threads::Threads)
 endif()
 if(GYLDAN_ENGINE_READ_INDEX)
     # The differential cases each compare an indexed and a direct database, and the direct
     # one is slow in a checked debug build. They run as separate tests so that they share
     # the available cores.
     foreach(case ordinary bootstrap children schema retained transactions served owners
-            concurrent ordered)
+            concurrent ordered pressure)
         add_test(NAME engine.read_index.${case} COMMAND gyldan_engine_read_index_test ${case})
     endforeach()
 endif()
