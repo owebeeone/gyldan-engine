@@ -32,6 +32,7 @@ The fixed descriptor has an explicit version:
 | --- | --- | --- |
 | Legacy v1 | Original 90 bytes | Existing ordered child UUIDs remain readable; no definition is invented. |
 | v2 | The original fields followed by an eight-byte version word with value 2; 98 bytes total | Separately indexed, canonical-pool-backed definition and birth rows. |
+| v3 | The original fields, version 3 and two eight-byte history block counts, 114 bytes total | The v2 child registry layout and packed creation and touch history. |
 
 Existing descriptor offsets and ordered UUID rows remain unchanged. Each new
 definition is keyed by the child's parent-local UUID pool ID. Its one-based
@@ -40,10 +41,10 @@ Names and UUIDs use the parent's canonical pool; a variable-size label or
 ancestry is not embedded in the fixed descriptor.
 
 An ordinary rewrite of a legacy descriptor remains v1. A later real adoption
-upgrades it to v2 and stores the new child's definition. Existing legacy
-children retain their UUID adoption authority and return no missing birth
-proof. The immutable alpha checkpoint is neither rewritten nor retrospectively
-qualified by this format change.
+uses the current version and stores the new child's definition. Existing
+legacy children retain their UUID adoption authority. Birth proof is absent
+for those children. The immutable alpha checkpoint retains its original
+descriptor and history.
 
 Focused validation passed the complete Engine database executable, unit
 metadata executable and source rules on MSVC 19.44 Debug (about 59 seconds

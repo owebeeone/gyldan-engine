@@ -141,6 +141,30 @@ schema-only structure or schema-specific journal record. Process-private
 schema caches derive their stamps from ordinary instance/slot histories and
 the captured ancestor vector. They are disposable optimizations.
 
+### Publication history metadata
+
+Each publication descriptor carries the number of creations and touched slots
+in its change. History readers use that publication's descriptor version and
+load the lists on demand. Descriptor versions 1 and 2 store each entry in a
+separately indexed row. The history of those published views stays available
+when a later publication uses version 3.
+
+Version 3 concatenates entries in order into indexed blocks, with separate
+block sequences for creations and touched slots. Blocks use distinct index
+keys from the earlier row-wise format. A creation entry is an
+eight-byte interned instance ID. A touched slot entry is an interned instance
+ID and property name ID, followed by one self-delimiting canonical key part.
+An encoded entry that exceeds the 4 KiB block target occupies a block by
+itself. The entry carries its existing representation, so this leaves the
+maximum supported encoded selector size intact.
+
+The descriptor carries separate entry and block counts. The block counts bound
+hydration, including when a predecessor's extra blocks still exist in storage.
+The decoder checks each consumed block for complete entries and verifies that
+the decoded entry totals match the descriptor. The journal encoding is shared
+by all three versions. Journal replay derives the publication history in the
+segment format used by the rebuilding Engine.
+
 ### Values, validation and allocation limits
 
 Engine storage preserves core Value type and content: arbitrary text bytes
