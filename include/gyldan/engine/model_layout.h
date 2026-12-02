@@ -1,5 +1,5 @@
-// Private indexed model representation. UUID/name bytes exist in the unit's
-// canonical pool; persistent rows and reference cells contain only local IDs.
+// Private indexed model representation. The unit interns UUIDs and names;
+// persistent rows and reference cells contain only their local IDs.
 // The one exception is the publication row, which holds its attempt UUID inline.
 #pragma once
 #include <algorithm>
@@ -631,8 +631,7 @@ template <class Storage> struct ModelLayout {
     }
 
     // The publication row holds the model epoch, the attempt UUID's sixteen
-    // bytes, the prior coordinate's length as a word, then the prior coordinate. The UUID is
-    // stored as is: a commit adds nothing to the canonical pool for it.
+    // bytes, the prior coordinate's length as a word, then the prior coordinate.
     static constexpr std::size_t publication_length_at = 8 + core::Uuid::Bytes{}.size();
     static constexpr std::size_t publication_prior_at = publication_length_at + 8;
 

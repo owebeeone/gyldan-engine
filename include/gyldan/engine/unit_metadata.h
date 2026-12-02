@@ -1,5 +1,5 @@
 // Engine-owned unit identity/checkpoint metadata in the ordinary ModelRoot.
-// Every UUID/name field uses the unit's canonical pool. History uses indexed
+// Every UUID/name field uses the unit's intern indexes. History uses indexed
 // blocks, so one transaction's metadata can span multiple allocations.
 #pragma once
 #include <algorithm>

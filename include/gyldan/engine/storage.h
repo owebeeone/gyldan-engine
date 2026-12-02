@@ -409,6 +409,7 @@ class UnitStorage {
         typename Binding::Writer writer_;
         typename Index::Root index_;
         typename History::Ref history_;
+        // Retain the root for models whose earlier writers populated the pool.
         typename Pool::Root pool_;
         typename InternForward::Root interns_;
         typename InternReverse::Root intern_values_;
@@ -471,14 +472,15 @@ class UnitStorage {
             }
             const auto id = InternIdCodec::from_external(next_intern_);
             typename Binding::Mutation operation(writer_);
-            const auto canonical = Pool::prepare(operation, pool_id, pool_, key);
+            // The forward miss establishes uniqueness. Both indexes retain the
+            // same key object from this mutation.
+            const auto canonical = Pool::prepare_unpooled(operation, key);
             const auto forward = InternForward::prepare_insert(operation, intern_forward_id,
-                                                               interns_, canonical.key, id);
+                                                               interns_, canonical, id);
             const auto reverse =
                 InternReverse::prepare_insert(operation, intern_reverse_id, intern_values_, id,
-                                              canonical.key.reference(operation));
+                                              canonical.reference(operation));
             std::move(operation).commit();
-            pool_ = canonical.root;
             interns_ = forward.root;
             intern_values_ = reverse.root;
             ++next_intern_;
