@@ -161,21 +161,40 @@ void batched_creations_preserve_numbers_and_both_creation_indexes() {
     const auto existing = Layout::instance(before, fixture.a.instance);
     require(existing.has_value(), "creation fixture missing");
     const auto concept_id = existing->concept_id;
+    const auto derived_concept = world.uuids.next();
+    {
+        auto writer = world.storage.begin();
+        Layout::create(*writer, derived_concept, core::builtins::concept_id);
+        Layout::write(*writer, {derived_concept, "name", core::Key::none()},
+                      core::Value::string("DerivedCreationFixture"));
+        Layout::write(*writer,
+                      {derived_concept, "extends", core::Key::text(concept_id.text())},
+                      core::Value::reference(concept_id));
+        static_cast<void>(writer->commit());
+    }
+    before = world.storage.latest();
+    const auto base_local = Layout::find_uuid(before, concept_id);
+    const auto derived_local = Layout::find_uuid(before, derived_concept);
+    require(base_local && derived_local && *base_local < *derived_local,
+            "creation fixture requires descending as well as ascending local concept keys");
     const auto first = Layout::next_creation(before);
     const auto global_prefix = Layout::own_creations(before);
+    const auto base_prefix = Layout::instances_of(before, concept_id);
+    const auto derived_prefix = Layout::instances_of(before, derived_concept);
     const std::vector<core::InitialProperty> initial{
         {"payload", core::Key::none(), number(17)}};
     engine::NoJournal journal;
     using Transaction = engine::Transaction<Storage, engine::NoJournal::Attempt>;
-    const auto apply = [&](std::span<const core::Uuid> ids, core::ChangeNumber after, bool publish) {
+    const auto apply = [&](std::span<const engine::InstanceDelta> rows, core::ChangeNumber after,
+                           bool publish) {
         const auto attempt = world.uuids.next();
         Transaction tx(world.view(after), attempt, journal.begin(world.handle, attempt));
-        for (const auto id : ids) {
-            tx.create(id, concept_id, "", initial);
+        for (const auto &row : rows) {
+            tx.create(row.instance, row.concept_id, "", initial);
         }
         const auto prepared = tx.prepare(after, true);
-        require(prepared.creations.size() == ids.size() &&
-                    prepared.fresh_scalar_writes.size() == ids.size(),
+        require(prepared.creations.size() == rows.size() &&
+                    prepared.fresh_scalar_writes.size() == rows.size(),
                 "ordinary scalar create batch did not reach apply");
         auto writer = world.storage.begin();
         Transaction::apply(*writer, prepared);
@@ -190,49 +209,58 @@ void batched_creations_preserve_numbers_and_both_creation_indexes() {
         }
     };
 
-    std::vector<core::Uuid> batch;
+    std::vector<engine::InstanceDelta> batch;
     for (int index = 0; index < 32; ++index) {
-        batch.push_back(world.uuids.next());
+        const auto actual_concept = index % 4 < 2 ? concept_id : derived_concept;
+        batch.push_back({world.uuids.next(), actual_concept});
     }
-    // Authored order deliberately differs from UUID order.
+    // Authored order differs from UUID order and repeatedly switches between
+    // descending and ascending grouped index prefixes.
     std::ranges::reverse(batch);
     apply(batch, core::ChangeNumber::before_first(), true);
 
-    const std::vector cancelled{world.uuids.next(), world.uuids.next(), world.uuids.next()};
+    const std::vector<engine::InstanceDelta> cancelled{
+        {world.uuids.next(), derived_concept}, {world.uuids.next(), concept_id},
+        {world.uuids.next(), derived_concept}};
     apply(cancelled, core::ChangeNumber::first(), false);
-    const std::vector singleton{world.uuids.next()};
+    const std::vector<engine::InstanceDelta> singleton{{world.uuids.next(), derived_concept}};
     apply(singleton, core::ChangeNumber::first(), true);
 
     auto published = world.storage.latest();
-    const auto verify = [&](const core::Uuid &id, engine::CreationNumber order) {
-        const auto found = Layout::instance(published, id);
-        require(found && found->concept_id == concept_id && found->order == order,
+    auto expected_global = global_prefix;
+    auto expected_base = base_prefix;
+    auto expected_derived = derived_prefix;
+    const auto verify = [&](const engine::InstanceDelta &row, engine::CreationNumber order) {
+        const auto found = Layout::instance(published, row.instance);
+        require(found && found->concept_id == row.concept_id && found->order == order,
                 "persisted instance has wrong concept or creation number");
+        expected_global.push_back(row.instance);
+        auto &concept_order = row.concept_id == concept_id ? expected_base : expected_derived;
+        concept_order.push_back(row.instance);
     };
     auto next = first;
-    for (const auto id : batch) {
-        verify(id, next);
+    for (const auto &row : batch) {
+        verify(row, next);
         next = next.next();
     }
     verify(singleton.front(), next);
     require(Layout::next_creation(published) == next.next(),
             "batched creation or rollback left the wrong next counter");
-    for (const auto id : cancelled) {
-        require(!Layout::find_uuid(published, id),
+    for (const auto &row : cancelled) {
+        require(!Layout::find_uuid(published, row.instance),
                 "aborted creation leaked a UUID into the published storage");
     }
 
-    auto expected_global = global_prefix;
-    expected_global.insert(expected_global.end(), batch.begin(), batch.end());
-    expected_global.push_back(singleton.front());
     require(Layout::own_creations(published) == expected_global,
             "global creation index differs from authored order");
-    auto expected_concept = Layout::instances_of(before, concept_id);
-    expected_concept.insert(expected_concept.end(), batch.begin(), batch.end());
-    expected_concept.push_back(singleton.front());
-    require(Layout::instances_of(published, concept_id) == expected_concept &&
-                Layout::next_creation(before) == first,
-            "concept creation index differs from authored order or pinned view changed");
+    require(Layout::instances_of(published, concept_id) == expected_base &&
+                Layout::instances_of(published, derived_concept) == expected_derived,
+            "concept creation indexes differ from filtered authored order");
+    require(Layout::next_creation(before) == first &&
+                Layout::own_creations(before) == global_prefix &&
+                Layout::instances_of(before, concept_id) == base_prefix &&
+                Layout::instances_of(before, derived_concept) == derived_prefix,
+            "creation batch changed the pinned view");
 }
 
 void creation_batches_refuse_duplicates_and_leave_exhaustion_to_single_creates() {

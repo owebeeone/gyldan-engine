@@ -367,25 +367,45 @@ template <class Storage> struct ModelLayout {
         return key;
     }
 
-    static void write_creation_rows(Writer &writer, InternId id, InternId concept_id,
-                                    CreationNumber order, base::ByteView key) {
+    static void write_instance_row(Writer &writer, InternId concept_id, CreationNumber order,
+                                   base::ByteView key) {
         base::Bytes cell;
         model_detail::append_word(cell, InternIdCodec::to_external(concept_id));
         model_detail::append_word(cell, CreationNumberCodec::to_external(order));
         writer.put(model_detail::storage_bytes(key), model_detail::storage_bytes(cell));
+    }
+
+    template <class Emit>
+    static void emit_creation_index_rows(InternId id, InternId concept_id, CreationNumber order,
+                                         Emit &&emit) {
         base::Bytes identity;
         model_detail::append_word(identity, InternIdCodec::to_external(id));
         key_encoding::KeyWriter global;
         model_detail::number(global, static_cast<std::uint64_t>(Index::creation));
         model_detail::number(global, CreationNumberCodec::to_external(order));
-        writer.put(model_detail::storage_bytes(global.bytes()),
-                   model_detail::storage_bytes(identity));
+        emit(global.bytes(), identity);
         key_encoding::KeyWriter grouped;
         model_detail::number(grouped, static_cast<std::uint64_t>(Index::concept_creation));
         model_detail::number(grouped, InternIdCodec::to_external(concept_id));
         model_detail::number(grouped, CreationNumberCodec::to_external(order));
-        writer.put(model_detail::storage_bytes(grouped.bytes()),
-                   model_detail::storage_bytes(identity));
+        emit(grouped.bytes(), identity);
+    }
+
+    static void write_creation_rows(Writer &writer, InternId id, InternId concept_id,
+                                    CreationNumber order, base::ByteView key) {
+        write_instance_row(writer, concept_id, order, key);
+        emit_creation_index_rows(
+            id, concept_id, order, [&writer](base::ByteView row, base::ByteView value) {
+                writer.put(model_detail::storage_bytes(row), model_detail::storage_bytes(value));
+            });
+    }
+
+    static auto fresh_row(base::ByteView key, base::ByteView value) {
+        const auto key_bytes = model_detail::storage_bytes(key);
+        const auto value_bytes = model_detail::storage_bytes(value);
+        return typename Writer::FreshRow{
+            std::vector<std::byte>(key_bytes.begin(), key_bytes.end()),
+            std::vector<std::byte>(value_bytes.begin(), value_bytes.end())};
     }
 
     static void write_next_creation(Writer &writer, CreationNumber following) {
@@ -423,12 +443,36 @@ template <class Storage> struct ModelLayout {
             // Keep the ordinary creation checks and error order at exhaustion.
             return false;
         }
-        for (const auto &creation : creations) {
-            const auto id = intern_uuid(writer, creation.instance);
-            const auto concept_id = intern_uuid(writer, creation.concept_id);
-            const auto key = require_absent_instance_key(writer, id);
-            write_creation_rows(writer, id, concept_id, order, key);
-            order = order.next();
+        const auto apply_creations = [&](auto &&write_rows) {
+            for (const auto &creation : creations) {
+                const auto id = intern_uuid(writer, creation.instance);
+                const auto concept_id = intern_uuid(writer, creation.concept_id);
+                const auto key = require_absent_instance_key(writer, id);
+                write_rows(id, concept_id, order, key);
+                order = order.next();
+            }
+        };
+        if constexpr (requires(Writer &target, std::vector<typename Writer::FreshRow> rows) {
+                          target.put_fresh(std::move(rows));
+                      }) {
+            // Keep primary rows and identity allocation in authored order. The
+            // writer sorts the creation indexes for one private, replayable batch.
+            std::vector<typename Writer::FreshRow> rows;
+            rows.reserve(creations.size() * 2);
+            const auto collect = [&rows](base::ByteView key, base::ByteView value) {
+                rows.push_back(fresh_row(key, value));
+            };
+            apply_creations([&](InternId id, InternId concept_id, CreationNumber number,
+                                base::ByteView key) {
+                write_instance_row(writer, concept_id, number, key);
+                emit_creation_index_rows(id, concept_id, number, collect);
+            });
+            writer.put_fresh(std::move(rows));
+        } else {
+            apply_creations([&writer](InternId id, InternId concept_id, CreationNumber number,
+                                     base::ByteView key) {
+                write_creation_rows(writer, id, concept_id, number, key);
+            });
         }
         write_next_creation(writer, order);
         return true;
@@ -555,11 +599,7 @@ template <class Storage> struct ModelLayout {
         const auto row = slot_key(instance, property, slot.key);
         const auto cell = encode_slot(writer, instance, property, slot.key, value, std::nullopt,
                                       change, continued_binding, true);
-        const auto row_bytes = model_detail::storage_bytes(row);
-        const auto cell_bytes = model_detail::storage_bytes(cell);
-        return typename Writer::FreshRow{
-            std::vector<std::byte>(row_bytes.begin(), row_bytes.end()),
-            std::vector<std::byte>(cell_bytes.begin(), cell_bytes.end())};
+        return fresh_row(row, cell);
     }
 
     static base::Bytes store_key(InternId property, const core::Key &key) {
