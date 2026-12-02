@@ -358,14 +358,17 @@ template <class Storage> struct ModelLayout {
         return local ? instance(read, *local) : std::nullopt;
     }
 
-    static void create(Writer &writer, InternId id, InternId concept_id) {
-        const auto key = prefix(Index::instance, id);
+  private:
+    static base::Bytes require_absent_instance_key(Writer &writer, InternId id) {
+        auto key = prefix(Index::instance, id);
         if (writer.get(model_detail::storage_bytes(key))) {
             throw core::ValueError(core::ValueFault::conflicting_definition);
         }
-        const auto order = next_creation(writer);
-        const auto following =
-            order.next(); // Refuse exhaustion before changing even the private writer.
+        return key;
+    }
+
+    static void write_creation_rows(Writer &writer, InternId id, InternId concept_id,
+                                    CreationNumber order, base::ByteView key) {
         base::Bytes cell;
         model_detail::append_word(cell, InternIdCodec::to_external(concept_id));
         model_detail::append_word(cell, CreationNumberCodec::to_external(order));
@@ -383,16 +386,52 @@ template <class Storage> struct ModelLayout {
         model_detail::number(grouped, CreationNumberCodec::to_external(order));
         writer.put(model_detail::storage_bytes(grouped.bytes()),
                    model_detail::storage_bytes(identity));
+    }
+
+    static void write_next_creation(Writer &writer, CreationNumber following) {
         const auto counter = prefix(Index::next_creation);
         base::Bytes next;
         model_detail::append_word(next, CreationNumberCodec::to_external(following));
         writer.put(model_detail::storage_bytes(counter), model_detail::storage_bytes(next));
     }
 
+  public:
+    static void create(Writer &writer, InternId id, InternId concept_id) {
+        const auto key = require_absent_instance_key(writer, id);
+        const auto order = next_creation(writer);
+        const auto following =
+            order.next(); // Refuse exhaustion before changing even the private writer.
+        write_creation_rows(writer, id, concept_id, order, key);
+        write_next_creation(writer, following);
+    }
+
     static void create(Writer &writer, core::Uuid id, core::Uuid concept_id) {
         const auto local = intern_uuid(writer, id);
         const auto concept_local = intern_uuid(writer, concept_id);
         create(writer, local, concept_local);
+    }
+
+    template <class CreationRange>
+    static bool try_create_batch(Writer &writer, const CreationRange &creations) {
+        if (creations.size() < 2) {
+            return false;
+        }
+        auto order = next_creation(writer);
+        const auto first = CreationNumberCodec::to_external(order);
+        const auto room = std::numeric_limits<std::uint64_t>::max() - first;
+        if (creations.size() > room) {
+            // Keep the ordinary creation checks and error order at exhaustion.
+            return false;
+        }
+        for (const auto &creation : creations) {
+            const auto id = intern_uuid(writer, creation.instance);
+            const auto concept_id = intern_uuid(writer, creation.concept_id);
+            const auto key = require_absent_instance_key(writer, id);
+            write_creation_rows(writer, id, concept_id, order, key);
+            order = order.next();
+        }
+        write_next_creation(writer, order);
+        return true;
     }
 
     static base::Bytes value_cell(Writer &writer, const std::optional<core::Value> &value) {

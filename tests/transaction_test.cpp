@@ -1,4 +1,7 @@
+#include <algorithm>
+#include <cstdint>
 #include <iostream>
+#include <limits>
 #include "byte_less.h"
 #include <map>
 #include <memory>
@@ -149,6 +152,147 @@ MixedFixture seed_mixed_fixture(World &world) {
     Layout::write_store(*writer, "changed", core::Key::flag(false), number(10));
     static_cast<void>(writer->commit());
     return fixture;
+}
+
+void batched_creations_preserve_numbers_and_both_creation_indexes() {
+    World world;
+    const auto fixture = seed_mixed_fixture(world);
+    auto before = world.storage.latest();
+    const auto existing = Layout::instance(before, fixture.a.instance);
+    require(existing.has_value(), "creation fixture missing");
+    const auto concept_id = existing->concept_id;
+    const auto first = Layout::next_creation(before);
+    const auto global_prefix = Layout::own_creations(before);
+    const std::vector<core::InitialProperty> initial{
+        {"payload", core::Key::none(), number(17)}};
+    engine::NoJournal journal;
+    using Transaction = engine::Transaction<Storage, engine::NoJournal::Attempt>;
+    const auto apply = [&](std::span<const core::Uuid> ids, core::ChangeNumber after, bool publish) {
+        const auto attempt = world.uuids.next();
+        Transaction tx(world.view(after), attempt, journal.begin(world.handle, attempt));
+        for (const auto id : ids) {
+            tx.create(id, concept_id, "", initial);
+        }
+        const auto prepared = tx.prepare(after, true);
+        require(prepared.creations.size() == ids.size() &&
+                    prepared.fresh_scalar_writes.size() == ids.size(),
+                "ordinary scalar create batch did not reach apply");
+        auto writer = world.storage.begin();
+        Transaction::apply(*writer, prepared);
+        if (publish) {
+            static_cast<void>(writer->commit([&] {
+                require(tx.make_durable(prepared).durability == engine::Durability::confirmed,
+                        "creation commit did not confirm");
+            }));
+        } else {
+            writer->abort();
+            tx.rollback();
+        }
+    };
+
+    std::vector<core::Uuid> batch;
+    for (int index = 0; index < 32; ++index) {
+        batch.push_back(world.uuids.next());
+    }
+    // Authored order deliberately differs from UUID order.
+    std::ranges::reverse(batch);
+    apply(batch, core::ChangeNumber::before_first(), true);
+
+    const std::vector cancelled{world.uuids.next(), world.uuids.next(), world.uuids.next()};
+    apply(cancelled, core::ChangeNumber::first(), false);
+    const std::vector singleton{world.uuids.next()};
+    apply(singleton, core::ChangeNumber::first(), true);
+
+    auto published = world.storage.latest();
+    const auto verify = [&](const core::Uuid &id, engine::CreationNumber order) {
+        const auto found = Layout::instance(published, id);
+        require(found && found->concept_id == concept_id && found->order == order,
+                "persisted instance has wrong concept or creation number");
+    };
+    auto next = first;
+    for (const auto id : batch) {
+        verify(id, next);
+        next = next.next();
+    }
+    verify(singleton.front(), next);
+    require(Layout::next_creation(published) == next.next(),
+            "batched creation or rollback left the wrong next counter");
+    for (const auto id : cancelled) {
+        require(!Layout::find_uuid(published, id),
+                "aborted creation leaked a UUID into the published storage");
+    }
+
+    auto expected_global = global_prefix;
+    expected_global.insert(expected_global.end(), batch.begin(), batch.end());
+    expected_global.push_back(singleton.front());
+    require(Layout::own_creations(published) == expected_global,
+            "global creation index differs from authored order");
+    auto expected_concept = Layout::instances_of(before, concept_id);
+    expected_concept.insert(expected_concept.end(), batch.begin(), batch.end());
+    expected_concept.push_back(singleton.front());
+    require(Layout::instances_of(published, concept_id) == expected_concept &&
+                Layout::next_creation(before) == first,
+            "concept creation index differs from authored order or pinned view changed");
+}
+
+void creation_batches_refuse_duplicates_and_leave_exhaustion_to_single_creates() {
+    World world;
+    auto before = world.storage.latest();
+    const auto first = Layout::next_creation(before);
+    const auto original = Layout::own_creations(before);
+    const auto id = world.uuids.next();
+    const std::vector<engine::InstanceDelta> duplicates{
+        {id, core::builtins::concept_id}, {id, core::builtins::concept_id}};
+    auto writer = world.storage.begin();
+    bool duplicate = false;
+    try {
+        static_cast<void>(Layout::try_create_batch(*writer, duplicates));
+    } catch (const core::ValueError &error) {
+        duplicate = error.reason() == core::ValueFault::conflicting_definition;
+    }
+    writer->abort();
+    auto published = world.storage.latest();
+    require(duplicate && Layout::own_creations(published) == original &&
+                Layout::next_creation(published) == first && !Layout::find_uuid(published, id),
+            "duplicate creation batch was accepted or escaped abort");
+
+    constexpr auto maximum = std::numeric_limits<std::uint64_t>::max();
+    const auto last_order = engine::CreationNumberCodec::from_external(maximum - 1);
+    const auto counter = Layout::prefix(Layout::Index::next_creation);
+    base::Bytes encoded;
+    engine::model_detail::append_word(encoded, maximum - 1);
+    writer = world.storage.begin();
+    writer->put(engine::model_detail::storage_bytes(counter),
+                engine::model_detail::storage_bytes(encoded));
+    static_cast<void>(writer->commit());
+
+    const auto overflow = world.uuids.next();
+    const std::vector<engine::InstanceDelta> oversized{
+        {id, core::builtins::concept_id}, {overflow, core::builtins::concept_id}};
+    writer = world.storage.begin();
+    require(!Layout::try_create_batch(*writer, oversized) &&
+                Layout::next_creation(*writer) == last_order &&
+                !Layout::find_uuid(*writer, id) && !Layout::find_uuid(*writer, overflow),
+            "out-of-range batch mutated the writer before declining");
+    Layout::create(*writer, id, core::builtins::concept_id);
+    published = writer->commit();
+    const auto last = Layout::instance(published, id);
+    require(last && last->order == last_order &&
+                Layout::next_creation(published) == last_order.next(),
+            "singleton could not claim the last valid creation number");
+
+    writer = world.storage.begin();
+    bool exhausted = false;
+    try {
+        Layout::create(*writer, overflow, core::builtins::concept_id);
+    } catch (const core::StateError &error) {
+        exhausted = error.reason() == core::StateFault::number_exhausted;
+    }
+    writer->abort();
+    published = world.storage.latest();
+    require(exhausted && !Layout::instance(published, overflow) &&
+                Layout::next_creation(published) == last_order.next(),
+            "creation exhaustion did not preserve the last committed counter");
 }
 
 void migration_materialization_preserves_overlay_ownership_and_logical_revision() {
@@ -658,6 +802,8 @@ void journal_admission_failure_preserves_call_state() {
 int main() {
     try {
         accepted_calls_and_resolved_effects();
+        batched_creations_preserve_numbers_and_both_creation_indexes();
+        creation_batches_refuse_duplicates_and_leave_exhaustion_to_single_creates();
         migration_materialization_preserves_overlay_ownership_and_logical_revision();
         equal_calls_remain_ordered_and_replay_only_final_effects();
         journal_admission_failure_preserves_call_state();

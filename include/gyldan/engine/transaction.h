@@ -877,8 +877,15 @@ template <class Storage, class Attempt> class Transaction {
                 }
             }
         }
-        for (const auto &value : prepared.creations) {
-            Layout::create(writer, value.instance, value.concept_id);
+        // Only ordinary live commits supply the fresh scalar proof. Keep the
+        // standard creation sequence for replay, schema changes and mixed effects.
+        const bool batch_creation_counter = !replay && !prepared.writes.empty() &&
+            prepared.fresh_scalar_writes.size() == prepared.writes.size() &&
+            prepared.store_writes.empty() && prepared.activations.empty();
+        if (!batch_creation_counter || !Layout::try_create_batch(writer, prepared.creations)) {
+            for (const auto &value : prepared.creations) {
+                Layout::create(writer, value.instance, value.concept_id);
+            }
         }
         const auto continued = [publication_base](const auto &value) {
             return publication_base
