@@ -880,18 +880,41 @@ template <class Storage, class Attempt> class Transaction {
         for (const auto &value : prepared.creations) {
             Layout::create(writer, value.instance, value.concept_id);
         }
-        const auto fresh_end = prepared.fresh_scalar_writes.end();
-        auto fresh = replay ? fresh_end : prepared.fresh_scalar_writes.begin();
-        for (std::size_t index = 0; index < prepared.writes.size(); ++index) {
-            const auto &value = prepared.writes[index];
-            const bool prior_slot_known_absent = fresh != fresh_end && *fresh == index;
-            if (prior_slot_known_absent) {
-                ++fresh;
-            }
-            const auto continued = publication_base
+        const auto continued = [publication_base](const auto &value) {
+            return publication_base
                 ? publication_base->continued_link_binding(value.slot, value.value) : std::nullopt;
-            Layout::write(writer, value.slot, value.value, value.placement, prepared.change, continued,
-                          prior_slot_known_absent);
+        };
+        bool batched = false;
+        if constexpr (requires(typename Storage::Writer &target,
+                               std::vector<typename Storage::Writer::FreshRow> rows) {
+                          target.put_fresh(std::move(rows));
+                      }) {
+            constexpr std::size_t minimum_fresh_batch = 32;
+            if (!replay && prepared.writes.size() >= minimum_fresh_batch &&
+                prepared.fresh_scalar_writes.size() == prepared.writes.size()) {
+                std::vector<typename Storage::Writer::FreshRow> rows;
+                rows.reserve(prepared.writes.size());
+                // Intern IDs in logical write order before the storage layer sorts keys.
+                for (const auto &value : prepared.writes) {
+                    rows.push_back(Layout::fresh_scalar_row(
+                        writer, value.slot, value.value, prepared.change, continued(value)));
+                }
+                writer.put_fresh(std::move(rows));
+                batched = true;
+            }
+        }
+        if (!batched) {
+            const auto fresh_end = prepared.fresh_scalar_writes.end();
+            auto fresh = replay ? fresh_end : prepared.fresh_scalar_writes.begin();
+            for (std::size_t index = 0; index < prepared.writes.size(); ++index) {
+                const auto &value = prepared.writes[index];
+                const bool prior_slot_known_absent = fresh != fresh_end && *fresh == index;
+                if (prior_slot_known_absent) {
+                    ++fresh;
+                }
+                Layout::write(writer, value.slot, value.value, value.placement, prepared.change,
+                              continued(value), prior_slot_known_absent);
+            }
         }
         for (const auto &value : prepared.store_writes) {
             Layout::write_store(writer, value.property, value.key, value.value);

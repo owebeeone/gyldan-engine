@@ -433,13 +433,12 @@ template <class Storage> struct ModelLayout {
         return {rank, core::Uuid::from_bytes(id)};
     }
 
-    static void write(Writer &writer, InternId instance_id, InternId property, const core::Key &key,
-                      const std::optional<core::Value> &value,
-                      const std::optional<core::KeyedPlacement> &placement = std::nullopt,
-                      std::optional<core::ChangeNumber> change = std::nullopt,
-                      std::optional<core::LayerChange> continued_binding = std::nullopt,
-                      bool prior_slot_known_absent = false) {
-        const auto row = slot_key(instance_id, property, key);
+    static base::Bytes encode_slot(Writer &writer, InternId instance_id, InternId property,
+                                   const core::Key &key, const std::optional<core::Value> &value,
+                                   const std::optional<core::KeyedPlacement> &placement,
+                                   std::optional<core::ChangeNumber> change,
+                                   std::optional<core::LayerChange> continued_binding,
+                                   bool prior_slot_known_absent) {
         auto cell = value_cell(writer, value);
         if (value && (placement || change)) {
             auto run = change;
@@ -481,6 +480,18 @@ template <class Storage> struct ModelLayout {
             base::append(encoded, cell);
             cell = std::move(encoded);
         }
+        return cell;
+    }
+
+    static void write(Writer &writer, InternId instance_id, InternId property, const core::Key &key,
+                      const std::optional<core::Value> &value,
+                      const std::optional<core::KeyedPlacement> &placement = std::nullopt,
+                      std::optional<core::ChangeNumber> change = std::nullopt,
+                      std::optional<core::LayerChange> continued_binding = std::nullopt,
+                      bool prior_slot_known_absent = false) {
+        const auto row = slot_key(instance_id, property, key);
+        const auto cell = encode_slot(writer, instance_id, property, key, value, placement, change,
+                                      continued_binding, prior_slot_known_absent);
         writer.put(model_detail::storage_bytes(row), model_detail::storage_bytes(cell));
     }
 
@@ -494,6 +505,22 @@ template <class Storage> struct ModelLayout {
         const auto property = intern_name(writer, slot.property);
         write(writer, instance_id, property, slot.key, value, placement, change, continued_binding,
               prior_slot_known_absent);
+    }
+
+    static auto fresh_scalar_row(Writer &writer, const core::PropertyRef &slot,
+                                 const std::optional<core::Value> &value,
+                                 std::optional<core::ChangeNumber> change,
+                                 std::optional<core::LayerChange> continued_binding) {
+        const auto instance = intern_uuid(writer, slot.instance);
+        const auto property = intern_name(writer, slot.property);
+        const auto row = slot_key(instance, property, slot.key);
+        const auto cell = encode_slot(writer, instance, property, slot.key, value, std::nullopt,
+                                      change, continued_binding, true);
+        const auto row_bytes = model_detail::storage_bytes(row);
+        const auto cell_bytes = model_detail::storage_bytes(cell);
+        return typename Writer::FreshRow{
+            std::vector<std::byte>(row_bytes.begin(), row_bytes.end()),
+            std::vector<std::byte>(cell_bytes.begin(), cell_bytes.end())};
     }
 
     static base::Bytes store_key(InternId property, const core::Key &key) {

@@ -7,6 +7,7 @@
 #include <optional>
 #include <span>
 #include <utility>
+#include <vector>
 #include <gyldan/base/number.h>
 #include <gyldan/bplus_tree/bplus_tree.h>
 #include <gyldan/bplus_tree/intern_pool.h>
@@ -148,6 +149,7 @@ class UnitStorage {
                                            Width>;
     using Bytes = std::span<const std::byte>;
     using KeyView = bplus_tree::KeyView;
+    using FreshRow = std::pair<std::vector<std::byte>, std::vector<std::byte>>;
     using InternId = engine::InternId;
 
     struct Row {
@@ -512,6 +514,16 @@ class UnitStorage {
         void put(KeyView key, Bytes value) {
             open();
             Index::insert_or_assign(writer_, index_id, index_, key, capture(tx_, value));
+        }
+
+        void put_fresh(std::span<const FreshRow> sorted_rows) {
+            open();
+            std::vector<std::pair<KeyView, Blob>> entries;
+            entries.reserve(sorted_rows.size());
+            for (const auto &[key, value] : sorted_rows) {
+                entries.emplace_back(KeyView(key), capture(tx_, value));
+            }
+            Index::insert_sorted(writer_, index_id, index_, entries);
         }
 
         bool erase(KeyView key) {
