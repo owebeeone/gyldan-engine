@@ -437,14 +437,22 @@ template <class Storage> struct ModelLayout {
                       const std::optional<core::Value> &value,
                       const std::optional<core::KeyedPlacement> &placement = std::nullopt,
                       std::optional<core::ChangeNumber> change = std::nullopt,
-                      std::optional<core::LayerChange> continued_binding = std::nullopt) {
+                      std::optional<core::LayerChange> continued_binding = std::nullopt,
+                      bool prior_slot_known_absent = false) {
         const auto row = slot_key(instance_id, property, key);
         auto cell = value_cell(writer, value);
         if (value && (placement || change)) {
-            const auto prior = slot(writer, instance_id, property, key);
-            const auto run = prior.value == value && prior.run_start ? prior.run_start : change;
-            if (prior.value == value && prior.continued_binding) {
-                continued_binding = prior.continued_binding;
+            auto run = change;
+            if (!prior_slot_known_absent) {
+                const auto prior = slot(writer, instance_id, property, key);
+                if (prior.value == value) {
+                    if (prior.run_start) {
+                        run = prior.run_start;
+                    }
+                    if (prior.continued_binding) {
+                        continued_binding = prior.continued_binding;
+                    }
+                }
             }
             const auto authored = placement && placement->authored;
             const auto repeat = authored && placement->authored->recipe;
@@ -480,10 +488,12 @@ template <class Storage> struct ModelLayout {
                       const std::optional<core::Value> &value,
                       const std::optional<core::KeyedPlacement> &placement = std::nullopt,
                       std::optional<core::ChangeNumber> change = std::nullopt,
-                      std::optional<core::LayerChange> continued_binding = std::nullopt) {
+                      std::optional<core::LayerChange> continued_binding = std::nullopt,
+                      bool prior_slot_known_absent = false) {
         const auto instance_id = intern_uuid(writer, slot.instance);
         const auto property = intern_name(writer, slot.property);
-        write(writer, instance_id, property, slot.key, value, placement, change, continued_binding);
+        write(writer, instance_id, property, slot.key, value, placement, change, continued_binding,
+              prior_slot_known_absent);
     }
 
     static base::Bytes store_key(InternId property, const core::Key &key) {

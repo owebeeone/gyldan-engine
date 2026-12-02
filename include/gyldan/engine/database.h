@@ -1439,7 +1439,8 @@ template <class Factory> class BasicDatabase {
                 } else {
                     direct_authorities = guard_direct_schema(logical, direct_frontier);
                 }
-                auto prepared = logical.prepare(before);
+                const bool allow_fresh_scalar_writes = !open.publication && open.materialized.empty();
+                auto prepared = logical.prepare(before, allow_fresh_scalar_writes);
                 if (!prepared.change) {
                     logical.rollback();
                     release(unit, endpoint, true);

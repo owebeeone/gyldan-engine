@@ -27,6 +27,8 @@ template <class Storage, class Attempt> class Transaction {
         std::vector<SlotDelta> writes;
         std::vector<StoreDelta> store_writes;
         std::vector<core::MapActivation> activations = {};
+        // Indices into writes whose initial scalar value has no prior slot.
+        std::vector<std::size_t> fresh_scalar_writes = {};
     };
 
     enum class MigrationBatchKind { logical, materialization };
@@ -39,6 +41,7 @@ template <class Storage, class Attempt> class Transaction {
         bool store;
         core::OperationNumber number;
         bool old_epoch = false;
+        bool initial_scalar = false;
     };
 
     struct Original {
@@ -268,9 +271,14 @@ template <class Storage, class Attempt> class Transaction {
                                                    const core::PropertyRef &slot, bool store,
                                                    std::optional<core::Value> value,
                                                    bool preserve_ownership = false,
-                                                   std::optional<core::KeyedPlacement> placement = {}) {
+                                                   std::optional<core::KeyedPlacement> placement = {},
+                                                   bool *first_assignment = nullptr) {
         const auto key = operation_key(slot, store);
-        if (const auto *original = originals.find(key)) {
+        const auto *original = originals.find(key);
+        if (first_assignment) {
+            *first_assignment = !original;
+        }
+        if (original) {
             if (preserve_ownership && !original->preserve_ownership) {
                 return originals.with(key, Original{original->value, true, original->placement});
             }
@@ -633,16 +641,22 @@ template <class Storage, class Attempt> class Transaction {
         auto number = next_operation();
         records.push_back(
             {core::Records::create(instance, concept_id), std::nullopt, instance, false, number});
+        const bool ordinary_record = concept_id != core::builtins::concept_id &&
+                                     concept_id != core::builtins::property_id;
         for (const auto &value : values) {
             schema::validate_slot(selected, instance, value.property, value.key, value.value);
             number = number.next();
             core::PropertyRef slot{instance, value.property, value.key};
-            originals = remember_original(std::move(originals), slot, false, std::nullopt);
+            bool first_assignment = false;
+            originals = remember_original(std::move(originals), slot, false, std::nullopt, false,
+                                          std::nullopt, &first_assignment);
+            const bool initial_scalar = first_assignment && ordinary_record && slot.key.is_none() &&
+                                        !value.value.is_reference();
             const auto position = position_for_set(with_pending(std::make_shared<const PendingDelta>(delta)),
                                                    selected, slot);
             delta = delta.with_slot(slot, value.value, position);
             records.push_back({core::Records::set(slot, value.value, position), std::move(slot),
-                               std::nullopt, false, number});
+                               std::nullopt, false, number, false, initial_scalar});
         }
         auto candidate = std::make_shared<const PendingDelta>(std::move(delta));
         if (concept_id == core::builtins::concept_id) {
@@ -716,8 +730,10 @@ template <class Storage, class Attempt> class Transaction {
                {{record, slot, std::nullopt, true, next_operation()}});
     }
 
-    Prepared prepare(core::ChangeNumber after) const {
+    Prepared prepare(core::ChangeNumber after, bool allow_fresh_scalar_writes = false) const {
         require_open();
+        const bool collect_fresh_writes = allow_fresh_scalar_writes && !staged_schema_ &&
+                                          materializations_ == 0;
         Prepared result;
         result.creations = pending_->creation_order();
         std::vector<core::ReplayDecision> decisions;
@@ -762,6 +778,11 @@ template <class Storage, class Attempt> class Transaction {
                             }
                         }
                         if (effective) {
+                            // Only the last assignment reaches this point. An initializer
+                            // qualifies when it was also the first assignment to the slot.
+                            if (collect_fresh_writes && operation.initial_scalar) {
+                                result.fresh_scalar_writes.push_back(result.writes.size());
+                            }
                             result.writes.push_back(*final);
                         }
                     }
@@ -775,6 +796,7 @@ template <class Storage, class Attempt> class Transaction {
         }
         if (schema_edited && !result.writes.empty()) {
             validate_pending_schema(selected, result.writes);
+            result.fresh_scalar_writes.clear();
         }
         result.change = after.next();
         std::vector<core::Uuid> creations;
@@ -858,10 +880,18 @@ template <class Storage, class Attempt> class Transaction {
         for (const auto &value : prepared.creations) {
             Layout::create(writer, value.instance, value.concept_id);
         }
-        for (const auto &value : prepared.writes) {
+        const auto fresh_end = prepared.fresh_scalar_writes.end();
+        auto fresh = replay ? fresh_end : prepared.fresh_scalar_writes.begin();
+        for (std::size_t index = 0; index < prepared.writes.size(); ++index) {
+            const auto &value = prepared.writes[index];
+            const bool prior_slot_known_absent = fresh != fresh_end && *fresh == index;
+            if (prior_slot_known_absent) {
+                ++fresh;
+            }
             const auto continued = publication_base
                 ? publication_base->continued_link_binding(value.slot, value.value) : std::nullopt;
-            Layout::write(writer, value.slot, value.value, value.placement, prepared.change, continued);
+            Layout::write(writer, value.slot, value.value, value.placement, prepared.change, continued,
+                          prior_slot_known_absent);
         }
         for (const auto &value : prepared.store_writes) {
             Layout::write_store(writer, value.property, value.key, value.value);
