@@ -72,7 +72,12 @@ template <class Storage, class Attempt> class Transaction {
     std::uint64_t logical_operations_ = 0;
     std::uint64_t materializations_ = 0;
     bool open_ = true;
+    bool schema_dirty_ = false;
     std::shared_ptr<const View> staged_schema_;
+
+    bool clean_schema() const noexcept {
+        return !schema_dirty_ && !staged_schema_;
+    }
 
     static bool schema_property(core::Uuid kind, std::string_view property) noexcept {
         if (kind == core::builtins::concept_id) {
@@ -171,6 +176,7 @@ template <class Storage, class Attempt> class Transaction {
     class SchemaReader {
         const Transaction &owner_;
         std::shared_ptr<const PendingDelta> pending_;
+        bool schema_clean_ = false;
 
         bool created(core::Uuid instance) const {
             return pending_ &&
@@ -178,17 +184,32 @@ template <class Storage, class Attempt> class Transaction {
         }
 
       public:
-        SchemaReader(const Transaction &owner, std::shared_ptr<const PendingDelta> pending)
-            : owner_(owner), pending_(std::move(pending)) {}
+        SchemaReader(const Transaction &owner, std::shared_ptr<const PendingDelta> pending,
+                     bool schema_clean = false)
+            : owner_(owner), pending_(std::move(pending)), schema_clean_(schema_clean) {}
 
-        core::Uuid concept_of(core::Uuid instance) const {
+        read_index::DerivedSet *derived_set() const {
+            return schema_clean_ ? owner_.base_.derived_set() : nullptr;
+        }
+
+        void report_derived(read_index::DerivedSet::Source source) const {
+            if (schema_clean_) {
+                owner_.base_.report_derived(source);
+            }
+        }
+
+        std::optional<core::Uuid> try_concept_of(core::Uuid instance) const {
             if (pending_) {
                 if (const auto found =
                         pending_->instances.find(model_detail::pending_instance_key(instance))) {
                     return found->concept_id;
                 }
             }
-            if (const auto found = owner_.committed_concept(instance)) {
+            return owner_.committed_concept(instance);
+        }
+
+        core::Uuid concept_of(core::Uuid instance) const {
+            if (const auto found = try_concept_of(instance)) {
                 return *found;
             }
             throw core::KeyError(core::KeyFault::unknown_instance);
@@ -413,6 +434,26 @@ template <class Storage, class Attempt> class Transaction {
                                    : capacity + increment;
             operations_.reserve(std::max(required, grown));
         }
+        bool dirties_schema = schema_dirty_;
+        if (!dirties_schema) {
+            const SchemaReader after(*this, delta);
+            for (const auto &operation : batch) {
+                if (operation.created) {
+                    const auto kind = after.try_concept_of(*operation.created);
+                    if (kind == core::builtins::concept_id || kind == core::builtins::property_id) {
+                        dirties_schema = true;
+                        break;
+                    }
+                }
+                if (operation.slot && !operation.store) {
+                    const auto kind = after.try_concept_of(operation.slot->instance);
+                    if (kind == core::builtins::concept_id || kind == core::builtins::property_id) {
+                        dirties_schema = true;
+                        break;
+                    }
+                }
+            }
+        }
         // Admission of the entire successful call precedes the no-throw install.
         journal_.add_batch(records);
         if (materialization) {
@@ -426,6 +467,7 @@ template <class Storage, class Attempt> class Transaction {
         originals_ = std::move(originals);
         stores_ = std::move(stores);
         pending_ = std::move(delta);
+        schema_dirty_ = dirties_schema;
     }
 
     void validate_candidate(const SchemaReader &view, core::Uuid instance,
@@ -581,7 +623,7 @@ template <class Storage, class Attempt> class Transaction {
     void set(core::PropertyRef slot, core::Value value, bool move_map_entry = false,
              bool old_epoch = false) {
         require_open();
-        const SchemaReader current(*this, pending_);
+        const SchemaReader current(*this, pending_, clean_schema());
         schema::validate_slot(current, slot.instance, slot.property, slot.key, value);
         const auto previous = current.raw_slot(slot);
         // Accepted calls are journalled even when currently equal. Preparation
@@ -616,22 +658,23 @@ template <class Storage, class Attempt> class Transaction {
     void create(core::Uuid instance, core::Uuid concept_id, std::string_view name,
                 std::span<const core::InitialProperty> initial, std::optional<core::Uuid> owner) {
         require_open();
-        const SchemaReader current(*this, pending_);
+        const SchemaReader current(*this, pending_, clean_schema());
         if (current.concept_of(concept_id) != core::builtins::concept_id) {
             throw core::ValueError(core::ValueFault::wrong_value_kind);
         }
-        try {
-            static_cast<void>(current.concept_of(instance));
+        if (current.try_concept_of(instance)) {
             throw core::ValueError(core::ValueFault::conflicting_definition);
-        } catch (const core::KeyError &) {
         }
         auto delta = pending_->with_instance(instance, concept_id);
-        std::vector<core::InitialProperty> values;
-        values.reserve(initial.size() + (name.empty() ? 0U : 1U));
+        std::vector<core::InitialProperty> named_values;
+        std::span<const core::InitialProperty> values = initial;
         if (!name.empty()) {
-            values.push_back({"name", core::Key::none(), core::Value::string(std::string(name))});
+            named_values.reserve(initial.size() + 1U);
+            named_values.push_back(
+                {"name", core::Key::none(), core::Value::string(std::string(name))});
+            named_values.insert(named_values.end(), initial.begin(), initial.end());
+            values = named_values;
         }
-        values.insert(values.end(), initial.begin(), initial.end());
         const bool ordinary_record = concept_id != core::builtins::concept_id &&
                                      concept_id != core::builtins::property_id;
         std::shared_ptr<const PendingDelta> validation_delta;
@@ -644,7 +687,8 @@ template <class Storage, class Attempt> class Transaction {
             }
             validation_delta = std::make_shared<const PendingDelta>(std::move(raw));
         }
-        const SchemaReader selected(*this, std::move(validation_delta));
+        const SchemaReader selected(*this, std::move(validation_delta),
+                                    ordinary_record && clean_schema());
         std::vector<Operation> records;
         records.reserve(1U + values.size() + (owner ? 1U : 0U));
         auto originals = originals_;
@@ -748,7 +792,7 @@ template <class Storage, class Attempt> class Transaction {
         Prepared result;
         result.creations = pending_->creation_order();
         std::vector<core::ReplayDecision> decisions;
-        const SchemaReader selected(*this, pending_);
+        const SchemaReader selected(*this, pending_, clean_schema());
         bool schema_edited = false;
         for (const auto &operation : operations_) {
             bool effective = operation.created.has_value();

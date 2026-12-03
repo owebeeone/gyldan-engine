@@ -1041,6 +1041,153 @@ void intern_batch_matches_sequential_order_and_refuses_preexisting_duplicate() {
     require(refused_existing, "try_create_batch accepted a pre-existing instance UUID");
     w->abort();
 }
+
+void derived_schema_validation_reuses_read_index_and_invalidates_on_schema_edit() {
+    World world;
+    engine::NoJournal journal;
+
+    // 1. Commit a concept with scalar + reference + validator properties and one unfinished sibling.
+    const auto item_concept = world.uuids.next();
+    const auto title_prop = world.uuids.next();
+    const auto count_prop = world.uuids.next();
+    const auto link_prop = world.uuids.next();
+    const auto unfinished_prop = world.uuids.next();
+    const auto schema_change = core::ChangeNumber::first();
+    {
+        auto attempt = journal.begin(world.handle, world.uuids.next());
+        engine::Transaction<Storage, decltype(attempt)> setup(world.view(), world.uuids.next(),
+                                                              std::move(attempt));
+        setup.create(item_concept, core::builtins::concept_id, "Item", {});
+        setup.create_property_definition(
+            title_prop, item_concept, "title",
+            std::vector<core::InitialProperty>{
+                {"property_type", core::Key::none(), core::Value::string("string")},
+            });
+        setup.create_property_definition(
+            count_prop, item_concept, "count",
+            std::vector<core::InitialProperty>{
+                {"property_type", core::Key::none(), core::Value::string("number")},
+                {"validator", core::Key::none(),
+                 core::Value::string(
+                     R"({"op":"ge","left":{"kind":"$self"},"right":{"kind":"literal","type":"integer","data":"0"}})")},
+            });
+        setup.create_property_definition(
+            link_prop, item_concept, "link",
+            std::vector<core::InitialProperty>{
+                {"property_type", core::Key::none(), core::Value::string("concept_instance")},
+                {"target_concept", core::Key::none(), core::Value::reference(item_concept)},
+            });
+        const auto prepared = setup.prepare(core::ChangeNumber::before_first());
+        auto writer = world.storage.begin();
+        decltype(setup)::apply(*writer, prepared);
+        static_cast<void>(writer->commit([&] {
+            require(setup.make_durable(prepared).durability == engine::Durability::confirmed,
+                    "schema setup capture failed");
+        }));
+    }
+
+    // 2. Open a transaction on a ReadIndex-stamped base view and verify DerivedSet reuse.
+    engine::read_index::ReadIndex index;
+    const auto stamped_view = View(
+        {{world.handle, schema_change, world.storage.latest(),
+          index.attest(world.handle, schema_change)}},
+        world.identity);
+    {
+        auto attempt = journal.begin(world.handle, world.uuids.next());
+        engine::Transaction<Storage, decltype(attempt)> tx(stamped_view, world.uuids.next(),
+                                                           std::move(attempt));
+        const auto first_item = world.uuids.next();
+        const auto second_item = world.uuids.next();
+        const std::vector<core::InitialProperty> first_props{
+            {"title", core::Key::none(), core::Value::string("alpha")},
+            {"count", core::Key::none(), number(7)},
+        };
+        tx.create(first_item, item_concept, "", first_props);
+        // Same-transaction reference target must validate while using DerivedSet.
+        const std::vector<core::InitialProperty> second_props{
+            {"title", core::Key::none(), core::Value::string("beta")},
+            {"count", core::Key::none(), number(3)},
+            {"link", core::Key::none(), core::Value::reference(first_item)},
+        };
+        tx.create(second_item, item_concept, "", second_props);
+        if constexpr (engine::read_index::read_index_build ==
+                      engine::read_index::Build::with_index) {
+            require(!index.statistics().derived_hits.is_none(),
+                    "Transaction::create did not reuse ReadIndex DerivedSet");
+        }
+
+        // Validator failure and wrong value kind are still rejected.
+        bool refused_validator = false;
+        try {
+            tx.set({second_item, "count", core::Key::none()}, number(-1));
+        } catch (const core::ValueError &error) {
+            refused_validator = error.reason() == core::ValueFault::validator_failed;
+        }
+        require(refused_validator, "validator rule not enforced on DerivedSet path");
+
+        // Refused schema edit must not break subsequent writes.
+        bool refused_schema = false;
+        try {
+            tx.set({title_prop, "property_type", core::Key::none()},
+                   core::Value::string("not-a-type"));
+        } catch (const core::ValueError &) {
+            refused_schema = true;
+        }
+        require(refused_schema, "invalid property_type was accepted");
+        tx.set({first_item, "title", core::Key::none()}, core::Value::string("alpha-2"));
+
+        // Accepted same-transaction schema edit must invalidate DerivedSet reuse immediately.
+        const auto note_prop = world.uuids.next();
+        tx.create_property_definition(
+            note_prop, item_concept, "note",
+            std::vector<core::InitialProperty>{
+                {"property_type", core::Key::none(), core::Value::string("string")},
+            });
+        const auto third_item = world.uuids.next();
+        const std::vector<core::InitialProperty> third_props{
+            {"title", core::Key::none(), core::Value::string("gamma")},
+            {"note", core::Key::none(), core::Value::string("fresh-schema")},
+        };
+        tx.create(third_item, item_concept, "", third_props);
+        require(tx.view().try_get(third_item, "note") == core::Value::string("fresh-schema"),
+                "same-tx added property not visible after schema edit");
+        tx.rollback();
+    }
+
+    // 3. Unfinished sibling property (missing property_type) falls back cleanly on stamped view.
+    {
+        auto writer = world.storage.begin();
+        Layout::create(*writer, unfinished_prop, core::builtins::property_id);
+        Layout::write(*writer, {unfinished_prop, "name", core::Key::none()},
+                      core::Value::string("unfinished"));
+        Layout::write(*writer, {item_concept, "properties", core::Key::text("unfinished")},
+                      core::Value::reference(unfinished_prop));
+        static_cast<void>(writer->commit());
+    }
+    engine::read_index::ReadIndex damaged_index;
+    const auto damaged_change = schema_change.next();
+    const auto damaged_view = View(
+        {{world.handle, damaged_change, world.storage.latest(),
+          damaged_index.attest(world.handle, damaged_change)}},
+        world.identity);
+    {
+        auto attempt = journal.begin(world.handle, world.uuids.next());
+        engine::Transaction<Storage, decltype(attempt)> tx(damaged_view, world.uuids.next(),
+                                                           std::move(attempt));
+        const auto item = world.uuids.next();
+        tx.create(item, item_concept, "",
+                  std::vector<core::InitialProperty>{
+                      {"title", core::Key::none(), core::Value::string("ok")}});
+        bool threw_unknown_type = false;
+        try {
+            tx.set({item, "unfinished", core::Key::none()}, core::Value::null());
+        } catch (const core::ValueError &error) {
+            threw_unknown_type = error.reason() == core::ValueFault::unknown_property_type;
+        }
+        require(threw_unknown_type, "unfinished sibling property did not throw unknown_property_type");
+        tx.rollback();
+    }
+}
 } // namespace
 
 int main() {
@@ -1054,6 +1201,7 @@ int main() {
         writes_retain_first_original_and_prepare_never_reads_storage();
         ordinary_create_self_ref_keyed_cross_validation_and_duplicate_scalar();
         intern_batch_matches_sequential_order_and_refuses_preexisting_duplicate();
+        derived_schema_validation_reuses_read_index_and_invalidates_on_schema_edit();
     } catch (const std::exception &error) {
         std::cerr << error.what() << '\n';
         return 1;

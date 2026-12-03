@@ -4,6 +4,7 @@
 // derive from published state.
 #pragma once
 #include <algorithm>
+#include <memory>
 #include <optional>
 #include <span>
 #include <string>
@@ -393,13 +394,21 @@ std::vector<PropertyDefinition> definitions_direct(const Reader &view, Uuid id, 
                                                    bool for_write);
 
 template <class Reader>
-std::vector<PropertyDefinition> definitions(const Reader &view, Uuid id, Purpose purpose,
-                                            bool for_write = false) {
+std::shared_ptr<const std::vector<PropertyDefinition>>
+definitions_shared(const Reader &view, Uuid id, Purpose purpose, bool for_write = false) {
     return read_index::derived_fact(
         view,
         purpose == Purpose::reading && !for_write ? read_index::derived_of(view) : nullptr,
-        read_index::DerivedSet::definitions(), id,
-        [&] { return definitions_direct(view, id, purpose, for_write); });
+        read_index::DerivedSet::definitions(), id, [&] {
+            return std::make_shared<const std::vector<PropertyDefinition>>(
+                definitions_direct(view, id, purpose, for_write));
+        });
+}
+
+template <class Reader>
+std::vector<PropertyDefinition> definitions(const Reader &view, Uuid id, Purpose purpose,
+                                            bool for_write = false) {
+    return *definitions_shared(view, id, purpose, for_write);
 }
 
 template <class Reader>
@@ -475,16 +484,16 @@ std::optional<PropertyDefinition> property_definition(const Reader &view, Uuid i
         // The concept's whole definition list is kept once. If a sibling
         // definition is damaged the list cannot be computed; nothing is kept
         // and this property is resolved alone, as it is without the index.
-        std::optional<std::vector<PropertyDefinition>> all;
+        std::shared_ptr<const std::vector<PropertyDefinition>> all;
         try {
-            all = detail::definitions(view, id, detail::Purpose::reading);
+            all = detail::definitions_shared(view, id, detail::Purpose::reading);
         } catch (...) {
             all.reset();
         }
         if (all) {
-            for (auto &definition : *all) {
+            for (const auto &definition : *all) {
                 if (definition.name == name) {
-                    return std::move(definition);
+                    return definition;
                 }
             }
             return std::nullopt;
@@ -506,14 +515,35 @@ void validate_value(const Reader &view, Uuid instance, std::string_view property
                     const Value &value) {
     core::require_property_name(property);
     const auto concept_id = view.concept_of(instance);
-    const auto references = detail::definition_refs(view, concept_id, detail::Purpose::reading);
-    const auto reference =
-        std::ranges::find_if(references, [&](const auto &item) { return item.first == property; });
-    if (reference == references.end()) {
-        throw core::ValueError(core::ValueFault::wrong_value_kind);
+    const PropertyDefinition *definition = nullptr;
+    std::shared_ptr<const std::vector<PropertyDefinition>> all;
+    if (read_index::derived_of(view)) {
+        try {
+            all = detail::definitions_shared(view, concept_id, detail::Purpose::reading);
+        } catch (...) {
+            all.reset();
+        }
+        if (all) {
+            const auto found = std::ranges::find_if(
+                *all, [&](const PropertyDefinition &item) { return item.name == property; });
+            if (found == all->end()) {
+                throw core::ValueError(core::ValueFault::wrong_value_kind);
+            }
+            definition = &*found;
+        }
     }
-    const auto definition = detail::definition(view, reference->second, reference->first, true);
-    detail::validate_definition_value(definition, value);
+    std::optional<PropertyDefinition> direct;
+    if (!definition) {
+        const auto references = detail::definition_refs(view, concept_id, detail::Purpose::reading);
+        const auto reference = std::ranges::find_if(
+            references, [&](const auto &item) { return item.first == property; });
+        if (reference == references.end()) {
+            throw core::ValueError(core::ValueFault::wrong_value_kind);
+        }
+        direct = detail::definition(view, reference->second, reference->first, true);
+        definition = &*direct;
+    }
+    detail::validate_definition_value(*definition, value);
     if (!value.is_reference() || value.is_null_reference()) {
         return;
     }
@@ -523,7 +553,7 @@ void validate_value(const Reader &view, Uuid instance, std::string_view property
     } catch (const core::KeyError &) {
         throw core::ValueError(core::ValueFault::wrong_reference_target);
     }
-    if (definition.target_concept && !concept_is_a(view, actual, *definition.target_concept)) {
+    if (definition->target_concept && !concept_is_a(view, actual, *definition->target_concept)) {
         throw core::ValueError(core::ValueFault::wrong_reference_target);
     }
 }

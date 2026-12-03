@@ -65,8 +65,8 @@ class DerivedSet {
         return &DerivedSet::definition_refs_;
     }
 
-    static constexpr ByConcept<std::vector<core::PropertyDefinition>> DerivedSet::*
-    definitions() noexcept {
+    static constexpr ByConcept<std::shared_ptr<const std::vector<core::PropertyDefinition>>>
+        DerivedSet::*definitions() noexcept {
         return &DerivedSet::definitions_;
     }
 
@@ -100,7 +100,7 @@ class DerivedSet {
     std::mutex mutex_;
     ByConcept<std::vector<core::Uuid>> ancestry_;
     ByConcept<std::vector<std::pair<std::string, core::Uuid>>> definition_refs_;
-    ByConcept<std::vector<core::PropertyDefinition>> definitions_;
+    ByConcept<std::shared_ptr<const std::vector<core::PropertyDefinition>>> definitions_;
     std::unordered_map<std::string, std::optional<core::Uuid>> concepts_by_name_;
 };
 
