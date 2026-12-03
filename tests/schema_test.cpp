@@ -1,3 +1,4 @@
+#include <cstddef>
 #include <cstdint>
 #include <iostream>
 #include <map>
@@ -400,6 +401,57 @@ void malformed_cycle_default_and_parent_kind_are_detected() {
     refuses<base::Damaged>(base::Damage::invalid_value,
                            [&] { schema::concept_is_a(world, id(3), id(2)); });
 }
+
+void indexed_single_property_lookups_do_not_expand_siblings() {
+    struct IndexedWorld : World {
+        mutable engine::read_index::DerivedSet derived;
+        mutable std::map<Uuid, std::size_t> type_reads;
+
+        engine::read_index::DerivedSet *derived_set() const { return &derived; }
+
+        std::optional<Value> try_get(Uuid identity, std::string_view name, const Key &key) const {
+            if (name == "property_type") {
+                ++type_reads[identity];
+            }
+            return World::try_get(identity, name, key);
+        }
+    } world;
+
+    world.concept_type(id(1), "First");
+    world.add(id(2), id(1));
+    world.definition(id(3), "active", core::PropertyType::string);
+    world.definition(id(4), "sibling", core::PropertyType::string);
+    world.add(id(5), core::builtins::property_id);
+    world.attach(id(1), "active", id(3));
+    world.attach(id(1), "sibling", id(4));
+    world.attach(id(1), "unfinished", id(5));
+
+    schema::validate_value(world, id(2), "active", Value::string("first"));
+    schema::validate_value(world, id(2), "active", Value::string("second"));
+    const auto active = schema::property_definition(world, id(1), "active");
+    require(active && active->definition == id(3), "indexed property lookup lost its definition");
+    require(world.type_reads[id(3)] == 1 && world.type_reads[id(4)] == 0 &&
+                world.type_reads[id(5)] == 0,
+            "single-property lookup expanded siblings or did not reuse the definition");
+
+    world.concept_type(id(6), "Second");
+    world.add(id(7), id(6));
+    world.definition(id(8), "active", core::PropertyType::boolean);
+    world.attach(id(6), "active", id(8));
+    schema::validate_value(world, id(7), "active", Value::boolean(true));
+    refuses<core::ValueError>(core::ValueFault::wrong_value_kind, [&] {
+        schema::validate_value(world, id(7), "active", Value::string("wrong concept"));
+    });
+    refuses<core::ValueError>(core::ValueFault::unknown_property_type, [&] {
+        schema::validate_value(world, id(2), "unfinished", Value::null());
+    });
+    refuses<base::Damaged>(base::Damage::missing, [&] {
+        schema::property_definition(world, id(1), "unfinished");
+    });
+    refuses<base::Damaged>(base::Damage::missing, [&] {
+        schema::all_property_definitions(world, id(1));
+    });
+}
 } // namespace
 
 int main() {
@@ -416,6 +468,7 @@ int main() {
         validator_metadata_refuses_invalid_rules_values_and_names();
         schema_names_and_malformed_reached_data_are_distinct();
         malformed_cycle_default_and_parent_kind_are_detected();
+        indexed_single_property_lookups_do_not_expand_siblings();
     } catch (const std::exception &error) {
         std::cerr << error.what() << '\n';
         return 1;

@@ -53,8 +53,15 @@ class EntryLimit : public base::TypedNumber<EntryLimit, std::uint64_t> {
 };
 
 class DerivedSet {
+    struct KeepAll {
+        constexpr bool operator()(const auto &) const noexcept { return true; }
+    };
+
   public:
     template <class Value> using ByConcept = std::unordered_map<core::Uuid, Value>;
+    using PropertyKey = std::pair<core::Uuid, std::string>;
+    using PropertyDefinitions =
+        std::map<PropertyKey, std::shared_ptr<const core::PropertyDefinition>>;
 
     static constexpr ByConcept<std::vector<core::Uuid>> DerivedSet::*ancestry() noexcept {
         return &DerivedSet::ancestry_;
@@ -70,6 +77,10 @@ class DerivedSet {
         return &DerivedSet::definitions_;
     }
 
+    static constexpr PropertyDefinitions DerivedSet::*property_definitions() noexcept {
+        return &DerivedSet::property_definitions_;
+    }
+
     static constexpr std::unordered_map<std::string, std::optional<core::Uuid>> DerivedSet::*
     concepts_by_name() noexcept {
         return &DerivedSet::concepts_by_name_;
@@ -78,10 +89,11 @@ class DerivedSet {
     enum class Source { kept, computed };
 
     // The kept fact for `key`, or the result of `compute`, which is then kept.
-    // A computation that throws keeps nothing. Two readers may compute one
-    // fact at once; they compute the same value and the first is kept.
-    template <class Map, class Key, class Compute, class Report>
-    auto fact(Map DerivedSet::*table, const Key &key, Compute &&compute, Report &&report) {
+    // A computation that throws or is declined by `keep` retains nothing. Two
+    // readers may compute one fact at once and keep the first result.
+    template <class Map, class Key, class Compute, class Report, class Keep = KeepAll>
+    auto fact(Map DerivedSet::*table, const Key &key, Compute &&compute, Report &&report,
+              Keep keep = {}) {
         {
             const std::lock_guard lock(mutex_);
             const auto found = (this->*table).find(key);
@@ -92,6 +104,9 @@ class DerivedSet {
         }
         auto value = compute();
         report(Source::computed);
+        if (!keep(value)) {
+            return value;
+        }
         const std::lock_guard lock(mutex_);
         return (this->*table).try_emplace(key, std::move(value)).first->second;
     }
@@ -101,6 +116,7 @@ class DerivedSet {
     ByConcept<std::vector<core::Uuid>> ancestry_;
     ByConcept<std::vector<std::pair<std::string, core::Uuid>>> definition_refs_;
     ByConcept<std::shared_ptr<const std::vector<core::PropertyDefinition>>> definitions_;
+    PropertyDefinitions property_definitions_;
     std::unordered_map<std::string, std::optional<core::Uuid>> concepts_by_name_;
 };
 

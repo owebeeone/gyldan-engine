@@ -391,34 +391,51 @@ std::vector<std::pair<std::string, Uuid>> definition_refs_direct(const Reader &v
 
 template <class Reader>
 std::vector<PropertyDefinition> definitions_direct(const Reader &view, Uuid id, Purpose purpose,
-                                                   bool for_write);
-
-template <class Reader>
-std::shared_ptr<const std::vector<PropertyDefinition>>
-definitions_shared(const Reader &view, Uuid id, Purpose purpose, bool for_write = false) {
-    return read_index::derived_fact(
-        view,
-        purpose == Purpose::reading && !for_write ? read_index::derived_of(view) : nullptr,
-        read_index::DerivedSet::definitions(), id, [&] {
-            return std::make_shared<const std::vector<PropertyDefinition>>(
-                definitions_direct(view, id, purpose, for_write));
-        });
-}
-
-template <class Reader>
-std::vector<PropertyDefinition> definitions(const Reader &view, Uuid id, Purpose purpose,
-                                            bool for_write = false) {
-    return *definitions_shared(view, id, purpose, for_write);
-}
-
-template <class Reader>
-std::vector<PropertyDefinition> definitions_direct(const Reader &view, Uuid id, Purpose purpose,
                                                    bool for_write) {
     std::vector<PropertyDefinition> result;
     for (auto [name, reference] : definition_refs(view, id, purpose)) {
         result.push_back(definition(view, reference, std::move(name), for_write));
     }
     return result;
+}
+
+template <class Reader>
+std::vector<PropertyDefinition> definitions(const Reader &view, Uuid id, Purpose purpose,
+                                            bool for_write = false) {
+    auto *set = purpose == Purpose::reading && !for_write ? read_index::derived_of(view) : nullptr;
+    if (!set) {
+        return definitions_direct(view, id, purpose, for_write);
+    }
+    return *read_index::derived_fact(view, set, read_index::DerivedSet::definitions(), id, [&] {
+        return std::make_shared<const std::vector<PropertyDefinition>>(
+            definitions_direct(view, id, purpose, for_write));
+    });
+}
+
+template <class Reader>
+std::optional<PropertyDefinition> named_definition(const Reader &view, Uuid id,
+                                                   std::string_view name, bool for_write) {
+    for (const auto &[slot, reference] : definition_refs(view, id, Purpose::reading)) {
+        if (slot == name) {
+            return definition(view, reference, slot, for_write);
+        }
+    }
+    return std::nullopt;
+}
+
+template <class Reader>
+std::shared_ptr<const PropertyDefinition> named_definition_shared(
+    const Reader &view, read_index::DerivedSet &set, Uuid id, std::string_view name, bool for_write) {
+    // An unfinished definition keeps the direct read/write error, and
+    // arbitrary requests for absent names do not fill the cache.
+    return set.fact(
+        read_index::DerivedSet::property_definitions(),
+        read_index::DerivedSet::PropertyKey{id, std::string(name)}, [&] {
+            auto found = named_definition(view, id, name, for_write);
+            return found ? std::make_shared<const PropertyDefinition>(std::move(*found))
+                         : std::shared_ptr<const PropertyDefinition>{};
+        }, [&](auto source) { read_index::report_derived(view, source); },
+        [](const auto &found) { return static_cast<bool>(found); });
 }
 
 template <class Reader> class WithSlot {
@@ -480,32 +497,11 @@ template <class Reader>
 std::optional<PropertyDefinition> property_definition(const Reader &view, Uuid id,
                                                       std::string_view name) {
     core::require_property_name(name);
-    if (read_index::derived_of(view)) {
-        // The concept's whole definition list is kept once. If a sibling
-        // definition is damaged the list cannot be computed; nothing is kept
-        // and this property is resolved alone, as it is without the index.
-        std::shared_ptr<const std::vector<PropertyDefinition>> all;
-        try {
-            all = detail::definitions_shared(view, id, detail::Purpose::reading);
-        } catch (...) {
-            all.reset();
-        }
-        if (all) {
-            for (const auto &definition : *all) {
-                if (definition.name == name) {
-                    return definition;
-                }
-            }
-            return std::nullopt;
-        }
+    if (auto *set = read_index::derived_of(view)) {
+        const auto found = detail::named_definition_shared(view, *set, id, name, false);
+        return found ? std::optional(*found) : std::nullopt;
     }
-    for (auto [slot, reference] :
-         detail::definition_refs_direct(view, id, detail::Purpose::reading)) {
-        if (slot == name) {
-            return detail::definition(view, reference, std::move(slot));
-        }
-    }
-    return std::nullopt;
+    return detail::named_definition(view, id, name, false);
 }
 
 // Checks one ordinary value; it never changes the reader. Required/default are
@@ -515,33 +511,18 @@ void validate_value(const Reader &view, Uuid instance, std::string_view property
                     const Value &value) {
     core::require_property_name(property);
     const auto concept_id = view.concept_of(instance);
-    const PropertyDefinition *definition = nullptr;
-    std::shared_ptr<const std::vector<PropertyDefinition>> all;
-    if (read_index::derived_of(view)) {
-        try {
-            all = detail::definitions_shared(view, concept_id, detail::Purpose::reading);
-        } catch (...) {
-            all.reset();
-        }
-        if (all) {
-            const auto found = std::ranges::find_if(
-                *all, [&](const PropertyDefinition &item) { return item.name == property; });
-            if (found == all->end()) {
-                throw core::ValueError(core::ValueFault::wrong_value_kind);
-            }
-            definition = &*found;
-        }
-    }
+    std::shared_ptr<const PropertyDefinition> shared;
     std::optional<PropertyDefinition> direct;
+    const PropertyDefinition *definition = nullptr;
+    if (auto *set = read_index::derived_of(view)) {
+        shared = detail::named_definition_shared(view, *set, concept_id, property, true);
+        definition = shared.get();
+    } else {
+        direct = detail::named_definition(view, concept_id, property, true);
+        definition = direct ? &*direct : nullptr;
+    }
     if (!definition) {
-        const auto references = detail::definition_refs(view, concept_id, detail::Purpose::reading);
-        const auto reference = std::ranges::find_if(
-            references, [&](const auto &item) { return item.first == property; });
-        if (reference == references.end()) {
-            throw core::ValueError(core::ValueFault::wrong_value_kind);
-        }
-        direct = detail::definition(view, reference->second, reference->first, true);
-        definition = &*direct;
+        throw core::ValueError(core::ValueFault::wrong_value_kind);
     }
     detail::validate_definition_value(*definition, value);
     if (!value.is_reference() || value.is_null_reference()) {
