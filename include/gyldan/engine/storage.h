@@ -1,11 +1,14 @@
 #pragma once
 
+#include <algorithm>
 #include <cstring>
 #include <functional>
 #include <limits>
 #include <memory>
 #include <optional>
 #include <span>
+#include <string_view>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 #include <gyldan/base/number.h>
@@ -151,6 +154,11 @@ class UnitStorage {
     using KeyView = bplus_tree::KeyView;
     using FreshRow = std::pair<std::vector<std::byte>, std::vector<std::byte>>;
     using InternId = engine::InternId;
+
+    struct InternResult {
+        InternId id;
+        bool created;
+    };
 
     struct Row {
         KeyView key;
@@ -487,6 +495,91 @@ class UnitStorage {
             return id;
         }
 
+        std::vector<InternResult> intern_batch(std::span<const KeyView> keys) {
+            open();
+            std::vector<InternResult> results;
+            results.reserve(keys.size());
+            if (keys.empty()) {
+                return results;
+            }
+            struct KeyHash {
+                using is_transparent = void;
+
+                std::size_t operator()(std::string_view value) const noexcept {
+                    return std::hash<std::string_view>{}(value);
+                }
+            };
+            const auto as_text = [](KeyView key) noexcept -> std::string_view {
+                return key.empty()
+                           ? std::string_view{}
+                           : std::string_view(reinterpret_cast<const char *>(key.data()),
+                                              key.size());
+            };
+            struct PendingMiss {
+                KeyView key;
+                InternId id;
+            };
+            std::unordered_map<std::string_view, InternId, KeyHash, std::equal_to<>> seen;
+            seen.reserve(keys.size());
+            std::vector<PendingMiss> misses;
+            misses.reserve(keys.size());
+            std::uint64_t next = next_intern_;
+            for (const auto key : keys) {
+                const auto text = as_text(key);
+                if (const auto cached = seen.find(text); cached != seen.end()) {
+                    results.push_back({cached->second, false});
+                    continue;
+                }
+                if (const auto found = find_intern(key)) {
+                    seen.emplace(text, *found);
+                    results.push_back({*found, false});
+                    continue;
+                }
+                if (next == std::numeric_limits<std::uint64_t>::max()) {
+                    throw store::AllocationRefused(store::AllocationFault::no_room);
+                }
+                const auto id = InternIdCodec::from_external(next);
+                ++next;
+                seen.emplace(text, id);
+                misses.push_back({key, id});
+                results.push_back({id, true});
+            }
+            if (misses.empty()) {
+                return results;
+            }
+            std::vector<std::size_t> forward_order;
+            forward_order.reserve(misses.size());
+            for (std::size_t i = 0; i < misses.size(); ++i) {
+                forward_order.push_back(i);
+            }
+            std::ranges::sort(forward_order, [&](std::size_t left, std::size_t right) {
+                return bplus_tree::detail::byte_order(misses[left].key, misses[right].key) < 0;
+            });
+            typename Binding::Mutation operation(writer_);
+            std::vector<bplus_tree::CanonicalKey<Binding>> canonicals;
+            canonicals.reserve(misses.size());
+            std::vector<std::pair<InternId, typename Binding::Ref>> reverse_entries;
+            reverse_entries.reserve(misses.size());
+            for (const auto &miss : misses) {
+                canonicals.push_back(Pool::prepare_unpooled(operation, miss.key));
+                reverse_entries.emplace_back(miss.id, canonicals.back().reference(operation));
+            }
+            std::vector<std::pair<bplus_tree::CanonicalKey<Binding>, InternId>> forward_entries;
+            forward_entries.reserve(misses.size());
+            for (const auto idx : forward_order) {
+                forward_entries.emplace_back(canonicals[idx], misses[idx].id);
+            }
+            const auto forward = InternForward::prepare_sorted_batch(
+                operation, intern_forward_id, interns_, forward_entries);
+            const auto reverse = InternReverse::prepare_sorted_batch(
+                operation, intern_reverse_id, intern_values_, reverse_entries);
+            std::move(operation).commit();
+            interns_ = forward;
+            intern_values_ = reverse;
+            next_intern_ = next;
+            return results;
+        }
+
         std::optional<Bytes> get(KeyView key) {
             open();
             const auto found = Index::find(writer_.tree(index_id), index_, key);
@@ -524,6 +617,12 @@ class UnitStorage {
             entries.reserve(sorted_rows.size());
             for (const auto &[key, value] : sorted_rows) {
                 entries.emplace_back(KeyView(key), capture(tx_, value));
+            }
+            const auto less = [](const auto &left, const auto &right) {
+                return bplus_tree::detail::byte_order(left.first, right.first) < 0;
+            };
+            if (!std::ranges::is_sorted(entries, less)) {
+                std::ranges::sort(entries, less);
             }
             Index::insert_sorted(writer_, index_id, index_, entries);
         }

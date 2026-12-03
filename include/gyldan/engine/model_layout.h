@@ -9,6 +9,7 @@
 #include <optional>
 #include <span>
 #include <string>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 #include <gyldan/core/definition.h>
@@ -452,9 +453,61 @@ template <class Storage> struct ModelLayout {
                 order = order.next();
             }
         };
-        if constexpr (requires(Writer &target, std::vector<typename Writer::FreshRow> rows) {
+        if constexpr (requires(Writer &target, std::span<const typename Storage::KeyView> keys,
+                               std::vector<typename Writer::FreshRow> rows) {
+                          target.intern_batch(keys);
                           target.put_fresh(std::move(rows));
                       }) {
+            // Intern all instance and concept UUIDs in exact authored order through one
+            // replayable batch, then submit Index::instance + both creation indexes together.
+            constexpr std::size_t uuid_pool_size = 17;
+            std::vector<std::byte> uuid_slab;
+            uuid_slab.reserve(creations.size() * 2 * uuid_pool_size);
+            const auto append_uuid = [&uuid_slab](core::Uuid id) {
+                uuid_slab.push_back(std::byte{1});
+                const auto raw = id.bytes();
+                for (const auto byte : raw) {
+                    uuid_slab.push_back(static_cast<std::byte>(byte));
+                }
+            };
+            for (const auto &creation : creations) {
+                append_uuid(creation.instance);
+                append_uuid(creation.concept_id);
+            }
+            std::vector<typename Storage::KeyView> uuid_views;
+            uuid_views.reserve(creations.size() * 2);
+            for (std::size_t i = 0; i < creations.size() * 2; ++i) {
+                uuid_views.emplace_back(uuid_slab.data() + i * uuid_pool_size, uuid_pool_size);
+            }
+            const auto interned = writer.intern_batch(uuid_views);
+
+            std::vector<typename Writer::FreshRow> rows;
+            rows.reserve(creations.size() * 3);
+            std::unordered_set<std::uint64_t> seen_instances;
+            seen_instances.reserve(creations.size());
+            const auto collect = [&rows](base::ByteView key, base::ByteView value) {
+                rows.push_back(fresh_row(key, value));
+            };
+            for (std::size_t i = 0; i < creations.size(); ++i) {
+                const auto id_result = interned[i * 2];
+                const auto concept_id = interned[i * 2 + 1].id;
+                if (!seen_instances.insert(InternIdCodec::to_external(id_result.id)).second) {
+                    throw core::ValueError(core::ValueFault::conflicting_definition);
+                }
+                const auto key = id_result.created
+                                     ? prefix(Index::instance, id_result.id)
+                                     : require_absent_instance_key(writer, id_result.id);
+                base::Bytes cell;
+                model_detail::append_word(cell, InternIdCodec::to_external(concept_id));
+                model_detail::append_word(cell, CreationNumberCodec::to_external(order));
+                collect(key, cell);
+                emit_creation_index_rows(id_result.id, concept_id, order, collect);
+                order = order.next();
+            }
+            writer.put_fresh(std::move(rows));
+        } else if constexpr (requires(Writer &target, std::vector<typename Writer::FreshRow> rows) {
+                                 target.put_fresh(std::move(rows));
+                             }) {
             // Keep primary rows and identity allocation in authored order. The
             // writer sorts the creation indexes for one private, replayable batch.
             std::vector<typename Writer::FreshRow> rows;

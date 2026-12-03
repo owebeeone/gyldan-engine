@@ -971,6 +971,76 @@ void ordinary_create_self_ref_keyed_cross_validation_and_duplicate_scalar() {
     require(committed.try_get(dup_node, "label") == core::Value::string("second"),
             "duplicate scalar create did not commit final value");
 }
+
+void intern_batch_matches_sequential_order_and_refuses_preexisting_duplicate() {
+    World seq_world;
+    World batch_world;
+    std::vector<std::string> raw_keys;
+    raw_keys.reserve(120);
+    for (int i = 0; i < 80; ++i) {
+        raw_keys.push_back("k-" + std::to_string(1000 + ((i * 37) % 80)));
+    }
+    // Include repeated keys and a pre-interned seed key.
+    raw_keys.push_back("seed-existing");
+    raw_keys.push_back("k-1000");
+    raw_keys.push_back("brand-new-tail");
+    raw_keys.push_back("brand-new-tail");
+
+    const auto as_view = [](const std::string &s) {
+        return Storage::KeyView(reinterpret_cast<const std::byte *>(s.data()), s.size());
+    };
+    {
+        auto sw = seq_world.storage.begin();
+        auto bw = batch_world.storage.begin();
+        const auto s_seed = sw->intern(as_view("seed-existing"));
+        const auto b_seed = bw->intern(as_view("seed-existing"));
+        require(s_seed == b_seed, "seed intern id diverged");
+
+        std::vector<engine::InternId> seq_ids;
+        seq_ids.reserve(raw_keys.size());
+        for (const auto &k : raw_keys) {
+            seq_ids.push_back(sw->intern(as_view(k)));
+        }
+
+        std::vector<Storage::KeyView> views;
+        views.reserve(raw_keys.size());
+        for (const auto &k : raw_keys) {
+            views.push_back(as_view(k));
+        }
+        const auto batch_res = bw->intern_batch(views);
+        require(batch_res.size() == seq_ids.size(), "intern_batch result length mismatch");
+        for (std::size_t i = 0; i < seq_ids.size(); ++i) {
+            require(batch_res[i].id == seq_ids[i], "intern_batch assigned different InternId");
+        }
+        // "seed-existing" was already present, second "brand-new-tail" is a within-batch dup.
+        require(!batch_res[80].created, "pre-existing key reported created=true");
+        require(batch_res[82].created && !batch_res[83].created,
+                "within-batch duplicate reported wrong created flag");
+        static_cast<void>(sw->commit());
+        static_cast<void>(bw->commit());
+    }
+
+    // Verify try_create_batch refuses a pre-existing instance UUID mixed with brand-new UUIDs.
+    const auto existing_id = batch_world.uuids.next();
+    {
+        auto w = batch_world.storage.begin();
+        Layout::create(*w, existing_id, core::builtins::concept_id);
+        static_cast<void>(w->commit());
+    }
+    const std::vector<engine::InstanceDelta> mixed{
+        {batch_world.uuids.next(), core::builtins::concept_id},
+        {existing_id, core::builtins::concept_id},
+    };
+    auto w = batch_world.storage.begin();
+    bool refused_existing = false;
+    try {
+        static_cast<void>(Layout::try_create_batch(*w, mixed));
+    } catch (const core::ValueError &error) {
+        refused_existing = error.reason() == core::ValueFault::conflicting_definition;
+    }
+    require(refused_existing, "try_create_batch accepted a pre-existing instance UUID");
+    w->abort();
+}
 } // namespace
 
 int main() {
@@ -983,6 +1053,7 @@ int main() {
         journal_admission_failure_preserves_call_state();
         writes_retain_first_original_and_prepare_never_reads_storage();
         ordinary_create_self_ref_keyed_cross_validation_and_duplicate_scalar();
+        intern_batch_matches_sequential_order_and_refuses_preexisting_duplicate();
     } catch (const std::exception &error) {
         std::cerr << error.what() << '\n';
         return 1;
