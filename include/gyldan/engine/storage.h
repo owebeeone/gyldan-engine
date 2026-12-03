@@ -502,13 +502,6 @@ class UnitStorage {
             if (keys.empty()) {
                 return results;
             }
-            struct KeyHash {
-                using is_transparent = void;
-
-                std::size_t operator()(std::string_view value) const noexcept {
-                    return std::hash<std::string_view>{}(value);
-                }
-            };
             const auto as_text = [](KeyView key) noexcept -> std::string_view {
                 return key.empty()
                            ? std::string_view{}
@@ -519,7 +512,7 @@ class UnitStorage {
                 KeyView key;
                 InternId id;
             };
-            std::unordered_map<std::string_view, InternId, KeyHash, std::equal_to<>> seen;
+            std::unordered_map<std::string_view, InternId> seen;
             seen.reserve(keys.size());
             std::vector<PendingMiss> misses;
             misses.reserve(keys.size());
