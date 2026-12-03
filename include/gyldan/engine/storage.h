@@ -610,8 +610,9 @@ class UnitStorage {
             return Store::Map::allocation_size(options) <= allocation_limit &&
                    Model::Slots::allocation_size(options) <= nested_limit &&
                    Model::HistoryDomain::allocation_size(options) <= nested_limit;
+        } else {
+            return true;
         }
-        return true;
     }
 
     explicit UnitStorage(std::shared_ptr<Base> provider, base::TreeLayout layout = {}) {
