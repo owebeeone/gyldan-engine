@@ -825,6 +825,152 @@ void journal_admission_failure_preserves_call_state() {
     require(rejected && tx.view().pending()->empty(),
             "refused equal-value admission installed a pending slot or skipped journalling");
 }
+
+void ordinary_create_self_ref_keyed_cross_validation_and_duplicate_scalar() {
+    World world;
+    engine::CaptureJournal capture;
+    auto attempt = capture.begin(world.handle, world.uuids.next());
+    engine::Transaction<Storage, decltype(attempt)> tx(world.view(), world.uuids.next(),
+                                                       std::move(attempt));
+
+    const auto node_concept = world.uuids.next();
+    tx.create(node_concept, core::builtins::concept_id, "Node", {});
+
+    const auto label_def = world.uuids.next();
+    tx.create_property_definition(
+        label_def, node_concept, "label",
+        std::vector<core::InitialProperty>{
+            {"property_type", core::Key::none(), core::Value::string("string")},
+            {"required", core::Key::none(), core::Value::boolean(false)}});
+
+    const auto self_def = world.uuids.next();
+    tx.create_property_definition(
+        self_def, node_concept, "self_ref",
+        std::vector<core::InitialProperty>{
+            {"property_type", core::Key::none(), core::Value::string("concept_instance")},
+            {"target_concept", core::Key::none(), core::Value::reference(node_concept)},
+            {"required", core::Key::none(), core::Value::boolean(false)}});
+
+    const auto meta_def = world.uuids.next();
+    tx.create_property_definition(
+        meta_def, node_concept, "meta",
+        std::vector<core::InitialProperty>{
+            {"property_type", core::Key::none(), core::Value::string("string")},
+            {"shape", core::Key::none(), core::Value::string("map")},
+            {"value_type", core::Key::none(), core::Value::string("string")},
+            {"required", core::Key::none(), core::Value::boolean(false)}});
+
+    const auto items_def = world.uuids.next();
+    tx.create_property_definition(
+        items_def, node_concept, "items",
+        std::vector<core::InitialProperty>{
+            {"property_type", core::Key::none(), core::Value::string("number")},
+            {"shape", core::Key::none(), core::Value::string("list")},
+            {"element_type", core::Key::none(), core::Value::string("number")},
+            {"required", core::Key::none(), core::Value::boolean(false)}});
+
+    // 3. Schema cross-validation preservation on property creation (ordinary_record == false).
+    bool bad_default_rejected = false;
+    try {
+        tx.create_property_definition(
+            world.uuids.next(), node_concept, "bad_default",
+            std::vector<core::InitialProperty>{
+                {"property_type", core::Key::none(), core::Value::string("number")},
+                {"default", core::Key::none(), core::Value::string("not-a-number")},
+                {"required", core::Key::none(), core::Value::boolean(false)}});
+    } catch (const core::ValueError &) {
+        bad_default_rejected = true;
+    }
+    require(bad_default_rejected, "incompatible property_type + default was not rejected");
+
+    // Commit schema first so the data transaction exercises the fresh_scalar_writes path.
+    auto schema_prepared = tx.prepare(core::ChangeNumber::before_first());
+    {
+        auto writer = world.storage.begin();
+        decltype(tx)::apply(*writer, schema_prepared);
+        static_cast<void>(writer->commit([&] {
+            require(tx.make_durable(schema_prepared).durability == engine::Durability::confirmed,
+                    "schema capture failed");
+        }));
+    }
+
+    auto data_attempt = capture.begin(world.handle, world.uuids.next());
+    engine::Transaction<Storage, decltype(data_attempt)> data_tx(
+        world.view(core::ChangeNumber::first()), world.uuids.next(), std::move(data_attempt));
+
+    // 1 + 2. Ordinary record with self-reference + mixed scalar, map, and list initial properties.
+    const auto node = world.uuids.next();
+    const std::vector<core::InitialProperty> node_initial{
+        {"label", core::Key::none(), core::Value::string("root")},
+        {"self_ref", core::Key::none(), core::Value::reference(node)},
+        {"meta", core::Key::text("k1"), core::Value::string("v1")},
+        {"items", core::Key::index(core::NumericCodec::position(0)), number(42)},
+    };
+    data_tx.create(node, node_concept, "", node_initial);
+
+    // 4. Duplicate initial scalar property in one create() clears initial_scalar and keeps final value.
+    const auto dup_node = world.uuids.next();
+    const std::vector<core::InitialProperty> dup_initial{
+        {"label", core::Key::none(), core::Value::string("first")},
+        {"label", core::Key::none(), core::Value::string("second")},
+    };
+    data_tx.create(dup_node, node_concept, "", dup_initial);
+
+    auto prepared = data_tx.prepare(core::ChangeNumber::first(), true);
+    auto is_fresh = [&](std::size_t idx) {
+        return std::ranges::find(prepared.fresh_scalar_writes, idx) !=
+               prepared.fresh_scalar_writes.end();
+    };
+    bool found_dup_slot = false;
+    bool found_node_label = false;
+    bool found_meta = false;
+    bool found_items = false;
+    for (std::size_t i = 0; i != prepared.writes.size(); ++i) {
+        const auto &write = prepared.writes[i];
+        if (write.slot.instance == dup_node && write.slot.property == "label" &&
+            write.slot.key.is_none()) {
+            found_dup_slot = true;
+            require(!is_fresh(i), "duplicate initial scalar kept fresh_scalar_writes eligibility");
+            require(write.value == core::Value::string("second"), "duplicate scalar lost final value");
+        }
+        if (write.slot.instance == node && write.slot.property == "label") {
+            found_node_label = true;
+            require(is_fresh(i), "ordinary initial scalar lost fresh_scalar_writes eligibility");
+            require(!write.placement.has_value(), "scalar slot received unexpected keyed placement");
+        }
+        if (write.slot.instance == node && write.slot.property == "meta") {
+            found_meta = true;
+            require(write.placement.has_value() && write.placement->authored.has_value(),
+                    "map initial property missing map placement");
+        }
+        if (write.slot.instance == node && write.slot.property == "items") {
+            found_items = true;
+            require(write.placement.has_value() && !write.placement->authored.has_value(),
+                    "list initial property missing list placement");
+        }
+    }
+    require(found_dup_slot && found_node_label && found_meta && found_items,
+            "expected writes missing from prepared batch");
+
+    auto writer = world.storage.begin();
+    decltype(data_tx)::apply(*writer, prepared);
+    static_cast<void>(writer->commit([&] {
+        require(data_tx.make_durable(prepared).durability == engine::Durability::confirmed,
+                "data capture failed");
+    }));
+    const auto committed = world.view(core::ChangeNumber::first().next());
+    require(committed.try_get(node, "self_ref") == core::Value::reference(node),
+            "self-referencing create did not persist");
+    require(committed.try_get(node, "label") == core::Value::string("root"),
+            "scalar create did not persist");
+    require(committed.try_get(node, "meta", core::Key::text("k1")) == core::Value::string("v1"),
+            "map initial property did not persist");
+    require(committed.try_get(node, "items", core::Key::index(core::NumericCodec::position(0))) ==
+                number(42),
+            "list initial property did not persist");
+    require(committed.try_get(dup_node, "label") == core::Value::string("second"),
+            "duplicate scalar create did not commit final value");
+}
 } // namespace
 
 int main() {
@@ -836,6 +982,7 @@ int main() {
         equal_calls_remain_ordered_and_replay_only_final_effects();
         journal_admission_failure_preserves_call_state();
         writes_retain_first_original_and_prepare_never_reads_storage();
+        ordinary_create_self_ref_keyed_cross_validation_and_duplicate_scalar();
     } catch (const std::exception &error) {
         std::cerr << error.what() << '\n';
         return 1;

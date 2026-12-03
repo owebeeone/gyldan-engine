@@ -627,22 +627,30 @@ template <class Storage, class Attempt> class Transaction {
         }
         auto delta = pending_->with_instance(instance, concept_id);
         std::vector<core::InitialProperty> values;
+        values.reserve(initial.size() + (name.empty() ? 0U : 1U));
         if (!name.empty()) {
             values.push_back({"name", core::Key::none(), core::Value::string(std::string(name))});
         }
         values.insert(values.end(), initial.begin(), initial.end());
-        auto raw = delta;
-        for (const auto &value : values) {
-            raw = raw.with_slot({instance, value.property, value.key}, value.value);
+        const bool ordinary_record = concept_id != core::builtins::concept_id &&
+                                     concept_id != core::builtins::property_id;
+        std::shared_ptr<const PendingDelta> validation_delta;
+        if (ordinary_record) {
+            validation_delta = std::make_shared<const PendingDelta>(delta);
+        } else {
+            auto raw = delta;
+            for (const auto &value : values) {
+                raw = raw.with_slot({instance, value.property, value.key}, value.value);
+            }
+            validation_delta = std::make_shared<const PendingDelta>(std::move(raw));
         }
-        const SchemaReader selected(*this, std::make_shared<const PendingDelta>(std::move(raw)));
+        const SchemaReader selected(*this, std::move(validation_delta));
         std::vector<Operation> records;
+        records.reserve(1U + values.size() + (owner ? 1U : 0U));
         auto originals = originals_;
         auto number = next_operation();
         records.push_back(
             {core::Records::create(instance, concept_id), std::nullopt, instance, false, number});
-        const bool ordinary_record = concept_id != core::builtins::concept_id &&
-                                     concept_id != core::builtins::property_id;
         for (const auto &value : values) {
             schema::validate_slot(selected, instance, value.property, value.key, value.value);
             number = number.next();
@@ -652,8 +660,11 @@ template <class Storage, class Attempt> class Transaction {
                                           std::nullopt, &first_assignment);
             const bool initial_scalar = first_assignment && ordinary_record && slot.key.is_none() &&
                                         !value.value.is_reference();
-            const auto position = position_for_set(with_pending(std::make_shared<const PendingDelta>(delta)),
-                                                   selected, slot);
+            const auto position =
+                slot.key.is_none()
+                    ? std::nullopt
+                    : position_for_set(with_pending(std::make_shared<const PendingDelta>(delta)),
+                                       selected, slot);
             delta = delta.with_slot(slot, value.value, position);
             records.push_back({core::Records::set(slot, value.value, position), std::move(slot),
                                std::nullopt, false, number, false, initial_scalar});
