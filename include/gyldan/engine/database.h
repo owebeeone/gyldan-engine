@@ -554,8 +554,7 @@ template <class Factory> class BasicDatabase {
         if (layout) {
             if constexpr (requires { state.factory.make(unit, *layout); }) {
                 return state.factory.make(unit, *layout);
-            }
-            if (*layout != base::TreeLayout{}) {
+            } else if (*layout != base::TreeLayout{}) {
                 throw core::ValueError(core::ValueFault::invalid_tree_layout);
             }
         }
