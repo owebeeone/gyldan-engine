@@ -145,11 +145,10 @@ namespace gyldan::engine {
 // Base must provide named Generations roots and publication. Memory supplies
 // the heap provider; a future Shared assembly supplies its native provider.
 template <class Base, class Capacity = bplus_tree::RuntimeCapacity,
-          class Width = radix_map::RuntimeWidth>
+          class Width = radix_map::RuntimeWidth, store::Checking Check = store::default_check>
 class UnitStorage {
   public:
-    using Store = object_table::TableStore<Base, store::default_check, object_table::ObjectId,
-                                           Width>;
+    using Store = object_table::TableStore<Base, Check, object_table::ObjectId, Width>;
     using Bytes = std::span<const std::byte>;
     using KeyView = bplus_tree::KeyView;
     using FreshRow = std::pair<std::vector<std::byte>, std::vector<std::byte>>;

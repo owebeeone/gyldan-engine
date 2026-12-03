@@ -55,6 +55,7 @@ struct StorageAdmissionLost {
 //   Storage; make(const UnitDefinition&) -> Storage, or make(Uuid) for simple
 //   heap bindings; lookup_root(name) -> optional<Storage>; open(Uuid) -> Storage.
 // lookup/open return trusted eligible ModelRoots, not speculative child files.
+// Storage.latest_checked(), if present, captures a checked view for admission.
 // root_uuid() may override the fresh root identity independently of database UUID.
 // ready(definition, publishedView) runs after complete bootstrap/adopted child
 // visibility. A thrown ready error is known committed and quarantines this session.
@@ -431,8 +432,16 @@ template <class Factory> class BasicDatabase {
             }
         }
 
-        std::shared_ptr<Unit> load_unlocked(Storage storage, std::shared_ptr<Unit> parent = {}) {
-            const auto latest = storage.latest();
+        static typename Storage::View admission_view(Storage &storage) {
+            if constexpr (requires { storage.latest_checked(); }) {
+                return storage.latest_checked();
+            } else {
+                return storage.latest();
+            }
+        }
+
+        std::shared_ptr<Unit> load_unlocked(Storage storage, const typename Storage::View &latest,
+                                            std::shared_ptr<Unit> parent = {}) {
             const auto descriptor = UnitMetadata<Storage>::require(latest);
             if (descriptor.database_uuid != logical ||
                 descriptor.definition.parent !=
@@ -468,18 +477,19 @@ template <class Factory> class BasicDatabase {
                     core::require_outside_migration_callback();
                 }
                 auto storage = factory.open(id);
-                const auto descriptor = UnitMetadata<Storage>::require(storage.latest());
+                const auto latest = admission_view(storage);
+                const auto descriptor = UnitMetadata<Storage>::require(latest);
                 if (!descriptor.definition.parent || descriptor.definition.id != id ||
                     descriptor.database_uuid != logical) {
                     throw core::KeyError(core::KeyFault::unknown_instance);
                 }
                 const auto parent =
                     ensure_unlocked(*descriptor.definition.parent, std::move(active));
-                refresh_unlocked(parent);
+                refresh_unlocked<true>(parent);
                 if (std::ranges::find(parent->child_ids, id) == parent->child_ids.end()) {
                     throw core::KeyError(core::KeyFault::unknown_instance);
                 }
-                auto unit = load_unlocked(std::move(storage), parent);
+                auto unit = load_unlocked(std::move(storage), latest, parent);
                 parent->children.push_back(unit);
                 return unit;
             } else {
@@ -487,14 +497,21 @@ template <class Factory> class BasicDatabase {
             }
         }
 
+        template <bool Admitting = false>
         void refresh_unlocked(const std::shared_ptr<Unit> &unit) {
             if (const auto parent = unit->parent.lock()) {
-                refresh_unlocked(parent);
+                refresh_unlocked<Admitting>(parent);
             }
             if (unit->writer_open) {
                 return;
             }
-            const auto latest = unit->storage.latest();
+            const auto latest = [&] {
+                if constexpr (Admitting) {
+                    return admission_view(unit->storage);
+                } else {
+                    return unit->storage.latest();
+                }
+            }();
             if (!unit->latest || latest.generation() != unit->latest->storage.generation()) {
                 hydrate_unlocked(unit, latest);
             }
@@ -3557,10 +3574,12 @@ template <class Factory> class BasicDatabase {
             if (database->rebuilding) {
                 throw core::StateError(core::StateFault::rebuilding);
             }
-            if (!database->root) {
+            const bool had_root = static_cast<bool>(database->root);
+            if (!had_root) {
                 if constexpr (requires { database->factory.lookup_root(name); }) {
                     if (auto storage = database->factory.lookup_root(name)) {
-                        auto root = database->load_unlocked(std::move(*storage));
+                        const auto latest = State::admission_view(*storage);
+                        auto root = database->load_unlocked(std::move(*storage), latest);
                         database->root_name = root->label;
                         database->root = std::move(root);
                     }
@@ -3571,7 +3590,9 @@ template <class Factory> class BasicDatabase {
                     throw core::KeyError(core::KeyFault::unknown_instance);
                 }
                 auto result = database->root;
-                database->refresh_unlocked(result);
+                if (had_root) {
+                    database->refresh_unlocked(result);
+                }
                 if (result->latest->change == core::ChangeNumber::before_first()) {
                     if constexpr (requires { database->factory.read_only(); }) {
                         if (database->factory.read_only()) {
@@ -4513,7 +4534,7 @@ template <class Factory> class BasicDatabase {
                 if (state_->root) {
                     if (state_->root->id != header.handle ||
                         state_->root->recovery_attempt != header.transaction ||
-                        !state_->root->storage.latest().empty()) {
+                        !State::admission_view(state_->root->storage).empty()) {
                         inconsistent();
                     }
                     candidate.unit = state_->root;
@@ -4764,8 +4785,9 @@ template <class Factory> class BasicDatabase {
             } else if (candidate.base) {
                 base.assign(candidate.base->layers().begin() + 1, candidate.base->layers().end());
             }
+            auto latest = State::admission_view(candidate.unit->storage);
             auto publication =
-                std::make_shared<Publication>(Publication{candidate.unit->storage.latest(),
+                std::make_shared<Publication>(Publication{std::move(latest),
                                                           change,
                                                           std::move(base),
                                                           creation_ids,
@@ -4981,7 +5003,7 @@ template <class Factory> class BasicDatabase {
             unit->creation_base = birth.layers();
             auto writer = unit->storage.begin();
             auto publication =
-                std::make_shared<Publication>(Publication{unit->storage.latest(),
+                std::make_shared<Publication>(Publication{State::admission_view(unit->storage),
                                                           core::ChangeNumber::before_first(),
                                                           birth.layers(),
                                                           {},
@@ -5087,12 +5109,14 @@ template <class Factory> class BasicDatabase {
         return state_->logical;
     }
 
-    void adopt(Storage root) const {
+    // The binding may supply the checked view it captured while admitting root.
+    void adopt(Storage root, std::optional<typename Storage::View> captured = {}) const {
         std::lock_guard lock(state_->metadata);
         if (state_->root || !state_->units.empty() || state_->rebuilding) {
             throw core::StateError(core::StateFault::read_only);
         }
-        auto unit = state_->load_unlocked(std::move(root));
+        const auto latest = captured ? std::move(*captured) : State::admission_view(root);
+        auto unit = state_->load_unlocked(std::move(root), latest);
         state_->root_name = unit->label;
         state_->root = std::move(unit);
         for (const auto &instance : core::builtins::instances()) {
