@@ -698,6 +698,73 @@ void captured_originals_use_the_causal_winner_instead_of_first_layer() {
             "equal inherited winner established ownership or explicit local assignment was lost");
 }
 
+void captured_schema_keys_follow_causal_removal_and_reintroduction() {
+    struct Factory {
+        using Storage = engine::UnitStorage<Provider>;
+
+        Storage make(core::Uuid) const {
+            return Storage(std::make_shared<Provider>());
+        }
+    };
+
+    for (const bool reintroduced : {false, true}) {
+        engine::BasicDatabase<Factory> database(
+            core::Uuid::parse("12345678-0000-4000-8000-000000000001"), Factory{});
+        auto storage = database.open(base::CountingUuidSource{});
+        auto root = storage->get_handle("main");
+        root.start_transaction();
+        const auto definition = root.create_instance(
+            core::builtins::property_id, "x",
+            {{"property_type", core::Key::none(), core::Value::string("number")}});
+        const auto concept_id = root.create_instance(core::builtins::concept_id, "CausalKeys");
+        root.set(concept_id, "properties", core::Key::text("x"),
+                 core::Value::reference(definition));
+        static_cast<void>(root.commit());
+        if (reintroduced) {
+            root.start_transaction();
+            root.remove(concept_id, "properties", core::Key::text("x"));
+            static_cast<void>(root.commit());
+        }
+        auto branch = root.create_handle(core::HandleMode::cow);
+        branch.start_transaction();
+        if (reintroduced) {
+            branch.set(concept_id, "properties", core::Key::text("x"),
+                       core::Value::reference(definition));
+        } else {
+            branch.remove(concept_id, "properties", core::Key::text("x"));
+        }
+        static_cast<void>(branch.commit());
+        auto receiver =
+            root.create_handle({{root, core::HandleMode::cow}, {branch, core::HandleMode::cow}});
+        const auto expected =
+            reintroduced ? std::vector<core::Key>{core::Key::text("x")} : std::vector<core::Key>{};
+        require(receiver.keys(concept_id, "properties") == expected,
+                "schema key fixture did not select the causal binding winner");
+
+        receiver.start_transaction();
+        receiver.set(concept_id, "name", core::Key::none(), core::Value::string("RenamedKeys"));
+        std::optional<core::Uuid> instance;
+        if (reintroduced) {
+            instance =
+                receiver.create_instance(concept_id, "", {{"x", core::Key::none(), number(7)}});
+        }
+        require(receiver.commit() == core::ChangeNumber::first() &&
+                    receiver.keys(concept_id, "properties") == expected,
+                "transaction schema keys lost a causal tombstone or reintroduced binding");
+        require(receiver.own_property_definitions(concept_id).size() == expected.size(),
+                "renaming changed the effective schema binding inventory");
+        if (instance) {
+            require(receiver.get(*instance, "x") == number(7),
+                    "reintroduced binding was unavailable to a transaction's initial values");
+        }
+        receiver.start_transaction();
+        receiver.set(concept_id, "name", core::Key::none(), core::Value::string("RenamedKeys"));
+        receiver.set(concept_id, "name", core::Key::none(), core::Value::string("RenamedKeys"));
+        require(receiver.commit() == core::ChangeNumber::first(),
+                "schema key enumeration numbered a wholly net-no-op rename");
+    }
+}
+
 struct Admission {
     std::shared_ptr<bool> fail;
 
@@ -1332,6 +1399,7 @@ int main() {
         equal_calls_remain_ordered_and_replay_only_final_effects();
         final_equal_local_rewrites_keep_their_publication_stamp();
         captured_originals_use_the_causal_winner_instead_of_first_layer();
+        captured_schema_keys_follow_causal_removal_and_reintroduction();
         journal_admission_failure_preserves_call_state();
         writes_retain_first_original_and_prepare_never_reads_storage();
         ordinary_create_self_ref_keyed_cross_validation_and_duplicate_scalar();

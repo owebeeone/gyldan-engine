@@ -133,19 +133,7 @@ template <class Storage, class Attempt> class Transaction {
                 return *cached;
             }
         }
-        std::vector<core::Key> seen, result;
-        for (const auto &layer : base_.layers()) {
-            Layout::for_slots(layer.storage, instance, property,
-                              [&](const auto &slot, const typename Layout::Slot &value) {
-                                  if (std::ranges::find(seen, slot.key) != seen.end()) {
-                                      return;
-                                  }
-                                  seen.push_back(slot.key);
-                                  if (!value.tombstone && !slot.key.is_none()) {
-                                      result.push_back(slot.key);
-                                  }
-                              });
-        }
+        auto result = base_.keys(instance, property);
         if (schema) {
             schema_keys_ = schema_keys_.with(key, result);
         }
