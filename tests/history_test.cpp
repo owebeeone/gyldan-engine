@@ -508,6 +508,49 @@ void selected_item_reader_failures_propagate_without_consuming_the_event() {
     }
 }
 
+void seeking_a_visible_catch_up_uses_its_emitted_position() {
+    struct ReceiverTraits {
+        using coordinate_type = Coordinate;
+        using source_change_type = Coordinate;
+        using item_state_type = int;
+        using selector_type = int;
+        static bool same_layer(Coordinate first, Coordinate last) { return first.layer == last.layer; }
+        static bool less(Coordinate first, Coordinate last) { return first.change < last.change; }
+        static bool is_initial(Coordinate point) { return point.change == 0; }
+        static Coordinate initial_for(Coordinate point) { return {point.layer, 0}; }
+    };
+    struct Captured {
+        struct Step { Coordinate source; int state; bool visible; bool first; };
+        std::vector<Coordinate> bounds{c(1), b(1), a(1)};
+        std::vector<Step> steps{{a(1), 0, false, true}, {b(1), 2, true, true},
+                                {a(1), 3, true, false}, {c(1), 4, true, true}};
+        const auto &frontier() const { return bounds; }
+        bool receiver_bound() const { return true; }
+        const auto &receiver_steps() const { return steps; }
+        gyldan::engine::HistoryCheckpoint<ReceiverTraits> checkpoint(Coordinate point) const {
+            return {point, {point.layer, point.change - 1}, {}, point};
+        }
+        bool touches(const gyldan::engine::HistoryCheckpoint<ReceiverTraits> &) const { return true; }
+        int state(std::span<const Coordinate>) const { return 0; }
+        bool equivalent(int first, int last) const { return first == last; }
+        std::optional<Coordinate> next_local(Coordinate) const { return {}; }
+    };
+    struct Receiver {
+        Captured capture(int) const { return {}; }
+    } reader;
+    using ReceiverCursor = gyldan::engine::HistoryCursor<ReceiverTraits, Receiver>;
+    ReceiverCursor cursor(reader, 0);
+    require(cursor.next()->source_change() == c(1), "receiver history lost its newest event");
+    auto copy = cursor;
+    require(cursor.seek_before(a(1)) && cursor.next()->source_change() == b(1) && !cursor.next(),
+            "seek skipped the position where a consumed source became visible");
+    require(copy.next()->source_change() == a(1) && copy.next()->source_change() == b(1),
+            "seek retargeted a copied receiver cursor");
+    ReceiverCursor replay(reader, 0);
+    require(replay.seek_before(c(1)) && replay.next()->state() == 3,
+            "replayed receiver steps lost the visible catch-up state");
+}
+
 void malformed_metadata_is_refused_and_empty_initial_history_is_valid() {
     {
         Reader reader;
@@ -557,6 +600,7 @@ int main() {
         capture_is_pinned_once_and_entries_outlive_source_and_cursor();
         transaction_navigation_is_strictly_local_and_capture_bounded();
         selected_item_reader_failures_propagate_without_consuming_the_event();
+        seeking_a_visible_catch_up_uses_its_emitted_position();
         malformed_metadata_is_refused_and_empty_initial_history_is_valid();
     } catch (const std::exception &error) {
         std::cerr << error.what() << '\n';

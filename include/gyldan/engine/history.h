@@ -212,7 +212,7 @@ template <class Traits, class Reader> class HistoryCursor {
                 const auto saved = receiver_position_.value_or(steps.size());
                 for (auto position = saved; position != 0;) {
                     const auto &step = steps[--position];
-                    if (step.first && step.source == anchor) {
+                    if ((step.visible || step.first) && step.source == anchor) {
                         receiver_position_ = position;
                         return true;
                     }
