@@ -206,6 +206,20 @@ template <class Traits, class Reader> class HistoryCursor {
         if (Traits::is_initial(anchor)) {
             return false;
         }
+        if constexpr (requires { captured_->receiver_steps(); }) {
+            if (captured_->receiver_bound()) {
+                const auto &steps = captured_->receiver_steps();
+                const auto saved = receiver_position_.value_or(steps.size());
+                for (auto position = saved; position != 0;) {
+                    const auto &step = steps[--position];
+                    if (step.first && step.source == anchor) {
+                        receiver_position_ = position;
+                        return true;
+                    }
+                }
+                return false;
+            }
+        }
         auto saved = frontier_;
         try {
             while (auto selected = select(0, initial_)) {
@@ -225,6 +239,22 @@ template <class Traits, class Reader> class HistoryCursor {
     std::optional<Entry> next() {
         if constexpr (requires { captured_->check(); }) {
             captured_->check();
+        }
+        if constexpr (requires { captured_->receiver_steps(); }) {
+            if (captured_->receiver_bound()) {
+                const auto &steps = captured_->receiver_steps();
+                auto position = receiver_position_.value_or(steps.size());
+                while (position != 0) {
+                    const auto &step = steps[--position];
+                    if (step.visible) {
+                        Entry entry(captured_, step.source, step.state);
+                        receiver_position_ = position;
+                        return entry;
+                    }
+                }
+                receiver_position_ = 0;
+                return std::nullopt;
+            }
         }
         for (;;) {
             auto selected = select(0, initial_);
@@ -275,16 +305,6 @@ template <class Traits, class Reader> class HistoryCursor {
 
     std::optional<Selection> select(std::size_t index,
                                     const std::vector<coordinate_type> &floor) const {
-        if constexpr (requires { captured_->next_index(frontier_); }) {
-            if (captured_->receiver_bound()) {
-                const auto chosen = captured_->next_index(frontier_);
-                if (!chosen) {
-                    return std::nullopt;
-                }
-                return Selection{*chosen, history_detail::local_checkpoint<Traits>(
-                                              *captured_, frontier_[*chosen])};
-            }
-        }
         if (index == frontier_.size()) {
             return std::nullopt;
         }
@@ -323,6 +343,7 @@ template <class Traits, class Reader> class HistoryCursor {
     std::shared_ptr<const captured_reader_type> captured_;
     std::vector<coordinate_type> frontier_;
     std::vector<coordinate_type> initial_;
+    std::optional<std::size_t> receiver_position_;
 };
 
 } // namespace gyldan::engine

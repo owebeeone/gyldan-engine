@@ -13,6 +13,7 @@
 #include <gyldan/base/uuid_source.h>
 #include <gyldan/engine/replay.h>
 #include <gyldan/engine/transaction.h>
+#include <gyldan/engine/database.h>
 
 namespace {
 using namespace gyldan;
@@ -638,6 +639,63 @@ void final_equal_local_rewrites_keep_their_publication_stamp() {
                 "equal inherited rewrites implicitly established local ownership");
         borrowed.rollback();
     }
+}
+
+void captured_originals_use_the_causal_winner_instead_of_first_layer() {
+    struct Factory {
+        using Storage = engine::UnitStorage<Provider>;
+
+        Storage make(core::Uuid) const {
+            return Storage(std::make_shared<Provider>());
+        }
+    };
+
+    engine::BasicDatabase<Factory> database(
+        core::Uuid::parse("12345678-0000-4000-8000-000000000001"), Factory{});
+    auto storage = database.open(base::CountingUuidSource{});
+    auto root = storage->get_handle("main");
+    root.start_transaction();
+    const auto definition =
+        root.create_instance(core::builtins::property_id, "x",
+                             {{"property_type", core::Key::none(), core::Value::string("number")}});
+    const auto concept_id = root.create_instance(core::builtins::concept_id, "CausalOriginal");
+    root.set(concept_id, "properties", core::Key::text("x"), core::Value::reference(definition));
+    const auto instance =
+        root.create_instance(concept_id, "", {{"x", core::Key::none(), number(1)}});
+    static_cast<void>(root.commit());
+    auto frozen = root.create_handle(core::HandleMode::cow);
+    frozen.start_transaction();
+    frozen.set(instance, "x", core::Key::none(), number(2));
+    static_cast<void>(frozen.commit());
+    const std::vector<std::pair<core::Handle, core::HandleMode>> links{
+        {root, core::HandleMode::overlay}, {frozen, core::HandleMode::cow}};
+    auto changed = root.create_handle(links);
+    auto unchanged = root.create_handle(links);
+    require(changed.get(instance, "x") == number(2) && unchanged.get(instance, "x") == number(2),
+            "causal original fixture did not select the later frozen write");
+
+    changed.start_transaction();
+    changed.set(instance, "x", core::Key::none(), number(1));
+    require(changed.commit() == core::ChangeNumber::first() &&
+                changed.get(instance, "x") == number(1),
+            "assignment equal to an earlier losing layer was dropped");
+
+    unchanged.start_transaction();
+    unchanged.set(instance, "x", core::Key::none(), number(2));
+    unchanged.set(instance, "x", core::Key::none(), number(2));
+    require(unchanged.commit() == core::ChangeNumber::before_first(),
+            "equal causal winner numbered a no-op transaction");
+    unchanged.start_transaction();
+    unchanged.set(instance, "x", core::Key::none(), number(2));
+    unchanged.set(instance, "x", core::Key::none(), number(2));
+    unchanged.set_store("unrelated", core::Key::none(), number(5));
+    require(unchanged.commit() == core::ChangeNumber::first(),
+            "unrelated effect did not publish with the equal inherited winner");
+    root.start_transaction();
+    root.set(instance, "x", core::Key::none(), number(3));
+    static_cast<void>(root.commit());
+    require(unchanged.get(instance, "x") == number(3) && changed.get(instance, "x") == number(1),
+            "equal inherited winner established ownership or explicit local assignment was lost");
 }
 
 struct Admission {
@@ -1273,6 +1331,7 @@ int main() {
         migration_materialization_preserves_overlay_ownership_and_logical_revision();
         equal_calls_remain_ordered_and_replay_only_final_effects();
         final_equal_local_rewrites_keep_their_publication_stamp();
+        captured_originals_use_the_causal_winner_instead_of_first_layer();
         journal_admission_failure_preserves_call_state();
         writes_retain_first_original_and_prepare_never_reads_storage();
         ordinary_create_self_ref_keyed_cross_validation_and_duplicate_scalar();

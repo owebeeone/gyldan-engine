@@ -206,30 +206,41 @@ template <class Storage, class Lookup> class DatabaseHistoryReader {
             return view_.layers().front().capture.has_value();
         }
 
-        std::optional<std::size_t> next_index(std::span<const Coordinate> bounds) const {
+        struct ReceiverStep {
+            Coordinate source;
+            Item state;
+            bool visible;
+            bool first;
+        };
+
+        const std::vector<ReceiverStep> &receiver_steps() const {
+            check();
             std::call_once(order_->once, [&] {
-                order_->ranks =
-                    capture::temporal_ranks(
-                        view_.version(), [&](const auto &coordinate) {
-                            return UnitMetadata<Storage>::frontier(get(coordinate)->storage);
-                        }, [&](const auto &coordinate) {
-                            return UnitMetadata<Storage>::require(get(coordinate)->storage).version();
-                        });
+                const auto timeline = capture::temporal_steps(
+                    view_.version(),
+                    [&](const auto &coordinate) {
+                        return UnitMetadata<Storage>::frontier(get(coordinate)->storage);
+                    },
+                    [&](const auto &coordinate) {
+                        return UnitMetadata<Storage>::require(get(coordinate)->storage).version();
+                    });
+                std::vector<ReceiverStep> steps;
+                std::set<capture::EventKey> emitted;
+                for (const auto &step : timeline) {
+                    auto before = graph_state(step.before);
+                    auto after = graph_state(step.after);
+                    const capture::EventKey source{step.source.handle, step.source.change};
+                    const bool visible = touches(checkpoint(step.source)) &&
+                                         !equivalent_source(before, after, step.source) &&
+                                         !emitted.contains(source);
+                    if (visible) {
+                        emitted.insert(source);
+                    }
+                    steps.push_back({step.source, std::move(after), visible, step.first});
+                }
+                order_->steps = std::move(steps);
             });
-            std::optional<std::size_t> best;
-            std::size_t highest = 0;
-            for (std::size_t i = 0; i < bounds.size(); ++i) {
-                const auto point = bounds[i];
-                if (Traits::is_initial(point)) {
-                    continue;
-                }
-                const auto rank = order_->ranks.at({point.handle, point.change});
-                if (!best || rank > highest) {
-                    best = i;
-                    highest = rank;
-                }
-            }
-            return best;
+            return order_->steps;
         }
 
         std::span<const Coordinate> frontier() const {
@@ -278,23 +289,6 @@ template <class Storage, class Lookup> class DatabaseHistoryReader {
         Item state(std::span<const Coordinate> coordinates) const {
             check();
             std::vector<typename View::Layer> layers;
-            if (receiver_bound()) {
-                capture::Frontier bounds;
-                for (const auto &point : coordinates) {
-                    capture::observe(bounds, point);
-                }
-                const auto graph = capture::prefix(view_.version(), bounds);
-                for (const auto index : capture::precedence(graph)) {
-                    const auto point = graph.layer(index);
-                    layers.push_back({point.handle,
-                                      point.change,
-                                      get(point)->storage,
-                                      {},
-                                      capture::Subview(graph, index)});
-                }
-                return Item(View(std::move(layers), view_.database_identity()),
-                            {coordinates.begin(), coordinates.end()}, selection_, guard_);
-            }
             for (const auto &coordinate : coordinates) {
                 layers.push_back({coordinate.handle, coordinate.change, get(coordinate)->storage});
             }
@@ -385,6 +379,47 @@ template <class Storage, class Lookup> class DatabaseHistoryReader {
         }
 
       private:
+        Item graph_state(const core::Version &graph) const {
+            std::vector<typename View::Layer> layers;
+            for (const auto index : capture::precedence(graph)) {
+                const auto point = graph.layer(index);
+                layers.push_back({point.handle,
+                                  point.change,
+                                  get(point)->storage,
+                                  {},
+                                  capture::Subview(graph, index)});
+            }
+            return Item(View(std::move(layers), view_.database_identity()), graph.layers(),
+                        selection_, guard_);
+        }
+
+        bool equivalent_source(const Item &before, const Item &after, Coordinate source) const {
+            if (selection_.local_only) {
+                return false;
+            }
+            if (!selection_.instance) {
+                return std::ranges::all_of(selection_.properties, [&](const auto &slot) {
+                    return before.read(slot) == after.read(slot);
+                });
+            }
+            const auto old_kind =
+                database_history_detail::concept_identity(before.view_, *selection_.instance);
+            const auto new_kind =
+                database_history_detail::concept_identity(after.view_, *selection_.instance);
+            if (old_kind != new_kind) {
+                return false;
+            }
+            if (!new_kind) {
+                return true;
+            }
+            return with_history(source, get(source), [&](const auto &, const auto &touched) {
+                return std::ranges::all_of(touched, [&](const auto &slot) {
+                    return slot.instance != *selection_.instance ||
+                           before.read(slot) == after.read(slot);
+                });
+            });
+        }
+
         struct HistorySelectors {
             std::vector<core::Uuid> creations;
             std::vector<core::PropertyRef> touched;
@@ -441,7 +476,7 @@ template <class Storage, class Lookup> class DatabaseHistoryReader {
 
         struct Order {
             std::once_flag once;
-            capture::TemporalRanks ranks;
+            std::vector<ReceiverStep> steps;
         };
 
         std::shared_ptr<Order> order_ = std::make_shared<Order>();

@@ -181,134 +181,159 @@ template <class Cursor> std::vector<LayerChange> sources(Cursor &cursor) {
 }
 
 void repeated_ancestor_history_obeys_the_intermediate_begin_anchor() {
-    Unit root, frozen, branch, receiver;
-    auto archive = std::make_shared<Archive>();
-    const auto database = core::DatabaseIdentity::create();
-    const auto root_id = id(710), frozen_id = id(711), branch_id = id(712), receiver_id = id(713);
-    const engine::UnitDefinition root_definition{root_id, {}, "root"};
-    const auto root_graph = [&](unsigned change) {
-        return core::Version::compose(point(root_id, change));
-    };
-    const auto root_one = root_graph(1);
-    const engine::UnitDefinition frozen_definition{
-        frozen_id, {{root_id, core::HandleMode::cow, root_one}}, "root.1"};
-    const auto frozen_zero = frozen_definition.birth();
-    const engine::UnitDefinition branch_definition{
-        branch_id, {{root_id, core::HandleMode::overlay, root_one},
-                    {frozen_id, core::HandleMode::overlay, frozen_zero}}, "root.2"};
-    const auto save = [&](Unit &unit, const engine::UnitDefinition &definition,
-                          const core::Version &graph, engine::capture::Frontier prior,
-                          std::vector<Uuid> created, std::vector<core::PropertyRef> touched,
-                          auto write) {
-        auto writer = unit.storage.begin();
-        write(*writer);
-        const auto owner = graph.layers().front();
-        engine::UnitMetadata<Storage>::write(
-            *writer, {id(700), definition, owner.change, graph});
-        engine::UnitMetadata<Storage>::write_frontier(*writer, prior);
-        std::vector<View::Layer> base;
-        for (const auto index : engine::capture::precedence(graph)) {
-            if (index == graph.graph().nodes.size() - 1) {
-                continue;
+    for (unsigned scenario = 0; scenario != 3; ++scenario) {
+        Unit root, frozen, branch, receiver;
+        auto archive = std::make_shared<Archive>();
+        const auto database = core::DatabaseIdentity::create();
+        const auto root_id = id(710), frozen_id = id(711), branch_id = id(712),
+                   receiver_id = id(713);
+        const engine::UnitDefinition root_definition{root_id, {}, "root"};
+        const auto root_graph = [&](unsigned change) {
+            return core::Version::compose(point(root_id, change));
+        };
+        const auto root_one = root_graph(1);
+        const engine::UnitDefinition frozen_definition{
+            frozen_id, {{root_id, core::HandleMode::cow, root_one}}, "root.1"};
+        const auto frozen_zero = frozen_definition.birth();
+        const auto frozen_one = engine::capture::at_change(frozen_zero, number(1));
+        const engine::UnitDefinition branch_definition{
+            branch_id,
+            {{root_id, core::HandleMode::overlay, root_one},
+             {frozen_id, core::HandleMode::overlay, scenario == 2 ? frozen_one : frozen_zero}},
+            "root.2"};
+        const auto save = [&](Unit &unit, const engine::UnitDefinition &definition,
+                              const core::Version &graph, engine::capture::Frontier prior,
+                              std::vector<Uuid> created, std::vector<core::PropertyRef> touched,
+                              auto write) {
+            auto writer = unit.storage.begin();
+            write(*writer);
+            const auto owner = graph.layers().front();
+            engine::UnitMetadata<Storage>::write(*writer,
+                                                 {id(700), definition, owner.change, graph});
+            engine::UnitMetadata<Storage>::write_frontier(*writer, prior);
+            std::vector<View::Layer> base;
+            for (const auto index : engine::capture::precedence(graph)) {
+                if (index == graph.graph().nodes.size() - 1) {
+                    continue;
+                }
+                const auto coordinate = graph.layer(index);
+                base.push_back({coordinate.handle,
+                                coordinate.change,
+                                archive->get(coordinate)->storage,
+                                {},
+                                engine::capture::Subview(graph, index)});
             }
-            const auto coordinate = graph.layer(index);
-            base.push_back({coordinate.handle, coordinate.change, archive->get(coordinate)->storage,
-                            {}, engine::capture::Subview(graph, index)});
-        }
-        archive->add(owner.handle, static_cast<unsigned>(core::ChangeNumberCodec::to_external(owner.change)),
-                     writer->commit(), std::move(base), std::move(created), std::move(touched));
-    };
-    save(root, root_definition, root_graph(0), {}, {}, {}, [](auto &writer) {
-        for (const auto &instance : core::builtins::instances()) {
-            Layout::create(writer, instance.identity, instance.concept_identity);
-            for (const auto &property : instance.properties) {
-                Layout::write(writer, slot(instance.identity, property.property, property.key), property.value);
+            archive->add(owner.handle,
+                         static_cast<unsigned>(core::ChangeNumberCodec::to_external(owner.change)),
+                         writer->commit(), std::move(base), std::move(created), std::move(touched));
+        };
+        save(root, root_definition, root_graph(0), {}, {}, {}, [](auto &writer) {
+            for (const auto &instance : core::builtins::instances()) {
+                Layout::create(writer, instance.identity, instance.concept_identity);
+                for (const auto &property : instance.properties) {
+                    Layout::write(writer, slot(instance.identity, property.property, property.key),
+                                  property.value);
+                }
             }
-        }
-    });
-    save(root, root_definition, root_one, {{root_id, number(0)}},
-         {test_concept_id, document}, {slot(document, "x")}, [](auto &writer) {
-        Layout::create(writer, test_concept_id, core::builtins::concept_id);
-        Layout::write(writer, slot(test_concept_id, "name"), Value::string("Document"));
-        Layout::create(writer, document, test_concept_id);
-        Layout::write(writer, slot(document, "x"), Value::string("0"));
-    });
-    save(frozen, frozen_definition, frozen_zero, {}, {}, {}, [](auto &) {});
-    save(branch, branch_definition, branch_definition.birth(), {}, {}, {}, [](auto &) {});
-    const auto frozen_one = engine::capture::at_change(frozen_zero, number(1));
-    save(frozen, frozen_definition, frozen_one, {{root_id, number(1)}, {frozen_id, number(0)}},
-         {}, {slot(document, "x")}, [](auto &writer) {
-        Layout::write(writer, slot(document, "x"), Value::string("1"));
-    });
-    const auto branch_one = core::Version::compose(
-        point(branch_id, 1), {{core::HandleMode::overlay, root_one},
-                             {core::HandleMode::overlay, frozen_one}});
-    save(branch, branch_definition, branch_one,
-         {{branch_id, number(0)}, {root_id, number(1)}, {frozen_id, number(1)}},
-         {}, {slot(document, "z")}, [](auto &writer) {
-        Layout::write(writer, slot(document, "z"), Value::string("unrelated"));
-    });
-    save(root, root_definition, root_graph(2), {{root_id, number(1)}},
-         {}, {slot(document, "x")}, [](auto &writer) {
-        Layout::write(writer, slot(document, "x"), Value::string("2"));
-    });
-    const auto live_branch = core::Version::compose(
-        point(branch_id, 1), {{core::HandleMode::overlay, root_graph(2)},
-                             {core::HandleMode::overlay, frozen_one}});
-    const engine::UnitDefinition receiver_definition{
-        receiver_id, {{branch_id, core::HandleMode::overlay, live_branch},
-                      {root_id, core::HandleMode::overlay, root_graph(2)}}, "root.2.1"};
-    const auto graph = receiver_definition.birth();
-    save(receiver, receiver_definition, graph, {}, {}, {}, [](auto &) {});
-    std::vector<View::Layer> layers;
-    for (const auto index : engine::capture::precedence(graph)) {
-        const auto coordinate = graph.layer(index);
-        layers.push_back({coordinate.handle, coordinate.change, archive->get(coordinate)->storage,
-                          {}, engine::capture::Subview(graph, index)});
-    }
-    const auto lookup = [archive](LayerChange coordinate) { return archive->get(coordinate); };
-    auto cursor = engine::make_property_history(View(std::move(layers), database), lookup,
-                                                slot(document, "x"));
-    std::vector<LayerChange> changes;
-    std::vector<std::optional<Value>> values;
-    while (auto entry = cursor.next()) {
-        changes.push_back(entry->source_change());
-        values.push_back(entry->state().value());
-        if (entry->source_change() == point(frozen_id, 1)) {
-            require(entry->state().version().layers() ==
-                        std::vector{point(receiver_id, 0), point(branch_id, 0),
-                                    point(root_id, 1), point(frozen_id, 1)} &&
-                        !entry->state().try_get("z"),
-                    "history state bypassed the intermediate Begin capture");
-        }
-    }
-    require(changes == std::vector{point(root_id, 2), point(frozen_id, 1), point(root_id, 1)} &&
-                values == std::vector{std::optional(Value::string("2")),
-                                      std::optional(Value::string("1")),
-                                      std::optional(Value::string("0"))},
-            "repeated ancestor history skipped the intermediate Begin anchor");
-}
-
-void begin_anchor_order_respects_newer_observed_merge_inputs() {
-    const auto root_id = id(720), child_id = id(721);
-    const auto root = [&](unsigned change) { return core::Version::compose(point(root_id, change)); };
-    const auto child = [&](unsigned root_change) {
-        return core::Version::compose(point(child_id, 1),
-                                       {{core::HandleMode::overlay, root(root_change)}});
-    };
-    const auto ranks = engine::capture::temporal_ranks(
-        child(2), [&](LayerChange coordinate) {
-            return coordinate.handle == root_id
-                       ? engine::capture::Frontier{{root_id,
-                             engine::database_history_detail::previous(coordinate.change)}}
-                       : engine::capture::Frontier{{child_id, number(0)}, {root_id, number(2)}};
-        }, [&](LayerChange coordinate) {
-            return coordinate.handle == root_id
-                       ? core::Version::compose(coordinate) : child(1);
         });
-    require(ranks.at({root_id, number(1)}) < ranks.at({root_id, number(2)}) &&
-                ranks.at({root_id, number(2)}) < ranks.at({child_id, number(1)}),
-            "Begin anchor reversed an explicitly observed merge dependency");
+        save(root, root_definition, root_one, {{root_id, number(0)}}, {test_concept_id, document},
+             {slot(document, "x")}, [](auto &writer) {
+                 Layout::create(writer, test_concept_id, core::builtins::concept_id);
+                 Layout::write(writer, slot(test_concept_id, "name"), Value::string("Document"));
+                 Layout::create(writer, document, test_concept_id);
+                 Layout::write(writer, slot(document, "x"), Value::string("0"));
+             });
+        save(frozen, frozen_definition, frozen_zero, {}, {}, {}, [](auto &) {});
+        save(frozen, frozen_definition, frozen_one, {{root_id, number(1)}, {frozen_id, number(0)}},
+             {}, {slot(document, "x")},
+             [](auto &writer) { Layout::write(writer, slot(document, "x"), Value::string("1")); });
+        save(branch, branch_definition, branch_definition.birth(), {}, {}, {}, [](auto &) {});
+        const auto branch_one =
+            core::Version::compose(point(branch_id, 1), {{core::HandleMode::overlay, root_one},
+                                                         {core::HandleMode::overlay, frozen_one}});
+        if (scenario != 2) {
+            save(branch, branch_definition, branch_one,
+                 {{branch_id, number(0)}, {root_id, number(1)}, {frozen_id, number(1)}}, {},
+                 {slot(document, scenario == 1 ? "x" : "z")}, [&](auto &writer) {
+                     Layout::write(writer, slot(document, scenario == 1 ? "x" : "z"),
+                                   Value::string(scenario == 1 ? "2" : "unrelated"));
+                 });
+        }
+        save(root, root_definition, root_graph(2), {{root_id, number(1)}}, {},
+             {slot(document, "x")}, [&](auto &writer) {
+                 Layout::write(writer, slot(document, "x"),
+                               Value::string(scenario == 1 ? "1" : "2"));
+             });
+        const auto live_branch = core::Version::compose(
+            point(branch_id, scenario == 2 ? 0u : 1u),
+            {{core::HandleMode::overlay, root_graph(2)}, {core::HandleMode::overlay, frozen_one}});
+        auto receiver_links =
+            std::vector<core::ParentLink>{{branch_id, core::HandleMode::overlay, live_branch},
+                                          {root_id, core::HandleMode::overlay, root_graph(2)}};
+        if (scenario == 1) {
+            std::ranges::reverse(receiver_links);
+        }
+        const engine::UnitDefinition receiver_definition{receiver_id, receiver_links, "receiver"};
+        const auto graph = receiver_definition.birth();
+        save(receiver, receiver_definition, graph, {}, {}, {}, [](auto &) {});
+        std::vector<View::Layer> layers;
+        for (const auto index : engine::capture::precedence(graph)) {
+            const auto coordinate = graph.layer(index);
+            layers.push_back({coordinate.handle,
+                              coordinate.change,
+                              archive->get(coordinate)->storage,
+                              {},
+                              engine::capture::Subview(graph, index)});
+        }
+        const auto lookup = [archive](LayerChange coordinate) { return archive->get(coordinate); };
+        auto cursor = engine::make_property_history(View(std::move(layers), database), lookup,
+                                                    slot(document, "x"));
+        std::vector<LayerChange> changes;
+        std::vector<std::optional<Value>> values;
+        std::vector<engine::DatabaseHistoryItem<Storage>> retained;
+        std::vector<core::Version> captures;
+        while (auto entry = cursor.next()) {
+            changes.push_back(entry->source_change());
+            values.push_back(entry->state().value());
+            retained.push_back(entry->state());
+            captures.push_back(entry->state().version());
+            if (scenario == 1 && entry->source_change() == point(root_id, 2)) {
+                require(entry->state().version().layers() ==
+                            std::vector{point(receiver_id, 0), point(root_id, 2),
+                                        point(branch_id, 0), point(root_id, 1),
+                                        point(frozen_id, 0)},
+                        "direct first occurrence advanced another branch past its Begin anchor");
+            }
+            if (entry->source_change() == point(frozen_id, 1)) {
+                require(entry->state().version().layers() ==
+                                std::vector{point(receiver_id, 0), point(branch_id, 0),
+                                            point(root_id, 1), point(frozen_id, 1)} &&
+                            !entry->state().try_get("z"),
+                        "history state bypassed the intermediate Begin capture");
+            }
+        }
+        if (scenario == 1) {
+            require(changes == std::vector{point(root_id, 2), point(root_id, 1)} &&
+                        values == std::vector{std::optional(Value::string("1")),
+                                              std::optional(Value::string("0"))},
+                    "direct first occurrence was blocked by another branch's anchor");
+        } else {
+            require(
+                changes == std::vector{point(root_id, 2), point(frozen_id, 1), point(root_id, 1)} &&
+                    values == std::vector{std::optional(Value::string("2")),
+                                          std::optional(Value::string("1")),
+                                          std::optional(Value::string("0"))},
+                "repeated ancestor history skipped the intermediate Begin or birth anchor");
+        }
+        save(root, root_definition, root_graph(3), {{root_id, number(2)}}, {},
+             {slot(document, "x")}, [](auto &writer) {
+                 Layout::write(writer, slot(document, "x"), Value::string("later"));
+             });
+        for (std::size_t i = 0; i < retained.size(); ++i) {
+            require(retained[i].value() == values[i] && retained[i].version() == captures[i],
+                    "later ancestor publication retargeted a retained history entry");
+        }
+    }
 }
 
 void actual_generations_storage_projects_mixed_history_and_cow_cutoffs() {
@@ -566,7 +591,6 @@ void adopted_publications_load_indexed_selectors_lazily_once_per_captured_cursor
 int main() {
     try {
         repeated_ancestor_history_obeys_the_intermediate_begin_anchor();
-        begin_anchor_order_respects_newer_observed_merge_inputs();
         actual_generations_storage_projects_mixed_history_and_cow_cutoffs();
         core_convenience_history_uses_all_anchors_and_preserves_ascending_legacy_order();
         actual_tombstones_and_hidden_parent_writes_keep_exact_property_history();

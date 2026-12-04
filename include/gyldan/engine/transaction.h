@@ -116,16 +116,9 @@ template <class Storage, class Attempt> class Transaction {
                 return *cached;
             }
         }
-        Original result;
-        for (const auto &layer : base_.layers()) {
-            const auto found = Layout::slot(layer.storage, slot);
-            if (found.found) {
-                result.value = found.value;
-                result.placement = found.placement;
-                result.locally_owned = layer.handle == base_.layers().front().handle;
-                break;
-            }
-        }
+        const auto selected = base_.resolve_slot(slot.instance, slot.property, slot.key);
+        Original result{selected.value, false, selected.placement,
+                        selected.layer == base_.layers().front().handle};
         if (schema) {
             schema_values_ = schema_values_.with(key, result);
         }
