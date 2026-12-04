@@ -17,8 +17,12 @@ using namespace gyldan;
 
 struct Factory {
     using Storage = engine::UnitStorage<generations::GenerationStore<>>;
+    std::shared_ptr<unsigned> allocations;
 
     Storage make(core::Uuid) const {
+        if (allocations) {
+            ++*allocations;
+        }
         return Storage(
             std::make_shared<generations::GenerationStore<>>(generations::SegmentSize::smallest()));
     }
@@ -339,6 +343,65 @@ void empty_overlay_fallback_is_a_structural_conflict() {
                 !frozen.try_get(record, "sample") && frozen.keys(record, "samples").empty() &&
                 !root.property_definition(subject, "sample"),
             "empty incompatible live fallback passed or mutated a capture");
+}
+
+void multi_live_parent_birth_describes_both_conflicting_bindings() {
+    const auto allocations = std::make_shared<unsigned>(0);
+    Database database(database_id, Factory{allocations});
+    engine::CaptureJournal journal;
+    auto storage = database.open(base::CountingUuidSource{}, journal);
+    auto root = storage->get_handle("main");
+    root.start_transaction();
+    const auto subject = root.create_instance(core::builtins::concept_id, "Instrument");
+    root.commit();
+    auto text = root.create_handle(core::HandleMode::cow);
+    auto numeric = root.create_handle(core::HandleMode::cow);
+    const auto define = [&](core::Handle &handle, std::string type, std::string shape) {
+        handle.start_transaction();
+        const auto definition = handle.create_property_definition(
+            subject, "sample", {{"property_type", Key::none(), Value::string(std::move(type))},
+                                {"required", Key::none(), Value::boolean(false)},
+                                {"shape", Key::none(), Value::string(std::move(shape))}});
+        handle.commit();
+        return definition;
+    };
+    const auto text_definition = define(text, "string", "map");
+    const auto numeric_definition = define(numeric, "number", "list");
+    const auto root_before = root.version(), text_before = text.version(),
+               numeric_before = numeric.version();
+    const auto recorded = journal.snapshot().size();
+    const auto allocated = *allocations;
+    bool refused = false;
+    try {
+        text.create_handle({{text, core::HandleMode::overlay},
+                            {numeric, core::HandleMode::overlay}});
+    } catch (const engine::StructuralConflictError &error) {
+        refused = true;
+        const auto &finding = error.finding();
+        const auto text_description =
+            engine::migration::describe_fallback_binding(*text.property_definition(subject, "sample"));
+        const auto numeric_description = engine::migration::describe_fallback_binding(
+            *numeric.property_definition(subject, "sample"));
+        const std::string diagnostic = error.what();
+        require(error.reason() == core::ValueFault::migration_conflict &&
+                    finding.concept_id == subject && finding.property == "sample" &&
+                    finding.receiver_definition == text_definition &&
+                    finding.ancestor_definition == numeric_definition &&
+                    finding.receiver_description == text_description &&
+                    finding.ancestor_description == numeric_description &&
+                    finding.path == std::vector<Uuid>{finding.receiver, numeric.uuid()} &&
+                    diagnostic.find(engine::capture::path_text(finding.path)) != std::string::npos &&
+                    diagnostic.find(text_description) != std::string::npos &&
+                    diagnostic.find(numeric_description) != std::string::npos &&
+                    diagnostic.find("type=string, shape=map") != std::string::npos &&
+                    diagnostic.find("type=number, shape=list") != std::string::npos,
+                "multi-parent birth omitted the conflict path or binding representations");
+    }
+    require(refused && root.version() == root_before && text.version() == text_before &&
+                numeric.version() == numeric_before && text.children().empty() &&
+                numeric.children().empty() && journal.snapshot().size() == recorded &&
+                *allocations == allocated,
+            "diagnosed birth refusal changed versions, allocation, or child publication");
 }
 
 void a_publishing_overlay_checks_its_live_ancestors() {
@@ -969,6 +1032,7 @@ int main() {
         detached_split_with_overlay_and_cancellation();
         defaults_and_validator_retention();
         empty_overlay_fallback_is_a_structural_conflict();
+        multi_live_parent_birth_describes_both_conflicting_bindings();
         a_publishing_overlay_checks_its_live_ancestors();
         trial_references_share_one_detached_dependency_result();
         preflight_requires_its_live_publisher_to_be_idle();

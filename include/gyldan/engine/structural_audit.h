@@ -14,6 +14,8 @@ struct StructuralConflict {
     core::Uuid receiver_definition;
     core::Uuid ancestor_definition;
     std::vector<core::Uuid> path{};
+    std::string receiver_description;
+    std::string ancestor_description;
 };
 
 struct StructuralAudit {
@@ -29,8 +31,7 @@ class StructuralConflictError : public core::ValueError {
         : ValueError(core::ValueFault::migration_conflict), finding_(std::move(finding)),
           message_("migration_conflict: " + capture::path_text(finding_.path) + " " +
                    finding_.concept_id.text() + "." + finding_.property + " " +
-                   finding_.receiver_definition.text() + " / " +
-                   finding_.ancestor_definition.text()) {}
+                   finding_.receiver_description + " / " + finding_.ancestor_description) {}
 
     const char *what() const noexcept override {
         return message_.c_str();

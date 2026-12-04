@@ -7,8 +7,8 @@ namespace gyldan::engine::capture {
 using EventKey = std::pair<core::Uuid, core::ChangeNumber>;
 using TemporalRanks = std::map<EventKey, std::size_t>;
 
-template <class Evidence>
-TemporalRanks temporal_ranks(const core::Version &version, Evidence evidence,
+template <class Evidence, class Anchor>
+TemporalRanks temporal_ranks(const core::Version &version, Evidence evidence, Anchor anchor,
                              TraversalWork *work = nullptr) {
     struct Stream {
         core::ChangeNumber limit;
@@ -26,6 +26,33 @@ TemporalRanks temporal_ranks(const core::Version &version, Evidence evidence,
             it->second.limit = std::max(it->second.limit, coordinate.change);
         }
     }
+    std::map<EventKey, Frontier> requirements;
+    for (const auto &[id, stream] : streams) {
+        for (auto change = core::ChangeNumber::before_first(); change < stream.limit;) {
+            change = change.next();
+            const core::LayerChange publication{id, change};
+            if (work) {
+                ++work->admissions;
+            }
+            const auto observed = evidence(publication);
+            observe(requirements[{id, change}], observed);
+            const auto captured = anchor(publication);
+            // A Begin checkpoint is also a boundary on later changes of its
+            // live ancestors. Keep the transaction before the first ancestor
+            // change beyond that boundary, including on repeated branches.
+            for (const auto index : live_nodes(captured)) {
+                const auto prior = captured.layer(index);
+                const auto source = streams.find(prior.handle);
+                const auto reached = observed.find(prior.handle);
+                const auto boundary = reached == observed.end()
+                                          ? prior.change : std::max(prior.change, reached->second);
+                if (prior.handle != id && source != streams.end() &&
+                    boundary < source->second.limit) {
+                    observe(requirements[{prior.handle, boundary.next()}], publication);
+                }
+            }
+        }
+    }
     TemporalRanks ranks;
     for (;;) {
         auto selected = streams.end();
@@ -38,10 +65,7 @@ TemporalRanks temporal_ranks(const core::Version &version, Evidence evidence,
             unfinished = true;
             const auto next = stream.applied.next();
             if (!stream.pending) {
-                if (work) {
-                    ++work->admissions;
-                }
-                stream.pending = evidence(core::LayerChange{id, next});
+                stream.pending = requirements.at({id, next});
                 const auto &layers = version.layers();
                 const auto first = std::ranges::find_if(layers, [&](const auto &layer) {
                     return layer.handle == id && layer.change >= next;

@@ -744,7 +744,9 @@ template <class Factory> class BasicDatabase {
                     if (against && !migration::copy_compatible(&property, against)) {
                         result.push_back({receiver, subview.layers().front().handle,
                                           item.concept_id, property.name, property.definition,
-                                          against->definition, capture::live_path(graph, index)});
+                                          against->definition, capture::live_path(graph, index),
+                                          migration::describe_fallback_binding(property),
+                                          migration::describe_fallback_binding(*against)});
                     }
                 }
             }
@@ -3779,9 +3781,9 @@ template <class Factory> class BasicDatabase {
             UnitHistoryMetadata change_metadata(const core::LayerChange &change) const {
                 const auto view = current();
                 const auto layer = std::ranges::find_if(view.layers(), [&](const auto &selected) {
-                    return selected.handle == change.handle;
+                    return selected.handle == change.handle && selected.change >= change.change;
                 });
-                if (layer == view.layers().end() || change.change > layer->change) {
+                if (layer == view.layers().end()) {
                     throw core::KeyError(core::KeyFault::unknown_change);
                 }
                 return lookup()(change)->history_metadata();

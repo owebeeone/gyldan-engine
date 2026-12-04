@@ -485,7 +485,7 @@ void equal_calls_remain_ordered_and_replay_only_final_effects() {
             "restored no-op changed an earlier pending snapshot");
     const auto prepared = tx.prepare(core::ChangeNumber::first());
     require(prepared.change == core::ChangeNumber::first().next() && prepared.body &&
-                prepared.creations.empty() && prepared.writes.size() == 1 &&
+                prepared.creations.empty() && prepared.writes.size() == 2 &&
                 prepared.store_writes.size() == 1,
             "mixed transaction retained no-op effects or lost a real change");
     auto writer = live.storage.begin();
@@ -521,7 +521,7 @@ void equal_calls_remain_ordered_and_replay_only_final_effects() {
         require(core::ChangeNumberCodec::to_external(core::RecordFields::change(
                     decisions[i].operation)) == static_cast<std::uint64_t>(i) + 1,
                 "accepted operations were not numbered contiguously");
-        require(decisions[i].effective == (i == 4 || i == 6),
+        require(decisions[i].effective == (i == 4 || i == 6 || i == 9),
                 "equal/restored calls have incorrect replay effects");
     }
     World replayed;
@@ -537,7 +537,8 @@ void equal_calls_remain_ordered_and_replay_only_final_effects() {
     require(receiver.applied ==
                 std::vector<core::OperationNumber>{
                     core::NumericCodec::from_external<core::OperationNumber>(5),
-                    core::NumericCodec::from_external<core::OperationNumber>(7)},
+                    core::NumericCodec::from_external<core::OperationNumber>(7),
+                    core::NumericCodec::from_external<core::OperationNumber>(10)},
             "replay dispatched an earlier write or no-op");
     require(indexed_rows(live.storage.latest()) == indexed_rows(replayed.storage.latest()),
             "live commit and authoritative replay differ");
@@ -552,6 +553,7 @@ void equal_calls_remain_ordered_and_replay_only_final_effects() {
     engine::Transaction<Storage, decltype(noop_attempt)> noop(current, noop_id,
                                                               std::move(noop_attempt));
     noop.set(fixture.a, number(1));
+    noop.set(fixture.a, number(1));
     noop.set(fixture.b, number(2));
     noop.set_store("steady", none, number(1));
     noop.set_store("steady", none, number(1));
@@ -563,6 +565,79 @@ void equal_calls_remain_ordered_and_replay_only_final_effects() {
     require(noop.make_durable(no_effects).durability == engine::Durability::confirmed &&
                 capture.snapshot().size() == 1,
             "no-op-only calls emitted a committed journal unit");
+}
+
+void final_equal_local_rewrites_keep_their_publication_stamp() {
+    const std::vector<std::vector<core::Value>> calls{{number(1)},
+                                                      {number(1), number(1)},
+                                                      {number(2), number(1)},
+                                                      {number(1), number(1), number(1)}};
+    for (const auto &values : calls) {
+        World world;
+        const auto fixture = seed_mixed_fixture(world);
+        const core::PropertyRef scalar{fixture.a.instance, "payload", core::Key::none()};
+        const auto after = core::ChangeNumber::first();
+        {
+            auto writer = world.storage.begin();
+            Layout::write(*writer, scalar, number(1), std::nullopt, after);
+            static_cast<void>(writer->commit());
+        }
+        engine::NoJournal journal;
+        using Transaction = engine::Transaction<Storage, engine::NoJournal::Attempt>;
+        const auto attempt = world.uuids.next();
+        Transaction tx(world.view(after), attempt, journal.begin(world.handle, attempt));
+        for (const auto &value : values) {
+            tx.set(scalar, value);
+        }
+        require(!tx.publishes_slot({scalar, number(1)}),
+                "equal local rewrite changed the implicit content-effect classification");
+        tx.set(fixture.b, number(5));
+        const auto prepared = tx.prepare(after);
+        require(prepared.change == after.next() && prepared.body && prepared.writes.size() == 2,
+                "a repeated or restored final equal local rewrite lost its publication stamp");
+        const auto &decisions = prepared.body->wire().decisions;
+        require(decisions.size() == values.size() + 1,
+                "equal local rewrites lost accepted replay decisions");
+        for (std::size_t index = 0; index < decisions.size(); ++index) {
+            require(
+                decisions[index].effective == (index + 2 >= decisions.size()),
+                "replay retained an intermediate equal rewrite or dropped its final assignment");
+        }
+        auto writer = world.storage.begin();
+        Transaction::apply(*writer, prepared);
+        static_cast<void>(writer->commit([&] {
+            require(tx.make_durable(prepared).durability == engine::Durability::confirmed,
+                    "equal local rewrite did not confirm");
+        }));
+        const auto current = world.view(after.next());
+        require(Layout::slot(current.layers().front().storage, scalar).last_write == after.next(),
+                "final equal local rewrite kept its older write coordinate");
+
+        const auto noop_attempt = world.uuids.next();
+        Transaction noop(current, noop_attempt, journal.begin(world.handle, noop_attempt));
+        for (const auto &value : values) {
+            noop.set(scalar, value);
+        }
+        const auto unchanged = noop.prepare(after.next());
+        require(!unchanged.change && !unchanged.body && unchanged.writes.empty(),
+                "equal local rewrites numbered a wholly net-no-op transaction");
+        noop.rollback();
+
+        Storage child{std::make_shared<Provider>()};
+        const auto child_id = world.uuids.next(), child_attempt = world.uuids.next();
+        const View inherited({{child_id, core::ChangeNumber::before_first(), child.latest()},
+                              current.layers().front()},
+                             world.identity);
+        Transaction borrowed(inherited, child_attempt, journal.begin(child_id, child_attempt));
+        borrowed.set(scalar, number(1));
+        borrowed.set(scalar, number(1));
+        borrowed.set_store("unrelated", core::Key::none(), number(5));
+        const auto without_ownership = borrowed.prepare(core::ChangeNumber::before_first());
+        require(without_ownership.body && without_ownership.writes.empty() &&
+                    without_ownership.store_writes.size() == 1,
+                "equal inherited rewrites implicitly established local ownership");
+        borrowed.rollback();
+    }
 }
 
 struct Admission {
@@ -707,9 +782,9 @@ void writes_retain_first_original_and_prepare_never_reads_storage() {
     const auto accesses = counts->accesses;
     const auto prepared = tx.prepare(core::ChangeNumber::first());
     require(counts->accesses == accesses, "commit preparation accessed base storage again");
-    require(prepared.writes.size() == slots.size() - 1 &&
+    require(prepared.writes.size() == slots.size() &&
                 prepared.store_writes.size() == slots.size() - 1,
-            "first-original comparison failed to drop a restored slot");
+            "final local rewrite lost provenance or a restored store slot was retained");
     static_cast<void>(tx.prepare(core::ChangeNumber::first()));
     require(counts->accesses == accesses, "repeated preparation reread base storage");
     tx.rollback();
@@ -1197,6 +1272,7 @@ int main() {
         creation_batches_refuse_duplicates_and_leave_exhaustion_to_single_creates();
         migration_materialization_preserves_overlay_ownership_and_logical_revision();
         equal_calls_remain_ordered_and_replay_only_final_effects();
+        final_equal_local_rewrites_keep_their_publication_stamp();
         journal_admission_failure_preserves_call_state();
         writes_retain_first_original_and_prepare_never_reads_storage();
         ordinary_create_self_ref_keyed_cross_validation_and_duplicate_scalar();

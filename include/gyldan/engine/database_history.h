@@ -209,10 +209,12 @@ template <class Storage, class Lookup> class DatabaseHistoryReader {
         std::optional<std::size_t> next_index(std::span<const Coordinate> bounds) const {
             std::call_once(order_->once, [&] {
                 order_->ranks =
-                    capture::temporal_ranks(view_.version(), [&](const auto &coordinate) {
-                        const auto point = get(coordinate);
-                        return UnitMetadata<Storage>::frontier(point->storage);
-                    });
+                    capture::temporal_ranks(
+                        view_.version(), [&](const auto &coordinate) {
+                            return UnitMetadata<Storage>::frontier(get(coordinate)->storage);
+                        }, [&](const auto &coordinate) {
+                            return UnitMetadata<Storage>::require(get(coordinate)->storage).version();
+                        });
             });
             std::optional<std::size_t> best;
             std::size_t highest = 0;

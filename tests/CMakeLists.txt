@@ -40,6 +40,7 @@ add_test(NAME engine.commit_schema COMMAND gyldan_engine_database_test commit-sc
 add_test(NAME engine.property_definition COMMAND gyldan_engine_database_test property-definition)
 add_test(NAME engine.multi_parent_birth_cycle COMMAND gyldan_engine_database_test multi-parent-birth-cycle)
 add_test(NAME engine.replay_close_links COMMAND gyldan_engine_database_test replay-close-links)
+add_test(NAME engine.metadata_occurrences COMMAND gyldan_engine_database_test metadata-occurrences)
 add_test(NAME engine.repeated_close COMMAND gyldan_engine_database_test repeated-close)
 add_test(NAME engine.registry_concurrency COMMAND gyldan_engine_database_test registry-concurrency)
 if(GYLDAN_ENGINE_READ_INDEX)

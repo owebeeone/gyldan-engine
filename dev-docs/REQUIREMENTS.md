@@ -303,9 +303,9 @@ own changes. A **view** and its **version** are defined in ENG-131.
   change still finds the old value. A child's removal hides its parent's
   value from the child and leaves the parent as it was. Removing a slot that
   has no value, as the handle sees it, is refused with a key error.
-- **ENG-48.** A read resolves one slot. It reads that slot's history, in the
-  handle's layer and then in each parent's until it finds an entry (CORE-134),
-  and touches the history of no other property. The engine assembles no record
+- **ENG-48.** A read resolves one slot across the captured occurrences that
+  admit it. It applies the causal winner rule (CORE-134) to visible values
+  and tombstones and touches the history of no other property. The engine assembles no record
   of an instance's properties. The engine may keep a read index: what reads
   of published state found, held privately by the process so that a later
   read need not ask the store again. The index is filled only from published
@@ -327,26 +327,19 @@ own changes. A **view** and its **version** are defined in ENG-131.
   and the first changing root caller transaction takes 2. A new child has
   local number 0, inherits the built-ins, runs no own bootstrap, and takes 1
   for its first changing transaction. No-op commits consume no number.
-- **ENG-131.** A **view** takes, when it starts, the change number of every
-  layer it reads: one for its handle and one for each parent up to the root.
-  That set of numbers is the view's **version**, as gyldan-core defines it
-  (CORE-131). A transaction, a listing or a query, and a fixed handle are
-  each a view. A view reads every layer at the number its version holds for
-  it, whatever is committed in any layer afterwards.
-- **ENG-132.** Every change records its base: the change number of every
-  layer in its parent chain that its transaction read. The base holds the
-  whole chain and not only the nearest parent, since in an overlay of an
-  overlay the state of the root that the child read can be newer than the
-  one its parent's last change was made over. A change of the root has an
-  empty base (CORE-132). The base is kept in the store with the change, and
-  is written in the change's records as pairs of handle UUID and change
-  number, the form gyldan-core gives every version in a record (CORE-64,
+- **ENG-131.** A **view** captures a graph of subviews with their local change
+  numbers, ordered ancestry and link modes. That graph is the view's
+  **version** (CORE-131). A transaction, a listing or query, and a fixed
+  handle each read at the cutoffs held by their captured occurrences.
+- **ENG-132.** A change records the captured ancestry its transaction read.
+  The base includes every reachable occurrence. Distinct cutoffs and
+  distinct captured ancestry for the same handle remain distinguishable.
+  A root change has empty captured ancestry (CORE-132). The store and the
+  logical records encode the base as the canonical capture graph (CORE-64,
   CORE-137).
-- **ENG-133.** A handle fixed at a change of its own layer reads each parent
-  at the number that change's base holds for it (ENG-132, CORE-133). So it
-  reads what its layer showed at that change, and not what its parents have
-  become. A child fixed at the number it had before its first change reads
-  its parents at the version it was made at, which is kept with the child.
+- **ENG-133.** A handle fixed at a change uses that change's recorded ancestry
+  (ENG-132, CORE-133). A child fixed before its first change uses the
+  creation capture recorded for that child.
 
 ### Checks
 

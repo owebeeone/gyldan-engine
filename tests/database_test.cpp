@@ -1575,6 +1575,32 @@ void replay_close_preserves_frozen_and_mixed_checkpoint_links() {
             "replayed close changed captured links, values or closure state");
 }
 
+void change_metadata_admits_any_captured_occurrence() {
+    engine::BasicDatabase<Factory> database(database_id, {});
+    auto storage = database.open(base::CountingUuidSource{});
+    auto root = storage->get_handle("main");
+    const auto fixture = populate(root);
+    const auto old = root.version().layers().front();
+    auto frozen = root.create_handle(core::HandleMode::cow);
+    root.start_transaction();
+    const auto created = root.create_instance(fixture.concept_id, "");
+    root.set(fixture.instance, "payload", core::Key::none(), integer(7));
+    const core::LayerChange newer{root.uuid(), root.commit()};
+    auto mixed = frozen.create_handle({{frozen, core::HandleMode::cow},
+                                       {root, core::HandleMode::overlay}});
+    require(mixed.changed_properties(newer) == root.changed_properties(newer) &&
+                mixed.created_instances(newer) == std::vector{created} &&
+                mixed.changed_properties(old) == root.changed_properties(old) &&
+                mixed.created_instances(old) == root.created_instances(old),
+            "change selectors rejected a later admitting ancestor occurrence");
+    refuses<core::KeyError>(core::KeyFault::unknown_change, [&] {
+        frozen.changed_properties(newer);
+    });
+    refuses<core::KeyError>(core::KeyFault::unknown_change, [&] {
+        frozen.created_instances(newer);
+    });
+}
+
 void multi_parent_birth_refuses_composed_inheritance_cycles_before_recording() {
     for (const auto first_mode : {core::HandleMode::cow, core::HandleMode::overlay}) {
         for (const auto second_mode : {core::HandleMode::cow, core::HandleMode::overlay}) {
@@ -3159,6 +3185,10 @@ int main(int argc, char **argv) {
             replay_close_preserves_frozen_and_mixed_checkpoint_links();
             return 0;
         }
+        if (argc == 2 && std::string_view(argv[1]) == "metadata-occurrences") {
+            change_metadata_admits_any_captured_occurrence();
+            return 0;
+        }
         if (argc == 2 && std::string_view(argv[1]) == "registry-concurrency") {
             fixed_readers_enumerate_children_during_writes_and_adoption();
             return 0;
@@ -3184,6 +3214,7 @@ int main(int argc, char **argv) {
         property_definition_creation_and_attachment_are_atomic();
         multi_parent_birth_refuses_composed_inheritance_cycles_before_recording();
         replay_close_preserves_frozen_and_mixed_checkpoint_links();
+        change_metadata_admits_any_captured_occurrence();
         failed_bootstrap_retries_without_a_second_root_lifecycle();
         trusted_root_adoption_rebuilds_only_metadata_and_refreshes_published_roots();
         child_refusal_precedes_source_journal_factory_and_storage_work();

@@ -48,6 +48,7 @@ template <class Storage, class Attempt> class Transaction {
         std::optional<core::Value> value;
         bool preserve_ownership = false;
         std::optional<core::KeyedPlacement> placement = std::nullopt;
+        bool locally_owned = false;
     };
 
     struct Concept {
@@ -121,6 +122,7 @@ template <class Storage, class Attempt> class Transaction {
             if (found.found) {
                 result.value = found.value;
                 result.placement = found.placement;
+                result.locally_owned = layer.handle == base_.layers().front().handle;
                 break;
             }
         }
@@ -288,12 +290,11 @@ template <class Storage, class Attempt> class Transaction {
         return key;
     }
 
-    static PendingTrie<Original> remember_original(PendingTrie<Original> originals,
-                                                   const core::PropertyRef &slot, bool store,
-                                                   std::optional<core::Value> value,
-                                                   bool preserve_ownership = false,
-                                                   std::optional<core::KeyedPlacement> placement = {},
-                                                   bool *first_assignment = nullptr) {
+    static PendingTrie<Original>
+    remember_original(PendingTrie<Original> originals, const core::PropertyRef &slot, bool store,
+                      std::optional<core::Value> value, bool preserve_ownership = false,
+                      std::optional<core::KeyedPlacement> placement = {},
+                      bool *first_assignment = nullptr, bool locally_owned = false) {
         const auto key = operation_key(slot, store);
         const auto *original = originals.find(key);
         if (first_assignment) {
@@ -301,11 +302,13 @@ template <class Storage, class Attempt> class Transaction {
         }
         if (original) {
             if (preserve_ownership && !original->preserve_ownership) {
-                return originals.with(key, Original{original->value, true, original->placement});
+                return originals.with(key, Original{original->value, true, original->placement,
+                                                    original->locally_owned});
             }
             return originals;
         }
-        return originals.with(key, Original{std::move(value), preserve_ownership, placement});
+        return originals.with(
+            key, Original{std::move(value), preserve_ownership, placement, locally_owned});
     }
 
     core::OperationNumber next_operation() const {
@@ -561,7 +564,8 @@ template <class Storage, class Attempt> class Transaction {
         for (const auto &write : writes) {
             raw = raw.with_slot(write.slot, write.value, write.placement);
         }
-        const SchemaReader binding_view(*this, std::make_shared<const PendingDelta>(std::move(raw)));
+        const SchemaReader binding_view(*this,
+                                        std::make_shared<const PendingDelta>(std::move(raw)));
         for (const auto &write : writes) {
             const auto &slot = write.slot;
             const auto previous = before.resolve_slot(slot.instance, slot.property, slot.key);
@@ -569,10 +573,13 @@ template <class Storage, class Attempt> class Transaction {
             // inherited value, or is an explicit absence over an empty slot.
             const auto own = Layout::slot(base_.layers().front().storage, slot);
             originals = remember_original(std::move(originals), slot, false, previous.value,
-                                          materialization && !own.found, previous.placement);
-            const auto position = write.value && !write.placement
-                ? position_for_set(with_pending(std::make_shared<const PendingDelta>(delta)), binding_view, slot)
-                : write.placement;
+                                          materialization && !own.found, previous.placement,
+                                          nullptr, previous.layer == base_.layers().front().handle);
+            const auto position =
+                write.value && !write.placement
+                    ? position_for_set(with_pending(std::make_shared<const PendingDelta>(delta)),
+                                       binding_view, slot)
+                    : write.placement;
             delta = delta.with_slot(slot, write.value, position);
             auto record = write.value ? core::Records::set(slot, *write.value, position)
                                       : core::Records::remove(slot);
@@ -628,9 +635,11 @@ template <class Storage, class Attempt> class Transaction {
         const auto previous = current.raw_slot(slot);
         // Accepted calls are journalled even when currently equal. Preparation
         // decides the final slot effect against its first captured original.
-        auto originals = remember_original(originals_, slot, false, previous.value, false, previous.placement);
+        auto originals = remember_original(originals_, slot, false, previous.value, false,
+                                           previous.placement, nullptr, previous.locally_owned);
         const auto position = position_for_set(view(), current, slot, move_map_entry, &previous);
-        auto candidate = std::make_shared<const PendingDelta>(pending_->with_slot(slot, value, position));
+        auto candidate =
+            std::make_shared<const PendingDelta>(pending_->with_slot(slot, value, position));
         validate_candidate(SchemaReader(*this, candidate), slot.instance, slot.property);
         const auto record = core::Records::set(slot, value, position);
         accept(std::move(candidate), stores_, std::move(originals),
@@ -643,7 +652,8 @@ template <class Storage, class Attempt> class Transaction {
         if (!previous.value) {
             throw core::KeyError(core::KeyFault::missing_value);
         }
-        auto originals = remember_original(originals_, slot, false, previous.value, false, previous.placement);
+        auto originals = remember_original(originals_, slot, false, previous.value, false,
+                                           previous.placement, nullptr, previous.locally_owned);
         auto candidate =
             std::make_shared<const PendingDelta>(pending_->with_slot(slot, std::nullopt));
         const SchemaReader prospective(*this, candidate);
@@ -817,22 +827,20 @@ template <class Storage, class Attempt> class Transaction {
 
     Prepared prepare(core::ChangeNumber after, bool allow_fresh_scalar_writes = false) const {
         require_open();
-        const bool collect_fresh_writes = allow_fresh_scalar_writes && !staged_schema_ &&
-                                          materializations_ == 0;
+        const bool collect_fresh_writes =
+            allow_fresh_scalar_writes && !staged_schema_ && materializations_ == 0;
         Prepared result;
         result.creations = pending_->creation_order();
         std::vector<core::ReplayDecision> decisions;
         const SchemaReader selected(*this, pending_, clean_schema());
         // An explicit rewrite of an equal local value participates in the
         // causal order when this transaction publishes another change.
-        std::set<base::Bytes> prior_slots;
         std::vector<std::pair<std::size_t, SlotDelta>> equal_writes;
         bool schema_edited = false;
         for (const auto &operation : operations_) {
             bool effective = operation.created.has_value();
             if (operation.slot) {
                 const auto key = operation_key(*operation.slot, operation.store);
-                const bool first_assignment = prior_slots.insert(key).second;
                 const auto *last = last_.find(key);
                 if (last && *last == operation.number) {
                     const auto *original = originals_.find(key);
@@ -853,9 +861,7 @@ template <class Storage, class Attempt> class Transaction {
                         const auto *final =
                             pending_->slots.find(model_detail::pending_slot_key(*operation.slot));
                         effective = final && publishes_slot(*final, *original, selected);
-                        if (!effective && final && final->value && first_assignment &&
-                            base_.resolve_slot(final->slot.instance, final->slot.property, final->slot.key).layer ==
-                                base_.layers().front().handle) {
+                        if (!effective && final && final->value && original->locally_owned) {
                             equal_writes.emplace_back(decisions.size(), *final);
                         }
                         if (effective) {
