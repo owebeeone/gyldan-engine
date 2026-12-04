@@ -13,25 +13,35 @@ const ModelView<Storage> &migration_authority(const ModelView<Storage> &view) {
 
 template <class Storage>
 ModelView<Storage> pinned_version(const ModelView<Storage> &frontier,
-                                 const core::Version &version) {
+                                 const core::Version &version, bool detached = false) {
     if (frontier.staged_schema() && frontier.staged_schema()->version() == version) {
         return *frontier.staged_schema();
     }
-    if (!version_contains(frontier.version(), version)) {
+    if (!detached && !version_contains(frontier.version(), version)) {
         throw core::ValueError(core::ValueFault::migration_dependency_missing);
     }
     using Layer = typename ModelView<Storage>::Layer;
     std::vector<Layer> layers;
-    const auto offset = frontier.layers().size() - version.layers().size();
-    for (const auto &needed : version.layers()) {
-        auto storage = frontier.layers()[offset + layers.size()].storage;
+    for (const auto index : capture::precedence(version)) {
+        const auto needed = version.layer(index);
+        const auto visible = std::ranges::find_if(frontier.layers(), [&](const auto &layer) {
+            return layer.handle == needed.handle && layer.change >= needed.change;
+        });
+        if (visible == frontier.layers().end()) {
+            throw core::ValueError(core::ValueFault::migration_dependency_missing);
+        }
+        auto storage = visible->storage;
         for (;;) {
             const auto metadata = UnitMetadata<Storage>::require(storage);
             if (metadata.definition.id != needed.handle || metadata.change < needed.change) {
                 throw core::ValueError(core::ValueFault::migration_dependency_missing);
             }
             if (metadata.change == needed.change) {
-                layers.push_back({needed.handle, needed.change, std::move(storage)});
+                layers.push_back({needed.handle,
+                                  needed.change,
+                                  std::move(storage),
+                                  {},
+                                  capture::Subview(version, index)});
                 break;
             }
             auto previous = storage.previous();
@@ -77,14 +87,13 @@ DetachedStep receiving_step(const StoredTransition &step, const ModelView<Storag
     }
     const auto &source = binding ? binding->source : step.source;
     const auto &target = binding ? binding->target : step.target;
-    // Every layer below a saved ancestor binding must have been born with
-    // that target already visible in its ordinary parent capture.
-    for (const auto &layer : view.layers()) {
-        if (layer.handle == target.anchor.layers().front().handle) {
-            break;
-        }
-        const auto birth = UnitMetadata<Storage>::require(layer.storage).definition.creation_version;
-        if (birth.empty() || !version_contains(core::Version(birth), target.anchor)) {
+    // A receiver without its own stored binding must have been born with
+    // this exact inherited target already visible. Sibling branches need not
+    // contain the target and frozen origins legitimately retain an old epoch.
+    const auto &root = view.layers().front();
+    if (root.handle != target.anchor.layers().front().handle) {
+        const auto birth = UnitMetadata<Storage>::require(root.storage).definition.birth();
+        if (!version_contains(birth, target.anchor)) {
             throw core::ValueError(core::ValueFault::migration_dependency_missing);
         }
     }
@@ -93,35 +102,38 @@ DetachedStep receiving_step(const StoredTransition &step, const ModelView<Storag
 }
 
 template <class Storage>
-ModelView<Storage> receiving_source(const ModelView<Storage> &frontier,
-                                    const MigrationSchemaSnapshot &source) {
-    auto historical = pinned_version(frontier, source.anchor);
-    if (historical.layers().size() == frontier.layers().size()) {
-        return historical;
+ModelView<Storage> detached_epoch(const ModelView<Storage> &frontier, const core::Version &anchor,
+                                  bool target) {
+    const auto version = frontier.version();
+    const auto handle = anchor.layers().front().handle;
+    for (const auto index : capture::live_nodes(version)) {
+        if (version.layer(index).handle == handle) {
+            if (!capture::at_least(version.subview(index),anchor)) {
+                throw core::ValueError(core::ValueFault::migration_dependency_missing);
+            }
+            return pinned_version(frontier,capture::replace_live(version,anchor,target));
+        }
     }
-    const auto boundary =
-        frontier.layers().end() - static_cast<std::ptrdiff_t>(historical.layers().size());
-    std::vector<typename ModelView<Storage>::Layer> layers(frontier.layers().begin(), boundary);
-    layers.insert(layers.end(), historical.layers().begin(), historical.layers().end());
-    return ModelView<Storage>(std::move(layers), frontier.database_identity(), frontier.pending());
+    std::optional<std::size_t> occurrence;
+    for (const auto index : capture::precedence(version)) {
+        if (version.layer(index).handle != handle || !capture::at_least(version.subview(index),anchor)) {
+            continue;
+        }
+        if (occurrence) { throw core::ValueError(core::ValueFault::migration_conflict); }
+        occurrence = index;
+    }
+    if (!occurrence) { throw core::ValueError(core::ValueFault::migration_dependency_missing); }
+    return pinned_version(frontier,capture::replace_occurrence(version,*occurrence,anchor,target),true);
 }
 
 template <class Storage>
-ModelView<Storage> receiving_target(const ModelView<Storage> &frontier,
-                                    const MigrationSchemaSnapshot &target) {
-    auto layers = frontier.version().layers();
-    const auto &ancestry = target.anchor.layers();
-    if (!version_contains(frontier.version(), target.anchor)) {
-        throw core::ValueError(core::ValueFault::migration_dependency_missing);
-    }
-    const auto boundary = layers.end() - static_cast<std::ptrdiff_t>(ancestry.size());
-    // A descendant born after this exact target has no local data at that
-    // cutoff. Keep its identity for projection without borrowing later writes.
-    for (auto layer = layers.begin(); layer != boundary; ++layer) {
-        layer->change = core::ChangeNumber::before_first();
-    }
-    std::ranges::copy(ancestry, boundary);
-    return pinned_version(frontier, core::Version(std::move(layers)));
+ModelView<Storage> receiving_source(const ModelView<Storage> &frontier, const MigrationSchemaSnapshot &source) {
+    return detached_epoch(frontier,source.anchor,false);
+}
+
+template <class Storage>
+ModelView<Storage> receiving_target(const ModelView<Storage> &frontier, const MigrationSchemaSnapshot &target) {
+    return detached_epoch(frontier,target.anchor,true);
 }
 
 template <class Storage>
@@ -232,12 +244,23 @@ std::size_t applied_prefix(const ModelView<Storage> &view, Uuid actual, Uuid rec
     std::size_t first = 0;
     auto inheritable = limit;
     std::vector<View> intervening;
-    for (auto at = view.layers().begin(); at != view.layers().end(); ++at) {
-        const auto layer =
-            at == view.layers().begin()
-                ? view
-                : View(std::vector<typename View::Layer>(at, view.layers().end()),
-                       view.database_identity());
+    const auto capture = view.version();
+    // Receipts on a sibling branch cannot attest the origin record's representation.
+    std::vector<bool> reaches_owner(capture.graph().nodes.size());
+    for (std::size_t i = 0; i < reaches_owner.size(); ++i) {
+        reaches_owner[i] =
+            capture.layer(i).handle == owner ||
+            std::ranges::any_of(capture.graph().nodes[i].links, [&](const auto &edge) {
+                return reaches_owner[static_cast<std::size_t>(edge.target)];
+            });
+    }
+    const auto ordered = capture::precedence(capture);
+    for (std::size_t position = 0; position < ordered.size(); ++position) {
+        const auto index = ordered[position];
+        if (!reaches_owner[index]) {
+            continue;
+        }
+        const auto layer = view.scope_view(position);
         const auto frontier = migration_authority(layer).version();
         while (inheritable > first &&
                !version_contains(frontier, stored[inheritable - 1].target.anchor)) {
@@ -253,14 +276,14 @@ std::size_t applied_prefix(const ModelView<Storage> &view, Uuid actual, Uuid rec
                 break;
             }
         }
-        if (at->handle == owner || first == inheritable) {
+        if (capture.layer(index).handle == owner || first == inheritable) {
             break;
         }
         // A receipt farther up can only prove the prefix for which each
         // intervening layer had no relevant local state at its own cutover.
-        for (auto index = first; index < inheritable; ++index) {
-            if (has_local_source(layer, actual, record, stored[index])) {
-                inheritable = index;
+        for (auto step = first; step < inheritable; ++step) {
+            if (has_local_source(layer, actual, record, stored[step])) {
+                inheritable = step;
                 break;
             }
         }
@@ -353,10 +376,11 @@ DetachedPath<ModelView<Storage>> resolve_stored_path(const ModelView<Storage> &v
         const auto &step = steps[first];
         if (std::ranges::none_of(step.target.anchor.layers(),
                                  [&](const auto &layer) { return layer.handle == owner; })) {
-            // receiving_step proved the closer owning layer was born with
-            // this target visible. A record created there is already current
-            // for this edge, even when the layer later acquires the subject.
-            continue;
+            const auto origin_layer = std::ranges::find(selected_view().layers(), owner, &View::Layer::handle);
+            const auto authored = UnitMetadata<Storage>::require(origin_layer->storage);
+            if (version_contains(authored.definition.birth(),step.target.anchor)) {
+                continue;
+            }
         }
         auto candidate = receiving_source(selected_view(), step.source);
         if (candidate.instance_origin(record)) {

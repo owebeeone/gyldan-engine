@@ -146,6 +146,7 @@ template <class Storage> struct ModelLayout {
         std::optional<core::KeyedPlacement> placement = std::nullopt;
         std::optional<core::ChangeNumber> run_start = std::nullopt;
         std::optional<core::LayerChange> continued_binding = std::nullopt;
+        std::optional<core::ChangeNumber> last_write = std::nullopt;
     };
     enum class Index : std::uint64_t {
         next_creation = 1,
@@ -159,7 +160,7 @@ template <class Storage> struct ModelLayout {
         map_activation = 9,
     };
 
-    static constexpr auto format_version = core::ModelFormatVersion::first().next();
+    static constexpr auto format_version = core::ModelFormatVersion::first().next().next();
 
     struct PublicationLink {
         core::Uuid attempt;
@@ -576,11 +577,11 @@ template <class Storage> struct ModelLayout {
                                    std::optional<core::LayerChange> continued_binding,
                                    bool prior_slot_known_absent) {
         auto cell = value_cell(writer, value);
-        if (value && (placement || change)) {
-            auto run = change;
+        if (placement || change) {
+            auto run = value ? change : std::nullopt;
             if (!prior_slot_known_absent) {
                 const auto prior = slot(writer, instance_id, property, key);
-                if (prior.value == value) {
+                if (value && prior.value == value) {
                     if (prior.run_start) {
                         run = prior.run_start;
                     }
@@ -591,9 +592,13 @@ template <class Storage> struct ModelLayout {
             }
             const auto authored = placement && placement->authored;
             const auto repeat = authored && placement->authored->recipe;
-            base::Bytes encoded{4, static_cast<std::uint8_t>((run ? 1 : 0) |
-                (placement ? 2 : 0) | (authored ? 4 : 0) | (repeat ? 8 : 0) |
-                (continued_binding ? 16 : 0))};
+            base::Bytes encoded{4, static_cast<std::uint8_t>((run ? 1 : 0) | (placement ? 2 : 0) |
+                                                             (authored ? 4 : 0) | (repeat ? 8 : 0) |
+                                                             (continued_binding ? 16 : 0) |
+                                                             (change ? 32 : 0))};
+            if (change) {
+                model_detail::append_word(encoded, core::ChangeNumberCodec::to_external(*change));
+            }
             if (run) {
                 model_detail::append_word(encoded, core::ChangeNumberCodec::to_external(*run));
             }
@@ -735,9 +740,21 @@ template <class Storage> struct ModelLayout {
             }
             const auto flags = bytes.front();
             bytes = bytes.subspan(1);
-            if (flags == 0 || flags > 31 || ((flags & 4) && !(flags & 2)) ||
+            if (flags == 0 || flags > 63 || ((flags & 4) && !(flags & 2)) ||
                 ((flags & 8) && !(flags & 4)) || ((flags & 16) && (flags & 3) != 3)) {
                 throw base::Damaged(base::Damage::invalid_value, "slot metadata flags");
+            }
+            std::optional<core::ChangeNumber> last_write;
+            if (flags & 32) {
+                if (bytes.size() < 8) {
+                    throw base::Damaged(base::Damage::cut_short);
+                }
+                last_write =
+                    core::ChangeNumberCodec::from_external(model_detail::word(bytes.first(8)));
+                if (*last_write == core::ChangeNumber::before_first()) {
+                    throw base::Damaged(base::Damage::invalid_value, "zero writing change");
+                }
+                bytes = bytes.subspan(8);
             }
             std::optional<core::ChangeNumber> run;
             if (flags & 1) {
@@ -769,10 +786,11 @@ template <class Storage> struct ModelLayout {
                     }
                 }
             }
-            if (bytes.empty() || bytes.front() == 0 || bytes.front() == 4) {
+            if (bytes.empty() || (bytes.front() == 0 && flags != 32) || bytes.front() == 4) {
                 throw base::Damaged(base::Damage::invalid_value, "slot metadata on non-value cell");
             }
             auto result = cell(read, bytes);
+            result.last_write = last_write;
             result.run_start = run;
             result.continued_binding = continued_binding;
             result.placement = placement;

@@ -14,6 +14,7 @@
 #include <vector>
 #include <gyldan/core/identities.h>
 #include <gyldan/engine/model_layout.h>
+#include <gyldan/engine/capture/graph.h>
 
 namespace gyldan::engine {
 class ChildOrdinal : public base::TypedNumber<ChildOrdinal, std::uint64_t> {
@@ -53,11 +54,41 @@ struct ChildOrdinalCodec {
 
 struct UnitDefinition {
     core::Uuid id;
-    std::optional<core::Uuid> parent;
-    core::HandleMode mode = core::HandleMode::overlay;
+    std::vector<core::ParentLink> links;
     std::string label;
-    // Empty for a root; complete parent-through-root birth view for a child.
-    std::vector<core::LayerChange> creation_version;
+
+    std::optional<core::Uuid> owner() const {
+        return links.empty() ? std::nullopt : std::optional(links.front().parent);
+    }
+
+    core::Version birth() const {
+        std::vector<std::pair<core::HandleMode, core::Version>> parents;
+        for (const auto &link : links) {
+            if (link.capture.layers().front().handle != link.parent ||
+                std::ranges::any_of(link.capture.layers(),
+                                    [&](const auto &layer) { return layer.handle == id; })) {
+                throw base::Damaged(base::Damage::inconsistent, "child link identity");
+            }
+            parents.emplace_back(link.mode, link.capture);
+        }
+        return core::Version::compose({id, core::ChangeNumber::before_first()}, parents);
+    }
+
+    static UnitDefinition from_birth(std::string label, const core::Version &graph) {
+        const auto root = graph.layers().front();
+        if (root.change != core::ChangeNumber::before_first()) {
+            throw base::Damaged(base::Damage::inconsistent, "unit birth change");
+        }
+        UnitDefinition result{root.handle, {}, std::move(label)};
+        for (const auto &edge : graph.graph().nodes.back().links) {
+            const auto target = static_cast<std::size_t>(edge.target);
+            result.links.push_back(
+                {graph.layer(target).handle,
+                 edge.mode == 0 ? core::HandleMode::overlay : core::HandleMode::cow,
+                 graph.subview(target)});
+        }
+        return result;
+    }
     friend bool operator==(const UnitDefinition &, const UnitDefinition &) = default;
 };
 
@@ -65,8 +96,17 @@ struct UnitDescriptor {
     core::Uuid database_uuid;
     UnitDefinition definition;
     core::ChangeNumber change = core::ChangeNumber::before_first();
-    // Complete ancestors-only base of this numbered checkpoint.
-    std::vector<core::LayerChange> base;
+    // Exact checkpoint, including captured link order and frozen subtrees.
+    core::Version checkpoint;
+
+    const core::Version &version() const noexcept {
+        return checkpoint;
+    }
+
+    std::vector<core::LayerChange> ancestors() const {
+        const auto &v = checkpoint.layers();
+        return {v.begin() + 1, v.end()};
+    }
     bool closed = false;
     ChildOrdinal next_child = ChildOrdinal::first();
     friend bool operator==(const UnitDescriptor &, const UnitDescriptor &) = default;
@@ -82,11 +122,7 @@ struct UnitChildrenMetadata {
     // may include abandoned children and cannot add entries to this list.
     std::vector<core::Uuid> children;
 };
-enum class UnitMetadataVersion : std::uint64_t {
-    legacy = 1,
-    child_definitions = 2,
-    packed_history = 3
-};
+enum class UnitMetadataVersion : std::uint64_t { captured_graph = 4 };
 
 template <class Storage> struct UnitMetadata {
     using Layout = ModelLayout<Storage>;
@@ -98,6 +134,61 @@ template <class Storage> struct UnitMetadata {
         key_encoding::KeyWriter writer;
         model_detail::number(writer, static_cast<std::uint64_t>(Index::descriptor));
         return writer.take();
+    }
+
+    template <class Read> static capture::Frontier frontier(Read &reader) {
+        capture::Frontier result;
+        const auto row = entry_key(Entry::frontier_length, 0);
+        const auto found = reader.get(model_detail::storage_bytes(row));
+        if (!found) {
+            return result;
+        }
+        const auto count = model_detail::word(model_detail::model_bytes(*found));
+        for (std::uint64_t i = 0; i < count; ++i) {
+            const auto key = entry_key(Entry::frontier, i);
+            const auto value = reader.get(model_detail::storage_bytes(key));
+            if (!value) {
+                throw base::Damaged(base::Damage::missing, "causal frontier row");
+            }
+            const auto cell = model_detail::model_bytes(*value);
+            if (cell.size() != 16) {
+                throw base::Damaged(base::Damage::inconsistent, "causal frontier row");
+            }
+            const auto id = Layout::uuid(
+                reader, InternIdCodec::from_external(model_detail::word(cell.first(8))));
+            const auto change =
+                core::ChangeNumberCodec::from_external(model_detail::word(cell.last(8)));
+            if (!result.emplace(id, change).second) {
+                throw base::Damaged(base::Damage::inconsistent, "duplicate causal frontier handle");
+            }
+        }
+        return result;
+    }
+
+    static void write_frontier(Writer &writer, const capture::Frontier &observed) {
+        auto prior = frontier(writer);
+        const auto old_size = prior.size();
+        capture::observe(prior, observed);
+        if (old_size != prior.size()) {
+            base::Bytes size;
+            model_detail::append_word(size, prior.size());
+            put(writer, Entry::frontier_length, 0, size);
+        }
+        std::uint64_t index = 0;
+        for (const auto &[id, change] : prior) {
+            base::Bytes cell;
+            append_id(cell, Layout::intern_uuid(writer, id));
+            model_detail::append_word(cell, core::ChangeNumberCodec::to_external(change));
+            const auto key = entry_key(Entry::frontier, index++);
+            const auto old = writer.get(model_detail::storage_bytes(key));
+            if (!old || !std::ranges::equal(cell, model_detail::model_bytes(*old))) {
+                writer.put(model_detail::storage_bytes(key), model_detail::storage_bytes(cell));
+            }
+        }
+    }
+
+    static void validate_checkpoint(const UnitDescriptor &descriptor) {
+        validate(descriptor);
     }
 
     // Engine supplies the complete definition to the factory before preparing
@@ -121,14 +212,10 @@ template <class Storage> struct UnitMetadata {
         validate(descriptor);
         validate(history);
         std::uint64_t children = 0;
-        auto version = UnitMetadataVersion::packed_history;
         const auto row = key();
         if (const auto found = writer.get(model_detail::storage_bytes(row))) {
             const auto bytes = model_detail::model_bytes(*found);
-            if (descriptor_version(bytes) == UnitMetadataVersion::legacy) {
-                // ID-only registries keep their original version until adoption.
-                version = UnitMetadataVersion::legacy;
-            }
+            descriptor_version(bytes);
             children = model_detail::word(bytes.subspan(child_count_offset, 8));
             const auto previous_next = ChildOrdinalCodec::from_external(
                 model_detail::word(bytes.subspan(next_child_offset, 8)));
@@ -142,7 +229,7 @@ template <class Storage> struct UnitMetadata {
             ChildOrdinalCodec::to_external(descriptor.next_child) != children + 1) {
             throw base::Damaged(base::Damage::inconsistent, "preserved child ordinal");
         }
-        write_body(writer, descriptor, history, children, nullptr, version);
+        write_body(writer, descriptor, history, children, nullptr);
     }
 
     // Append one actual creation definition in the parent's private
@@ -160,11 +247,8 @@ template <class Storage> struct UnitMetadata {
         }
         const auto ordinal = ChildOrdinalCodec::to_external(previous.next_child);
         validate_child(child, parent, ordinal);
-        std::vector<core::LayerChange> expected{{parent.definition.id, parent.change}};
-        expected.insert(expected.end(), parent.base.begin(), parent.base.end());
-        if (child.creation_version != expected) {
-            throw base::Damaged(base::Damage::inconsistent,
-                                "child adoption did not capture parent view");
+        if (child.links.front().capture != parent.version()) {
+            throw base::Damaged(base::Damage::inconsistent, "owner creation checkpoint");
         }
         if (const auto pooled = Layout::find_uuid(writer, child.id)) {
             const auto raw = InternIdCodec::to_external(*pooled);
@@ -191,70 +275,55 @@ template <class Storage> struct UnitMetadata {
         cell.clear();
         model_detail::append_word(cell, ordinal);
         append_id(cell, child_id);
-        append_id(cell, Layout::intern_uuid(writer, *child.parent));
-        cell.push_back(mode(child.mode));
         append_id(cell, Layout::intern_text(writer, child.label));
-        model_detail::append_word(cell, static_cast<std::uint64_t>(child.creation_version.size()));
+        const auto birth = child.birth();
+        model_detail::append_word(cell, birth.bytes().size());
         put(writer, Entry::child_definition, child_index, cell);
-        std::uint64_t position = 0;
-        for (const auto point : child.creation_version) {
-            cell.clear();
-            append_id(cell, Layout::intern_uuid(writer, point.handle));
-            model_detail::append_word(cell, core::ChangeNumberCodec::to_external(point.change));
-            const auto row = child_birth_key(child_index, position++);
-            writer.put(model_detail::storage_bytes(row), model_detail::storage_bytes(cell));
-        }
+        write_graph(writer, birth,
+                    [&](std::uint64_t block) { return child_birth_key(child_index, block); });
         write_body(writer, parent, history, ordinal, nullptr);
     }
 
   private:
     static void write_body(Writer &writer, const UnitDescriptor &descriptor,
                            const UnitHistoryMetadata &history, std::uint64_t child_count,
-                           const UnitChildrenMetadata *children,
-                           UnitMetadataVersion version = UnitMetadataVersion::packed_history) {
+                           const UnitChildrenMetadata *children) {
         base::Bytes bytes;
-        bytes.push_back(mode(descriptor.definition.mode));
+        bytes.push_back(0);
         bytes.push_back(static_cast<std::uint8_t>(descriptor.closed ? Flag::yes : Flag::no));
         append_id(bytes, Layout::intern_uuid(writer, descriptor.database_uuid));
         append_id(bytes, Layout::intern_uuid(writer, descriptor.definition.id));
-        if (descriptor.definition.parent) {
-            append_id(bytes, Layout::intern_uuid(writer, *descriptor.definition.parent));
-        } else {
-            model_detail::append_word(bytes, absent_parent);
-        }
+        model_detail::append_word(bytes, absent_parent);
         append_id(bytes, Layout::intern_text(writer, descriptor.definition.label));
         model_detail::append_word(bytes, core::ChangeNumberCodec::to_external(descriptor.change));
         model_detail::append_word(bytes, ChildOrdinalCodec::to_external(descriptor.next_child));
         model_detail::append_word(
-            bytes, static_cast<std::uint64_t>(descriptor.definition.creation_version.size()));
-        model_detail::append_word(bytes, static_cast<std::uint64_t>(descriptor.base.size()));
+            bytes, static_cast<std::uint64_t>(descriptor.definition.birth().bytes().size()));
+        model_detail::append_word(bytes,
+                                  static_cast<std::uint64_t>(descriptor.version().bytes().size()));
         model_detail::append_word(bytes, static_cast<std::uint64_t>(history.creations.size()));
         model_detail::append_word(bytes, static_cast<std::uint64_t>(history.touched.size()));
         model_detail::append_word(bytes, child_count);
-        if (version != UnitMetadataVersion::legacy) {
-            model_detail::append_word(bytes, static_cast<std::uint64_t>(version));
-        }
-        write_layers(writer, Entry::birth, descriptor.definition.creation_version);
-        write_layers(writer, Entry::base, descriptor.base);
-        const auto packed = version == UnitMetadataVersion::packed_history;
+        model_detail::append_word(bytes, static_cast<std::uint64_t>(UnitMetadataVersion::captured_graph));
+        write_graph(writer, descriptor.definition.birth(),
+                    [&](auto block) { return entry_key(Entry::birth, block); });
+        write_graph(writer, descriptor.version(),
+                    [&](auto block) { return entry_key(Entry::base, block); });
         const auto creation_blocks =
-            write_history(writer, packed ? Entry::creation_block : Entry::creation,
-                          history.creations, packed, [&](base::Bytes &cell, core::Uuid creation) {
+            write_history(writer, Entry::creation_block,
+                          history.creations, [&](base::Bytes &cell, core::Uuid creation) {
                               append_id(cell, Layout::intern_uuid(writer, creation));
                           });
         const auto touch_blocks =
-            write_history(writer, packed ? Entry::touch_block : Entry::touched, history.touched,
-                          packed, [&](base::Bytes &cell, const core::PropertyRef &slot) {
+            write_history(writer, Entry::touch_block, history.touched, [&](base::Bytes &cell, const core::PropertyRef &slot) {
                               append_id(cell, Layout::intern_uuid(writer, slot.instance));
                               append_id(cell, Layout::intern_name(writer, slot.property));
                               key_encoding::KeyWriter entry;
                               KeyCodec<>::append(entry, slot.key);
                               base::append(cell, entry.bytes());
                           });
-        if (packed) {
-            model_detail::append_word(bytes, creation_blocks);
-            model_detail::append_word(bytes, touch_blocks);
-        }
+        model_detail::append_word(bytes, creation_blocks);
+        model_detail::append_word(bytes, touch_blocks);
         if (children) {
             std::uint64_t position = 0;
             for (const auto child : children->children) {
@@ -318,7 +387,6 @@ template <class Storage> struct UnitMetadata {
     }
 
     // This lookup never opens a child and reads no other child's definition.
-    // A legacy ID-only adoption supplies no invented birth/mode authority.
     template <class Read>
     static std::optional<UnitDefinition> child_definition(Read &&reader, core::Uuid child) {
         const auto row = key();
@@ -342,7 +410,9 @@ template <class Storage> struct UnitMetadata {
         child_definition = 6,
         child_birth = 7,
         creation_block = 8,
-        touch_block = 9
+        touch_block = 9,
+        frontier_length = 10,
+        frontier = 11
     };
     static constexpr std::uint64_t absent_parent = 0;
     static constexpr std::size_t descriptor_bytes = 90;
@@ -356,25 +426,15 @@ template <class Storage> struct UnitMetadata {
         if (bytes.size() < descriptor_bytes) {
             throw base::Damaged(base::Damage::cut_short);
         }
-        if (bytes.size() == descriptor_bytes) {
-            return UnitMetadataVersion::legacy;
-        }
         if (bytes.size() < versioned_descriptor_bytes) {
             throw base::Damaged(base::Damage::cut_short);
         }
         const auto version = static_cast<UnitMetadataVersion>(
             model_detail::word(bytes.subspan(descriptor_bytes, 8)));
-        std::size_t expected;
-        switch (version) {
-        case UnitMetadataVersion::child_definitions:
-            expected = versioned_descriptor_bytes;
-            break;
-        case UnitMetadataVersion::packed_history:
-            expected = packed_descriptor_bytes;
-            break;
-        default:
+        if (version != UnitMetadataVersion::captured_graph) {
             throw base::Damaged(base::Damage::unknown_kind, "unit metadata version");
         }
+        const auto expected = packed_descriptor_bytes;
         if (bytes.size() != expected) {
             throw base::Damaged(bytes.size() < expected ? base::Damage::cut_short
                                                         : base::Damage::trailing_bytes);
@@ -415,7 +475,7 @@ template <class Storage> struct UnitMetadata {
     }
 
     template <class Rows, class Encode>
-    static std::uint64_t write_history(Writer &writer, Entry kind, const Rows &rows, bool packed,
+    static std::uint64_t write_history(Writer &writer, Entry kind, const Rows &rows,
                                        Encode encode) {
         base::Bytes cell;
         base::Bytes block;
@@ -429,7 +489,7 @@ template <class Storage> struct UnitMetadata {
         for (const auto &row : rows) {
             cell.clear();
             encode(cell, row);
-            if (!packed || cell.size() > history_block_bytes) {
+            if (cell.size() > history_block_bytes) {
                 flush();
                 // A large selector keeps the original cell size in a block of its own.
                 put(writer, kind, position++, cell);
@@ -448,40 +508,37 @@ template <class Storage> struct UnitMetadata {
         model_detail::append_word(bytes, InternIdCodec::to_external(identity));
     }
 
-    static void write_layers(Writer &writer, Entry kind,
-                             const std::vector<core::LayerChange> &layers) {
-        std::uint64_t position = 0;
-        for (const auto &layer : layers) {
-            base::Bytes cell;
-            append_id(cell, Layout::intern_uuid(writer, layer.handle));
-            model_detail::append_word(cell, core::ChangeNumberCodec::to_external(layer.change));
-            put(writer, kind, position++, cell);
+    template <class Key>
+    static void write_graph(Writer &writer, const core::Version &graph, Key key) {
+        base::ByteView bytes(graph.bytes());
+        std::uint64_t block = 0;
+        while (!bytes.empty()) {
+            const auto part = bytes.first(std::min(bytes.size(), history_block_bytes));
+            const auto row = key(block++);
+            writer.put(model_detail::storage_bytes(row), model_detail::storage_bytes(part));
+            bytes = bytes.subspan(part.size());
         }
     }
 
     static void validate(const UnitDescriptor &descriptor) {
-        static_cast<void>(mode(descriptor.definition.mode));
-        const auto &definition = descriptor.definition;
-        const auto ancestry = [&](const std::vector<core::LayerChange> &layers) {
-            if (layers.empty() != !definition.parent.has_value() ||
-                (!layers.empty() && layers.front().handle != *definition.parent)) {
-                throw base::Damaged(base::Damage::inconsistent, "unit parent and full ancestry");
-            }
-            std::set<core::Uuid> seen;
-            for (const auto &layer : layers) {
-                if (layer.handle == definition.id || !seen.insert(layer.handle).second) {
-                    throw base::Damaged(base::Damage::inconsistent, "repeated/self unit ancestry");
-                }
-            }
-        };
-        ancestry(definition.creation_version);
-        ancestry(descriptor.base);
-        if (definition.creation_version.size() != descriptor.base.size()) {
-            throw base::Damaged(base::Damage::inconsistent, "incomplete unit ancestry");
+        const auto &v = descriptor.version();
+        if (v.layers().front() != core::LayerChange{descriptor.definition.id, descriptor.change}) {
+            throw base::Damaged(base::Damage::inconsistent, "checkpoint identity");
         }
-        for (std::size_t i = 0; i != descriptor.base.size(); ++i) {
-            if (definition.creation_version[i].handle != descriptor.base[i].handle) {
-                throw base::Damaged(base::Damage::inconsistent, "unit ancestry changed identity");
+        const auto &edges = v.graph().nodes.back().links;
+        const auto &expected = descriptor.definition.links;
+        if (edges.size() != expected.size()) {
+            throw base::Damaged(base::Damage::inconsistent, "checkpoint topology");
+        }
+        for (std::size_t i = 0; i < edges.size(); ++i) {
+            const auto target = static_cast<std::size_t>(edges[i].target);
+            const auto coordinate = v.layer(target);
+            if (coordinate.handle != expected[i].parent ||
+                edges[i].mode != mode(expected[i].mode) ||
+                (expected[i].mode == core::HandleMode::cow
+                    ? v.subview(target) != expected[i].capture
+                    : !capture::at_least(v.subview(target),expected[i].capture))) {
+                throw base::Damaged(base::Damage::inconsistent, "checkpoint link");
             }
         }
     }
@@ -521,51 +578,28 @@ template <class Storage> struct UnitMetadata {
 
     static void validate_child(const UnitDefinition &child, const UnitDescriptor &parent,
                                std::uint64_t ordinal) {
-        static_cast<void>(mode(child.mode));
         if (child.id.is_nil() || child.id == parent.definition.id ||
-            child.parent != parent.definition.id || ordinal == 0 ||
+            child.owner() != parent.definition.id || ordinal == 0 ||
             ordinal >= ChildOrdinalCodec::to_external(parent.next_child) ||
             child.label != parent.definition.label + "." + std::to_string(ordinal) ||
-            child.creation_version.size() != parent.base.size() + 1 ||
-            child.creation_version.front().handle != parent.definition.id ||
-            child.creation_version.front().change > parent.change ||
-            std::ranges::any_of(child.creation_version,
-                                [&](const auto point) { return point.handle == child.id; })) {
-            throw base::Damaged(base::Damage::inconsistent,
-                                "committed child definition ownership/ordinal/birth");
+            !capture::at_least(parent.version(), child.links.front().capture)) {
+            throw base::Damaged(base::Damage::inconsistent, "committed child definition");
         }
-        for (std::size_t index = 0; index < parent.base.size(); ++index) {
-            const auto point = child.creation_version[index + 1];
-            if (point.handle != parent.base[index].handle ||
-                point.change > parent.base[index].change ||
-                point.change < parent.definition.creation_version[index].change) {
-                throw base::Damaged(base::Damage::inconsistent, "committed child ancestry bounds");
-            }
-        }
+        (void)child.birth();
     }
 
     template <class Read> class Decoder {
       public:
         Decoder(Read &reader, base::ByteView bytes)
-            : reader_(reader), version_(descriptor_version(bytes)),
-              bytes_(bytes.first(descriptor_bytes)) {
-            if (version_ == UnitMetadataVersion::packed_history) {
-                history_block_counts_ = bytes.subspan(versioned_descriptor_bytes);
-            }
+            : reader_(reader) {
+            descriptor_version(bytes);
+            bytes_ = bytes.first(descriptor_bytes);
+            history_block_counts_ = bytes.subspan(versioned_descriptor_bytes);
         }
 
         UnitDescriptor descriptor() {
-            const auto mode_byte = byte();
-            core::HandleMode handle_mode;
-            switch (static_cast<Mode>(mode_byte)) {
-            case Mode::overlay:
-                handle_mode = core::HandleMode::overlay;
-                break;
-            case Mode::cow:
-                handle_mode = core::HandleMode::cow;
-                break;
-            default:
-                throw base::Damaged(base::Damage::invalid_value, "unit mode");
+            if (byte() != 0) {
+                throw base::Damaged(base::Damage::invalid_value, "reserved unit descriptor");
             }
             const auto closed = byte();
             if (closed > static_cast<std::uint8_t>(Flag::yes)) {
@@ -573,9 +607,9 @@ template <class Storage> struct UnitMetadata {
             }
             const auto database = uuid();
             const auto unit = uuid();
-            const auto parent_id = word();
-            const auto parent =
-                parent_id == absent_parent ? std::nullopt : std::optional(resolve_uuid(parent_id));
+            if (word() != absent_parent) {
+                throw base::Damaged(base::Damage::inconsistent, "reserved parent field");
+            }
             const auto label = name();
             const auto change = core::ChangeNumberCodec::from_external(word());
             const auto next = ChildOrdinalCodec::from_external(word());
@@ -592,11 +626,16 @@ template <class Storage> struct UnitMetadata {
             if (!bytes_.empty()) {
                 throw base::Damaged(base::Damage::trailing_bytes);
             }
+            const auto birth =
+                graph(birth_count, [&](auto block) { return entry_key(Entry::birth, block); });
+            if (birth.layers().front().handle != unit) {
+                throw base::Damaged(base::Damage::inconsistent, "unit birth identity");
+            }
             UnitDescriptor result{
                 database,
-                {unit, parent, handle_mode, label, layers(Entry::birth, birth_count)},
+                UnitDefinition::from_birth(label, birth),
                 change,
-                layers(Entry::base, base_count),
+                graph(base_count, [&](auto block) { return entry_key(Entry::base, block); }),
                 closed != static_cast<std::uint8_t>(Flag::no),
                 next};
             validate(result);
@@ -620,9 +659,6 @@ template <class Storage> struct UnitMetadata {
 
         std::optional<UnitDefinition> child_definition(core::Uuid child) {
             const auto parent = descriptor();
-            if (version_ == UnitMetadataVersion::legacy) {
-                return std::nullopt;
-            }
             const auto pooled = Layout::find_uuid(reader_, child);
             if (!pooled) {
                 return std::nullopt;
@@ -635,19 +671,14 @@ template <class Storage> struct UnitMetadata {
             }
             bytes_ = model_detail::model_bytes(*found);
             const auto ordinal = word();
-            const auto id = uuid(), owner = uuid();
-            const auto encoded_mode = byte();
-            if (encoded_mode > static_cast<std::uint8_t>(Mode::cow)) {
-                throw base::Damaged(base::Damage::invalid_value, "child mode");
-            }
+            const auto id = uuid();
             auto label = name();
             const auto count = word();
             if (!bytes_.empty()) {
                 throw base::Damaged(base::Damage::trailing_bytes);
             }
             if (id != child || ordinal == 0 ||
-                ordinal >= ChildOrdinalCodec::to_external(parent.next_child) ||
-                count != parent.base.size() + 1) {
+                ordinal >= ChildOrdinalCodec::to_external(parent.next_child)) {
                 throw base::Damaged(base::Damage::inconsistent, "child definition registry/arity");
             }
             const auto adopted = entry(Entry::child, ordinal - 1);
@@ -655,27 +686,12 @@ template <class Storage> struct UnitMetadata {
                 throw base::Damaged(base::Damage::inconsistent,
                                     "child definition registry identity");
             }
-            std::vector<core::LayerChange> birth;
-            for (std::uint64_t position = 0; position < count; ++position) {
-                const auto key = child_birth_key(child_index, position);
-                const auto value = reader_.get(model_detail::storage_bytes(key));
-                if (!value) {
-                    throw base::Damaged(base::Damage::missing, "child birth entry");
-                }
-                const auto cell = model_detail::model_bytes(*value);
-                if (cell.size() != 16) {
-                    throw base::Damaged(cell.size() < 16 ? base::Damage::cut_short
-                                                         : base::Damage::trailing_bytes);
-                }
-                birth.push_back(
-                    {resolve_uuid(model_detail::word(cell.first(8))),
-                     core::ChangeNumberCodec::from_external(model_detail::word(cell.subspan(8)))});
+            const auto birth =
+                graph(count, [&](auto block) { return child_birth_key(child_index, block); });
+            auto definition = UnitDefinition::from_birth(std::move(label), birth);
+            if (definition.id != id) {
+                throw base::Damaged(base::Damage::inconsistent, "child definition identity");
             }
-            UnitDefinition definition{id, owner,
-                                      encoded_mode == static_cast<std::uint8_t>(Mode::overlay)
-                                          ? core::HandleMode::overlay
-                                          : core::HandleMode::cow,
-                                      std::move(label), std::move(birth)};
             validate_child(definition, parent, ordinal);
             return definition;
         }
@@ -683,12 +699,11 @@ template <class Storage> struct UnitMetadata {
         UnitHistoryMetadata history() {
             static_cast<void>(descriptor());
             UnitHistoryMetadata result;
-            const auto packed = version_ == UnitMetadataVersion::packed_history;
             const auto creation_blocks =
-                packed ? model_detail::word(history_block_counts_.first(8)) : creations_;
+                model_detail::word(history_block_counts_.first(8));
             const auto touch_blocks =
-                packed ? model_detail::word(history_block_counts_.last(8)) : touched_;
-            read_history(packed ? Entry::creation_block : Entry::creation, creations_,
+                model_detail::word(history_block_counts_.last(8));
+            read_history(Entry::creation_block, creations_,
                          creation_blocks, [&](base::ByteView &cell) {
                              if (cell.size() < 8) {
                                  throw base::Damaged(base::Damage::cut_short);
@@ -697,7 +712,7 @@ template <class Storage> struct UnitMetadata {
                                  resolve_uuid(model_detail::word(cell.first(8))));
                              cell = cell.subspan(8);
                          });
-            read_history(packed ? Entry::touch_block : Entry::touched, touched_, touch_blocks,
+            read_history(Entry::touch_block, touched_, touch_blocks,
                          [&](base::ByteView &cell) {
                              if (cell.size() < 16) {
                                  throw base::Damaged(base::Damage::cut_short);
@@ -724,7 +739,6 @@ template <class Storage> struct UnitMetadata {
       private:
         template <class Decode>
         void read_history(Entry kind, std::uint64_t count, std::uint64_t blocks, Decode decode) {
-            const auto packed = version_ == UnitMetadataVersion::packed_history;
             // Only this publication's blocks are addressable. A successor can
             // have shorter lists while older keys still exist in its root.
             for (std::uint64_t position = 0; position != blocks; ++position) {
@@ -732,7 +746,7 @@ template <class Storage> struct UnitMetadata {
                     throw base::Damaged(base::Damage::inconsistent, "unit history block count");
                 }
                 auto cell = entry(kind, position);
-                const auto singleton = !packed || cell.size() > history_block_bytes;
+                const auto singleton = cell.size() > history_block_bytes;
                 do {
                     decode(cell);
                     --count;
@@ -797,23 +811,33 @@ template <class Storage> struct UnitMetadata {
             return model_detail::model_bytes(*found);
         }
 
-        std::vector<core::LayerChange> layers(Entry kind, std::uint64_t count) {
-            std::vector<core::LayerChange> result;
-            for (std::uint64_t position = 0; position != count; ++position) {
-                const auto cell = entry(kind, position);
-                if (cell.size() != 16) {
-                    throw base::Damaged(cell.size() < 16 ? base::Damage::cut_short
-                                                         : base::Damage::trailing_bytes);
+        template <class Key> core::Version graph(std::uint64_t length, Key key) {
+            base::Bytes bytes;
+            for (std::uint64_t block = 0; length; ++block) {
+                const auto row = key(block);
+                const auto found = reader_.get(model_detail::storage_bytes(row));
+                if (!found) {
+                    throw base::Damaged(base::Damage::missing, "unit capture graph");
                 }
-                result.push_back(
-                    {resolve_uuid(model_detail::word(cell.first(8))),
-                     core::ChangeNumberCodec::from_external(model_detail::word(cell.subspan(8)))});
+                const auto part = model_detail::model_bytes(*found);
+                if (part.size() != std::min<std::uint64_t>(length, history_block_bytes)) {
+                    throw base::Damaged(part.size() <
+                                                std::min<std::uint64_t>(length, history_block_bytes)
+                                            ? base::Damage::cut_short
+                                            : base::Damage::trailing_bytes,
+                                        "unit capture block length");
+                }
+                base::append(bytes, part);
+                length -= part.size();
             }
-            return result;
+            try {
+                return core::Version::from_bytes(bytes);
+            } catch (const core::ValueError &) {
+                throw base::Damaged(base::Damage::invalid_value, "invalid unit capture");
+            }
         }
 
         Read &reader_;
-        UnitMetadataVersion version_;
         base::ByteView bytes_;
         base::ByteView history_block_counts_;
         std::uint64_t creations_ = 0;

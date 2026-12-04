@@ -785,6 +785,36 @@ template <class Storage, class Attempt> class Transaction {
                {{record, slot, std::nullopt, true, next_operation()}});
     }
 
+  private:
+    bool publishes_slot(const SlotDelta &final, const Original &original,
+                        const SchemaReader &selected) const {
+        if (original.preserve_ownership || final.value != original.value) {
+            return true;
+        }
+        if (!final.value || !final.placement) {
+            return false;
+        }
+        const auto &slot = final.slot;
+        const auto binding = schema::property_definition(
+            selected, selected.concept_of(slot.instance), slot.property);
+        if (!binding || binding->shape != "map" || original.placement == final.placement) {
+            return false;
+        }
+        const auto &old = original.placement;
+        const auto &next = *final.placement;
+        return !old || !next.authored || old->incarnation != next.incarnation ||
+               base_.inherited_map_fallback(slot, *old) != next.authored;
+    }
+
+  public:
+    bool publishes_slot(const SlotDelta &final) const {
+        const auto *original = originals_.find(operation_key(final.slot, false));
+        if (!original) {
+            throw base::Damaged(base::Damage::inconsistent, "missing pending original");
+        }
+        return publishes_slot(final, *original, SchemaReader(*this, pending_, clean_schema()));
+    }
+
     Prepared prepare(core::ChangeNumber after, bool allow_fresh_scalar_writes = false) const {
         require_open();
         const bool collect_fresh_writes = allow_fresh_scalar_writes && !staged_schema_ &&
@@ -793,11 +823,16 @@ template <class Storage, class Attempt> class Transaction {
         result.creations = pending_->creation_order();
         std::vector<core::ReplayDecision> decisions;
         const SchemaReader selected(*this, pending_, clean_schema());
+        // An explicit rewrite of an equal local value participates in the
+        // causal order when this transaction publishes another change.
+        std::set<base::Bytes> prior_slots;
+        std::vector<std::pair<std::size_t, SlotDelta>> equal_writes;
         bool schema_edited = false;
         for (const auto &operation : operations_) {
             bool effective = operation.created.has_value();
             if (operation.slot) {
                 const auto key = operation_key(*operation.slot, operation.store);
+                const bool first_assignment = prior_slots.insert(key).second;
                 const auto *last = last_.find(key);
                 if (last && *last == operation.number) {
                     const auto *original = originals_.find(key);
@@ -817,20 +852,11 @@ template <class Storage, class Attempt> class Transaction {
                                         schema::changes_write_validation(selected, *operation.slot);
                         const auto *final =
                             pending_->slots.find(model_detail::pending_slot_key(*operation.slot));
-                        effective = final &&
-                                    (original->preserve_ownership || final->value != original->value);
-                        if (final && final->value && final->placement && !effective) {
-                            const auto &slot = *operation.slot;
-                            const auto binding = schema::property_definition(
-                                selected, selected.concept_of(slot.instance), slot.property);
-                            if (binding && binding->shape == "map") {
-                                effective = original->placement != final->placement;
-                                const auto &old = original->placement;
-                                const auto &next = *final->placement;
-                                if (effective && old && next.authored && old->incarnation == next.incarnation) {
-                                    effective = base_.inherited_map_fallback(slot, *old) != next.authored;
-                                }
-                            }
+                        effective = final && publishes_slot(*final, *original, selected);
+                        if (!effective && final && final->value && first_assignment &&
+                            base_.resolve_slot(final->slot.instance, final->slot.property, final->slot.key).layer ==
+                                base_.layers().front().handle) {
+                            equal_writes.emplace_back(decisions.size(), *final);
                         }
                         if (effective) {
                             // Only the last assignment reaches this point. An initializer
@@ -848,6 +874,10 @@ template <class Storage, class Attempt> class Transaction {
         }
         if (result.creations.empty() && result.writes.empty() && result.store_writes.empty()) {
             return result;
+        }
+        for (const auto &[decision, write] : equal_writes) {
+            decisions[decision].effect = core::ReplayEffect::effective;
+            result.writes.push_back(write);
         }
         if (schema_edited && !result.writes.empty()) {
             validate_pending_schema(selected, result.writes);

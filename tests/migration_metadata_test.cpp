@@ -84,8 +84,8 @@ struct Fixture {
     }
 
     View latest() const {
-        return at(
-            core::Version({{owner, core::ChangeNumberCodec::from_external(history.size() - 1)}}));
+        return at(core::Version::compose(
+            {owner, core::ChangeNumberCodec::from_external(history.size() - 1)}));
     }
 
     migration::StoredTransition step(std::uint8_t number, const migration::Graph &proposed) const {
@@ -99,8 +99,8 @@ struct Fixture {
                 "example_change",
                 {id(number + 1), subject, origin, before,
                  migration::encoding::digest(migration::encoding::graph(before))},
-                {id(number + 2), subject, core::Version(std::move(next)), proposed,
-                 migration::encoding::digest(migration::encoding::graph(proposed))},
+                {id(number + 2), subject, engine::capture::at_change(origin, next.front().change),
+                 proposed, migration::encoding::digest(migration::encoding::graph(proposed))},
                 {},
                 {},
                 {},
@@ -145,12 +145,10 @@ void publish(Fixture &fixture, std::uint8_t number, Uuid definition, std::string
         auto after = transition.target;
         before.id = id(61);
         after.id = id(62);
-        auto old_ancestry = before.anchor.layers();
-        auto new_ancestry = after.anchor.layers();
-        old_ancestry.insert(old_ancestry.begin(), {id(51), core::ChangeNumber::first()});
-        new_ancestry.insert(new_ancestry.begin(), {id(51), core::ChangeNumber::first()});
-        before.anchor = core::Version(std::move(old_ancestry));
-        after.anchor = core::Version(std::move(new_ancestry));
+        before.anchor = core::Version::compose({id(51), core::ChangeNumber::first()},
+                                               {{core::HandleMode::overlay, before.anchor}});
+        after.anchor = core::Version::compose({id(51), core::ChangeNumber::first()},
+                                              {{core::HandleMode::overlay, after.anchor}});
         transition.bindings.push_back({id(63), id(51), before, after, before.anchor,
                                        migration::BindingRole::overlay, true, digest, digest});
     }
@@ -391,30 +389,10 @@ void guarded_publication_preserves_exact_schema_bindings_and_pending_work() {
     prepared->publisher = fixture.owner;
     const auto runner = std::make_shared<RunPreflight>();
     prepared->runner = runner;
-    prepared->views = {{{fixture.owner, {}, "root", false, owner.version()},
-                        "main",
-                        owner,
-                        true,
-                        true,
-                        {},
-                        {},
-                        {}},
-                       {{overlay_id, fixture.owner, "overlay", false, overlay.version()},
-                        "main.1",
-                        overlay,
-                        true,
-                        true,
-                        {},
-                        {},
-                        {}},
-                       {{cow_id, fixture.owner, "cow", true, cow.version()},
-                        "main.2",
-                        cow,
-                        false,
-                        true,
-                        {},
-                        {},
-                        {}}};
+    prepared->views = {
+        {{fixture.owner, false, owner.version()}, "main", owner, true, true, {}, {}, {}},
+        {{overlay_id, false, overlay.version()}, "main.1", overlay, true, true, {}, {}, {}},
+        {{cow_id, true, cow.version()}, "main.2", cow, false, true, {}, {}, {}}};
     auto subject = migration::capture_graph(owner, {fixture.subject}).front();
     subject.properties.push_back({new_definition,
                                   "added",

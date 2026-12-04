@@ -859,7 +859,7 @@ void assessment_uses_a_prior_lazy_projection_without_a_writer() {
                             core::ValidatorRetention::retain_existing};
     prepared->script_manifest = validate_manifest(proposed.script->runtime_manifest);
     prepared->proposal_hash = encoding::digest(encoding::proposal(prepared->normalized));
-    prepared->views.push_back({{overlay_id, root_id, "overlay", false, captured.version()},
+    prepared->views.push_back({{overlay_id, false, captured.version()},
                                "main.1",
                                captured,
                                true,

@@ -590,6 +590,64 @@ class ReboundEvidenceRunner final : public core::MigrationRunner {
     }
 };
 
+void frozen_record_converts_to_live_secondary_schema() {
+    class Milliseconds final : public core::MigrationRunner {
+      public:
+        std::string runtime_manifest() const override {
+            return std::string(runtime);
+        }
+
+        void invoke(const core::MigrationInvocation &, const core::MigrationRecordReader &source,
+                    core::MigrationRecordTarget &target) override {
+            const auto seconds = source.try_get("duration_seconds", Key::none());
+            require(seconds && *seconds == integer(2), "converter lost frozen source record");
+            target.set("duration_ms", Key::none(), integer(2000));
+        }
+    };
+
+    World world;
+    auto &root = world.root;
+    root.start_transaction();
+    root.install_migrations();
+    const auto subject = root.create_instance(core::builtins::concept_id, "Reading");
+    world.field(subject, "duration_seconds", PropertyType::number);
+    root.commit();
+    auto frozen = root.create_handle(core::HandleMode::cow);
+    frozen.start_transaction();
+    const auto record =
+        frozen.create_instance(subject, "", {{"duration_seconds", Key::none(), integer(2)}});
+    frozen.commit();
+    auto runner = std::make_shared<Milliseconds>();
+    root.set_migration_runner(runner);
+    auto receiver =
+        root.create_handle({{root, core::HandleMode::overlay}, {frozen, core::HandleMode::cow}});
+    receiver.set_migration_runner(runner);
+    auto earlier = receiver.fixed();
+    const std::string script = "class Milliseconds:\n    pass\n";
+    const auto proposal =
+        root.prepare_schema_change(world.change(subject,
+                                                {{world.candidate_field(),
+                                                  "duration_ms",
+                                                  PropertyType::number,
+                                                  Required::optional,
+                                                  {},
+                                                  {}}},
+                                                {{script, "Milliseconds", std::string(runtime),
+                                                  core::migration_encoding::digest(script)}}));
+    const auto approved = root.check_migrations(proposal);
+    require(approved.eligible(),
+            "mixed provenance migration preflight did not approve the frozen source");
+    root.start_transaction();
+    root.stage_schema_change(root.transaction_info()->attempt, proposal, approved);
+    root.commit();
+    auto after = receiver.fixed();
+    core::detail::ReadCapture::materialize(after, record);
+    require(after.get(record, "duration_ms") == integer(2000) &&
+                earlier.get(record, "duration_seconds") == integer(2) &&
+                frozen.get(record, "duration_seconds") == integer(2),
+            "mixed migration read lost the frozen or converted representation");
+}
+
 void actual_evidence_for_scalar_and_keyed_copy() {
     World world;
     auto &root = world.root;
@@ -628,7 +686,7 @@ void actual_evidence_for_scalar_and_keyed_copy() {
                     implementation->scans.front().first == cow.uuid() &&
                     implementation->scans.back().first == root.uuid() &&
                     core::migration_encoding::hex(implementation->scans.front().second) ==
-                        "cc54a2d9ca725e8d462b770b0b42b58b2f6face73b259c6d10bbd10406bb9352",
+                        "9995c0aaf926e2406bfe28f647f538a8d5ca2511f3f32a9b1e1b3fbdcf286b5d",
                 "real scan evidence omitted the retained COW binding");
         using Selector = std::tuple<std::string, std::string, std::string, Key>;
         std::set<Selector> observed, required;
@@ -656,7 +714,7 @@ void actual_evidence_for_scalar_and_keyed_copy() {
         require(observed == required, "actual trial did not observe both sides and full key sets");
         require(core::migration_encoding::hex(assessment.proposal_digest()) == expected.proposal &&
                     core::migration_encoding::hex(assessment.topology_digest()) ==
-                        "64331fdbe92b55c6957aaad66fde1453f48f0ad9cb7ee3af948c7638a3733c35" &&
+                        "141946b98d39ba9d715a96634cf4a3c12893d806b21ac40c7ed546d6643aa07b" &&
                     core::migration_encoding::hex(assessment.read_set_digest()) ==
                         expected.read_set &&
                     core::migration_encoding::hex(implementation->assessment_hash) ==
@@ -667,8 +725,8 @@ void actual_evidence_for_scalar_and_keyed_copy() {
            {Uuid::parse("00000000-0000-4000-8000-000000000009"),
             {Key::flag(false), Key::text("a")},
             "46c960124e359d1a5f9e3af62622b3442613906b4a27b2022bd7a6f6fa51c5e3",
-            "b7ac3a5d696fdc9075b5e9168630d8959881c89646dc4cb9fe8f7cabe7b7392d",
-            "310f60907993eb01e5cd3203f86cef734e79fdc84467d566ba0ca7156f465488"});
+            "2717ed4ad24f55ef1775f2c40d96064cd5fb655dce8583289922f6b8444acca4",
+            "79d9614def8128633f9f7b4ad69f8eaac92dacbf11f4c7cf7f1e486cdd15a62d"});
 
     root.set_migration_runner(std::make_shared<ReboundEvidenceRunner>());
     auto changed_value = *root.property_definition(subject, "value");
@@ -699,8 +757,8 @@ void actual_evidence_for_scalar_and_keyed_copy() {
     verify(converted, {Uuid::parse("00000000-0000-4000-8000-00000000000d"),
                        {Key::text("new")},
                        "13f6c1856fff0cd9c09d0ffc624ec57a60760b3ae9f3d1edb2f0a7fe471b0af3",
-                       "5bb9b58bfbd9a6c24d7c632a35e0edd075f6c9471b388497ab5f24f4eb99afe9",
-                       "283fd69d73d7d8343ea13ba50e35d2416d72bd34ba6062007d1443daaaa19dc0"});
+                       "94111a5f42c8861ceda3c17df3c096fd696ff7dadae25a549b0d63b32035b034",
+                       "33f14168dee73075b4ecec095c688275cb78197148c242d5841d35eec11ddcb9"});
 }
 
 class ReferenceEvidenceRunner final : public core::MigrationRunner {
@@ -787,7 +845,7 @@ void reference_navigation_attests_only_observed_metadata() {
                     core::migration_encoding::hex(assessed.proposal_digest()) ==
                         "bda9d52f1c8382a6fc25ac99ab1daf749aa6856c2c17f1708d6599440328b908" &&
                     core::migration_encoding::hex(assessed.topology_digest()) ==
-                        "0faeb3ff674dcbe691685c1991d785f4db18070ec39114883617239ab77a6f45" &&
+                        "f1bad388d3b0b436ba74a3b1eab56e9e0ca982cac1f8436f23753b66b018ff9f" &&
                     core::migration_encoding::hex(assessed.read_set_digest()) == read_hash &&
                     core::migration_encoding::hex(selected->scans.front().second) == scan_hash &&
                     core::migration_encoding::hex(selected->assessment_hash) == assessment_hash,
@@ -795,19 +853,19 @@ void reference_navigation_attests_only_observed_metadata() {
         return selected;
     };
     constexpr auto acquire_hash =
-        "d6a00d711d73833891a941c2060f1dbf14733d12cfe4cbcbcb3245dbce558ebc";
+        "6e7b28391ec64ddca201ad1ba722dd59210c444c61f6f5eff98308f74f4d091f";
     constexpr auto acquire_scan =
-        "060dadd853a86458f894be0b5d0297a3121bc9d6d0a084293b627105d6b8538e";
+        "22a673ea9d59b084154d2c017260ac5a8697ebc8b1170a7f833fdc8353d95d70";
     constexpr auto acquire_assessment =
-        "77a7c2a3058566be216701dd2acfa12ee07d6307becb9640d563f5435709467b";
+        "7bddd84932e8e13b60036c7c51f890d79f3e9a9a5f58b21c9f506edd28e38c0c";
     const auto acquired =
         check(Observation::acquire, acquire_hash, acquire_scan, acquire_assessment);
     const auto identified =
         check(Observation::identity, acquire_hash, acquire_scan, acquire_assessment);
     const auto described = check(
-        Observation::schema, "5cbe8930dcf5247410bcf841cd3f94c0f55e88a19afd80ccc8b7ec82f57c1a76",
-        "47a64b1aa9a775063125ab63e1ab3564951edc0d1d5b31f4800f9794d315d280",
-        "47bfa26abdd822c76feb2b741013be59ad5636ae09e28fd89ae8097a1e191783");
+        Observation::schema, "ca4b2115ebf065ed529afe3ab5f8c560d496f7817aca49051f5546f3e7ce1c27",
+        "4933e31c3fef510aaaac2e170a7f2847e66b69b2fabf5d9819beef786e7a86b1",
+        "a51bc466ffd059d6d55a4bfdd98f7562b63a667343445ef729e0f2e1c59b1287");
     namespace encoding = core::migration_encoding;
     const auto baseline = encoding::read_set(acquired->reads);
     require(baseline == encoding::read_set(identified->reads),
@@ -918,6 +976,7 @@ int main() {
         actual_evidence_for_scalar_and_keyed_copy();
         reference_navigation_attests_only_observed_metadata();
         malformed_and_changed_runtime_manifests_refuse_before_invoke();
+        frozen_record_converts_to_live_secondary_schema();
     } catch (const std::exception &error) {
         std::cerr << error.what() << '\n';
         return 1;

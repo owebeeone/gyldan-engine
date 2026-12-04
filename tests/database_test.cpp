@@ -7,6 +7,7 @@
 #include <new>
 #include <optional>
 #include <stdexcept>
+#include <source_location>
 #include <string_view>
 #include <thread>
 #include <type_traits>
@@ -36,9 +37,8 @@ struct MigrationFixtureAccess {
             throw std::logic_error("fixture did not capture its publishing schema");
         }
         auto target = *pin.target;
-        auto coordinates = target.anchor.layers();
-        coordinates.front().change = coordinates.front().change.next();
-        target.anchor = core::Version(std::move(coordinates));
+        target.anchor =
+            capture::at_change(target.anchor, target.anchor.layers().front().change.next());
         const auto digest = core::migration_encoding::digest("fixture assessment");
         const migration::StoredBinding binding{
             session->next(), unit->id, *pin.source, target, pin.source->anchor,
@@ -71,6 +71,15 @@ struct Factory {
     }
 };
 
+struct CountedFactory : Factory {
+    std::shared_ptr<unsigned> allocations = std::make_shared<unsigned>(0);
+
+    Storage make(core::Uuid id) const {
+        ++*allocations;
+        return Factory::make(id);
+    }
+};
+
 const auto database_id = core::Uuid::parse("00000000-0000-4000-8000-000000000500");
 
 void require(bool condition, const char *message) {
@@ -84,14 +93,14 @@ core::Value integer(int value) {
 }
 
 template <class Error, class Reason, class Function>
-void refuses(Reason reason, Function &&function) {
+void refuses(Reason reason, Function &&function, std::source_location caller = std::source_location::current()) {
     try {
         function();
     } catch (const Error &error) {
         require(error.reason() == reason, "wrong named refusal");
         return;
     }
-    throw std::runtime_error("expected named refusal");
+    throw std::runtime_error("expected named refusal at line " + std::to_string(caller.line()));
 }
 
 struct Fixture {
@@ -153,12 +162,14 @@ void snapshots_retain_pending_state_and_report_selected_changes() {
     const auto newer_parent = root.commit();
     std::vector<core::LayerChange> newer(cutoff.layers().begin(), cutoff.layers().end());
     newer.back().change = newer_parent;
-    refuses<core::KeyError>(core::KeyFault::unknown_change,
-                            [&] { child.at(core::Version(newer)); });
+    refuses<core::KeyError>(core::KeyFault::unknown_change, [&] {
+        child.at(core::Version::compose(
+            newer.front(), {{core::HandleMode::overlay, core::Version::compose(newer.back())}}));
+    });
     const auto ancestor = child.ancestor(root.uuid());
     require(ancestor.get(fixture.instance, "payload") == integer(3),
             "ancestor capture escaped the transaction's parent frontier");
-    refuses<core::KeyError>(core::KeyFault::unknown_change,
+    refuses<core::KeyError>(core::KeyFault::unknown_branch,
                             [&] { child.ancestor(fixture.concept_id); });
     child.rollback();
     require(root.closure() == core::ClosureState::open, "live handle reported closed");
@@ -1524,6 +1535,97 @@ void schema_edits_validate_effective_writes_before_commit() {
             "replay did not reproduce the effective write and the final schema");
 }
 
+void replay_close_preserves_frozen_and_mixed_checkpoint_links() {
+    using Database = engine::BasicDatabase<Factory>;
+    Database database(database_id, {});
+    engine::CaptureJournal journal;
+    auto storage = database.open(base::CountingUuidSource{}, journal);
+    auto root = storage->get_handle("main");
+    const auto fixture = populate(root);
+    auto frozen = root.create_handle(core::HandleMode::cow);
+    auto live = root.create_handle(core::HandleMode::overlay);
+    auto mixed = live.create_handle({{live, core::HandleMode::overlay},
+                                     {frozen, core::HandleMode::cow}});
+    frozen.start_transaction();
+    frozen.set(fixture.instance, "payload", core::Key::none(), integer(5));
+    frozen.commit();
+    for (int value = 1; value <= 3; ++value) {
+        root.start_transaction();
+        root.set(fixture.instance, "payload", core::Key::none(), integer(value));
+        root.commit();
+    }
+    const auto frozen_version = frozen.version();
+    const auto mixed_version = mixed.version();
+    frozen.close();
+    mixed.close();
+    auto replayed = engine::replay_changes(
+        typename Database::ReplayReceiver(Database(database_id, {})), journal.snapshot());
+    auto replay_storage = replayed.open(base::CountingUuidSource{});
+    auto replay_root = replay_storage->get_handle("main");
+    const auto children = replay_root.children();
+    require(children.size() == 2, "replay close changed root adoption");
+    const auto replay_frozen = children.front();
+    const auto replay_mixed = children.back().children().front();
+    require(replay_frozen.closure() == core::ClosureState::closed &&
+                replay_mixed.closure() == core::ClosureState::closed &&
+                replay_frozen.at(frozen_version).version() == frozen_version &&
+                replay_mixed.at(mixed_version).version() == mixed_version &&
+                replay_frozen.get(fixture.instance, "payload") == integer(5) &&
+                replay_mixed.get(fixture.instance, "payload") == integer(3),
+            "replayed close changed captured links, values or closure state");
+}
+
+void multi_parent_birth_refuses_composed_inheritance_cycles_before_recording() {
+    for (const auto first_mode : {core::HandleMode::cow, core::HandleMode::overlay}) {
+        for (const auto second_mode : {core::HandleMode::cow, core::HandleMode::overlay}) {
+            using Database = engine::BasicDatabase<CountedFactory>;
+            CountedFactory factory;
+            Database database(database_id, factory);
+            engine::CaptureJournal journal;
+            auto storage = database.open(base::CountingUuidSource{}, journal);
+            auto root = storage->get_handle("main");
+            root.start_transaction();
+            const auto left = root.create_instance(core::builtins::concept_id, "Left");
+            const auto right = root.create_instance(core::builtins::concept_id, "Right");
+            root.commit();
+            auto first = root.create_handle(core::HandleMode::cow);
+            auto second = root.create_handle(core::HandleMode::cow);
+            first.start_transaction();
+            first.set(left, "extends", core::Key::text(right.text()),
+                      core::Value::reference(right));
+            first.commit();
+            second.start_transaction();
+            second.set(right, "extends", core::Key::text(left.text()),
+                       core::Value::reference(left));
+            second.commit();
+            const auto first_version = first.version();
+            const auto second_version = second.version();
+            const auto recorded = journal.snapshot().size();
+            const auto allocated = *factory.allocations;
+            refuses<core::ValueError>(core::ValueFault::inheritance_cycle, [&] {
+                first.create_handle({{first, first_mode}, {second, second_mode}});
+            });
+            require(first.children().empty() && second.children().empty() &&
+                        first.version() == first_version && second.version() == second_version &&
+                        journal.snapshot().size() == recorded && *factory.allocations == allocated,
+                    "rejected cyclic birth recorded or published child adoption");
+
+            // The same valid single-parent schema still uses ordinary creation.
+            auto ordinary = first.create_handle(first_mode);
+            require(ordinary.label() == "main.1.1" && first.children().size() == 1,
+                    "rejected cyclic birth consumed the ordinal or broke single-parent birth");
+            auto replayed = engine::replay_changes(
+                typename Database::ReplayReceiver(Database(database_id, {})), journal.snapshot());
+            auto replay_storage = replayed.open(base::CountingUuidSource{});
+            const auto replay_root = replay_storage->get_handle("main");
+            const auto children = replay_root.children();
+            require(children.size() == 2 && children.front().children().size() == 1 &&
+                        children.back().children().empty(),
+                    "replay recovered an adoption from the rejected cyclic birth");
+        }
+    }
+}
+
 void property_definition_creation_and_attachment_are_atomic() {
     using Database = engine::BasicDatabase<Factory>;
     Database database(database_id, {});
@@ -1696,6 +1798,10 @@ struct RetainedFactory {
                 return view_.empty();
             }
 
+            View empty_model() const {
+                return View(view_.empty_model());
+            }
+
             auto generation() const {
                 return view_.generation();
             }
@@ -1834,7 +1940,7 @@ struct RetainedFactory {
         } else {
             state->units.emplace(definition.id, storage);
         }
-        if (!definition.parent) {
+        if (!definition.owner()) {
             state->root = definition.id;
         }
         return storage;
@@ -1882,8 +1988,8 @@ void trusted_root_adoption_rebuilds_only_metadata_and_refreshes_published_roots(
     auto child = first.create_handle(core::HandleMode::cow);
     const auto initial = first.fixed();
     // An unregistered private candidate exists physically but is not a child.
-    (void)factory.make({core::Uuid{}, first.uuid(), core::HandleMode::overlay, "orphan",
-                        first.version().layers()});
+    (void)factory.make(
+        {core::Uuid{}, {{first.uuid(), core::HandleMode::overlay, first.version()}}, "orphan"});
     Database adopted(database_id, factory);
     adopted.adopt(factory.open(first.uuid()));
     auto second_storage = adopted.open(base::CountingUuidSource{});
@@ -2586,9 +2692,11 @@ void parent_replay_adopts_without_child_io_then_repairs_only_required_child() {
         }
         if (unit.records.front().wire().kind == core::RecordKind::Child) {
             const auto &record = *unit.records.front().wire().child;
-            birth = engine::UnitDefinition{child.uuid(), root.uuid(), core::HandleMode::overlay,
-                                           child.label(),
-                                           core::RecordFields::version(record.version).layers()};
+            birth = engine::UnitDefinition{
+                child.uuid(),
+                {{root.uuid(), core::HandleMode::overlay,
+                  core::RecordFields::version(record.links.front().capture)}},
+                child.label()};
         }
     }
     RetainedFactory replacement;
@@ -2596,6 +2704,9 @@ void parent_replay_adopts_without_child_io_then_repairs_only_required_child() {
     Receiver receiver(Database(database_id, replacement), typename Database::OrdinalMarkEncoding{},
                       Database::ReplayMode::fresh, Database::ChildReplayPolicy::adoption_only);
     for (const auto &unit : parent_changes) {
+        if (unit.records.front().wire().kind == core::RecordKind::Merge) {
+            continue;
+        }
         auto validated = engine::validate_change(unit);
         engine::apply_change(receiver, validated);
     }
@@ -2620,6 +2731,11 @@ void parent_replay_adopts_without_child_io_then_repairs_only_required_child() {
     for (const auto &unit : child_changes) {
         auto validated = engine::validate_change(unit);
         engine::apply_change(receiver, validated);
+    }
+    for (const auto &unit : parent_changes) {
+        if (unit.records.front().wire().kind == core::RecordKind::Merge) {
+            engine::apply_change(receiver, engine::validate_change(unit));
+        }
     }
     auto repaired = receiver.finish();
     auto session = repaired.open(base::CountingUuidSource{});
@@ -2996,8 +3112,8 @@ void failed_child_staging_publishes_no_definition_and_retry_keeps_the_ordinal() 
                 Metadata::require(root_storage.latest()) == descriptor,
             "failed lifecycle staged a definition or consumed the parent ordinal");
     auto child = root.create_handle(core::HandleMode::cow);
-    const engine::UnitDefinition expected{child.uuid(), root.uuid(), core::HandleMode::cow,
-                                          child.label(), baseline.layers()};
+    const engine::UnitDefinition expected{
+        child.uuid(), {{root.uuid(), core::HandleMode::cow, baseline}}, child.label()};
     require(
         child.label() == "main.1" &&
             Metadata::child_definition(root_storage.latest(), child.uuid()) == expected &&
@@ -3035,6 +3151,14 @@ int main(int argc, char **argv) {
             property_definition_creation_and_attachment_are_atomic();
             return 0;
         }
+        if (argc == 2 && std::string_view(argv[1]) == "multi-parent-birth-cycle") {
+            multi_parent_birth_refuses_composed_inheritance_cycles_before_recording();
+            return 0;
+        }
+        if (argc == 2 && std::string_view(argv[1]) == "replay-close-links") {
+            replay_close_preserves_frozen_and_mixed_checkpoint_links();
+            return 0;
+        }
         if (argc == 2 && std::string_view(argv[1]) == "registry-concurrency") {
             fixed_readers_enumerate_children_during_writes_and_adoption();
             return 0;
@@ -3058,6 +3182,8 @@ int main(int argc, char **argv) {
         value_validators_check_pending_writes_and_survive_replay();
         schema_edits_validate_effective_writes_before_commit();
         property_definition_creation_and_attachment_are_atomic();
+        multi_parent_birth_refuses_composed_inheritance_cycles_before_recording();
+        replay_close_preserves_frozen_and_mixed_checkpoint_links();
         failed_bootstrap_retries_without_a_second_root_lifecycle();
         trusted_root_adoption_rebuilds_only_metadata_and_refreshes_published_roots();
         child_refusal_precedes_source_journal_factory_and_storage_work();

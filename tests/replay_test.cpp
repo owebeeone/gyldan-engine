@@ -124,7 +124,7 @@ ChangeRecords bootstrap() {
         }
     }
     const std::vector<bool> effective(records.size(), true);
-    return transaction(root, id(999), 1, Version({{root, number(0)}}), std::move(records),
+    return transaction(root, id(999), 1, Version::compose({root, number(0)}), std::move(records),
                        effective, std::move(creations));
 }
 
@@ -278,8 +278,8 @@ class Receiver {
         case RecordKind::Child: {
             require(!operation, "child acquired an invented Begin or operation");
             Unit unit;
-            unit.parent = core::RecordFields::uuid(wire.child->parents.front());
-            unit.made_at = core::RecordFields::version(wire.child->version);
+            unit.parent = core::RecordFields::uuid(wire.child->links.front().parent);
+            unit.made_at = core::RecordFields::version(wire.child->links.front().capture);
             database.units.emplace(owner, std::move(unit));
             break;
         }
@@ -418,7 +418,7 @@ void recorded_decisions_and_creation_order_drive_exactly_one_apply_path() {
     const auto x = id(700), y = id(600);
     std::vector<ChangeRecords> source{
         root_made(), bootstrap(),
-        transaction(root, id(1001), 2, Version({{root, number(1)}}),
+        transaction(root, id(1001), 2, Version::compose({root, number(1)}),
                     {Records::create(x, core::builtins::concept_id),
                      Records::set({x, "name", Key::none()}, Value::string("temporary")),
                      Records::create(y, core::builtins::concept_id),
@@ -460,23 +460,29 @@ void recorded_decisions_and_creation_order_drive_exactly_one_apply_path() {
 }
 
 void children_and_merge_retain_full_recorded_ancestry_without_replanning() {
-    const Version root_one({{root, number(2)}}), root_two({{root, number(3)}});
-    const Version child_old({{child, number(0)}, {root, number(2)}});
-    const Version child_current({{child, number(0)}, {root, number(3)}});
-    const Version grandchild_base({{grandchild, number(0)}, {child, number(0)}, {root, number(2)}});
-    const Version grandchild_one({{grandchild, number(1)}, {child, number(0)}, {root, number(2)}});
+    const auto root_one = Version::compose({root, number(2)});
+    const auto root_two = Version::compose({root, number(3)});
+    const auto child_old =
+        Version::compose({child, number(0)}, {{core::HandleMode::overlay, root_one}});
+    const auto child_current =
+        Version::compose({child, number(0)}, {{core::HandleMode::overlay, root_two}});
+    const auto grandchild_base =
+        Version::compose({grandchild, number(0)}, {{core::HandleMode::cow, child_old}});
+    const auto grandchild_one =
+        Version::compose({grandchild, number(1)}, {{core::HandleMode::cow, child_old}});
     const auto copied = id(800);
     std::vector<ChangeRecords> source{
         root_made(),
         bootstrap(),
-        transaction(root, id(1001), 2, Version({{root, number(1)}}),
+        transaction(root, id(1001), 2, Version::compose({root, number(1)}),
                     {Records::set_store("step", Key::none(), integer(1))}, {true}),
         lifecycle(root, id(1002), 3,
-                  Records::child(child, root, core::HandleMode::overlay, root_one), number(2)),
+                  Records::child(child, {{root, core::HandleMode::overlay, root_one}}), number(2)),
         transaction(root, id(1003), 4, root_one,
                     {Records::set_store("step", Key::none(), integer(2))}, {true}),
         lifecycle(child, id(1004), 0,
-                  Records::child(grandchild, child, core::HandleMode::cow, child_old), number(0)),
+                  Records::child(grandchild, {{child, core::HandleMode::cow, child_old}}),
+                  number(0)),
         transaction(grandchild, id(1005), 0, grandchild_base,
                     {Records::create(copied, core::builtins::concept_id),
                      Records::set({copied, "name", Key::none()}, Value::string("copied"))},
@@ -516,7 +522,7 @@ void children_and_merge_retain_full_recorded_ancestry_without_replanning() {
 }
 
 void malformed_sources_are_rejected_before_any_candidate_is_prepared() {
-    const auto valid = transaction(root, id(1001), 2, Version({{root, number(1)}}),
+    const auto valid = transaction(root, id(1001), 2, Version::compose({root, number(1)}),
                                    {Records::set_store("value", Key::none(), integer(1))}, {true});
     const auto invalid_source = [&](std::vector<ChangeRecords> changes, base::Damage reason) {
         auto observer = std::make_shared<Observer>();
@@ -535,7 +541,7 @@ void malformed_sources_are_rejected_before_any_candidate_is_prepared() {
     mismatched.before = mark(0);
     invalid_source({root_made(), bootstrap(), mismatched}, base::Damage::inconsistent);
     auto wrong_base = valid;
-    wrong_base.records.front() = Records::begin(root, Version({{root, number(2)}}));
+    wrong_base.records.front() = Records::begin(root, Version::compose({root, number(2)}));
     invalid_source({root_made(), bootstrap(), wrong_base}, base::Damage::invalid_value);
     auto lifecycle_extra = root_made();
     lifecycle_extra.records.push_back(Records::close(root));
@@ -544,7 +550,8 @@ void malformed_sources_are_rejected_before_any_candidate_is_prepared() {
     invalid_source({wrong_root_after}, base::Damage::inconsistent);
     auto wrong_child_after = lifecycle(
         root, id(1002), 3,
-        Records::child(child, root, core::HandleMode::overlay, Version({{root, number(2)}})),
+        Records::child(child,
+                       {{root, core::HandleMode::overlay, Version::compose({root, number(2)})}}),
         number(0));
     invalid_source({root_made(), bootstrap(), valid, wrong_child_after},
                    base::Damage::inconsistent);
@@ -552,15 +559,15 @@ void malformed_sources_are_rejected_before_any_candidate_is_prepared() {
     mark_gap.before = mark(3);
     invalid_source({root_made(), bootstrap(), mark_gap}, base::Damage::inconsistent);
     auto repeated_attempt =
-        transaction(root, id(1001), 3, Version({{root, number(2)}}),
+        transaction(root, id(1001), 3, Version::compose({root, number(2)}),
                     {Records::set_store("other", Key::none(), integer(2))}, {true});
     invalid_source({root_made(), bootstrap(), valid, repeated_attempt}, base::Damage::inconsistent);
     auto missing_creation =
-        transaction(root, id(1002), 2, Version({{root, number(1)}}),
+        transaction(root, id(1002), 2, Version::compose({root, number(1)}),
                     {Records::create(id(500), core::builtins::concept_id)}, {true}, {id(501)});
     invalid_source({root_made(), bootstrap(), missing_creation}, base::Damage::missing);
     auto not_final = transaction(
-        root, id(1002), 2, Version({{root, number(1)}}),
+        root, id(1002), 2, Version::compose({root, number(1)}),
         {Records::set({core::builtins::concept_id, "name", Key::none()}, Value::string("earlier")),
          Records::set({core::builtins::concept_id, "name", Key::none()}, Value::string("last"))},
         {true, true});
@@ -585,9 +592,9 @@ void private_prepare_apply_and_publish_failures_never_expose_partial_replay() {
         const auto object = id(500);
         std::vector<ChangeRecords> source{
             root_made(), bootstrap(),
-            transaction(root, id(1001), 2, Version({{root, number(1)}}),
+            transaction(root, id(1001), 2, Version::compose({root, number(1)}),
                         {Records::set_store("prior", Key::none(), integer(1))}, {true}),
-            transaction(root, id(1002), 3, Version({{root, number(2)}}),
+            transaction(root, id(1002), 3, Version::compose({root, number(2)}),
                         {Records::create(object, core::builtins::concept_id),
                          Records::set({object, "name", Key::none()}, Value::string("candidate"))},
                         {true, true}, {object})};
@@ -613,17 +620,17 @@ void required_uuid_and_causal_failures_are_normal_receiver_refusals() {
     auto observer = std::make_shared<Observer>();
     std::vector<ChangeRecords> missing_uuid{
         root_made(), bootstrap(),
-        transaction(root, id(1001), 2, Version({{root, number(1)}}),
+        transaction(root, id(1001), 2, Version::compose({root, number(1)}),
                     {Records::create(id(500), id(65500))}, {true}, {id(500)})};
     refuses<core::KeyError>(core::KeyFault::unknown_concept, [&] {
         static_cast<void>(engine::replay_changes(Receiver(observer), missing_uuid));
     });
     require(!observer->exposed && observer->aborts == 1 && observer->baseline_initializations == 1,
             "replay manufactured a missing UUID or added another baseline");
-    auto missing_ancestor =
-        lifecycle(root, id(1002), 2,
-                  Records::child(child, root, core::HandleMode::cow, Version({{root, number(5)}})),
-                  number(5));
+    auto missing_ancestor = lifecycle(
+        root, id(1002), 2,
+        Records::child(child, {{root, core::HandleMode::cow, Version::compose({root, number(5)})}}),
+        number(5));
     observer = std::make_shared<Observer>();
     refuses<core::KeyError>(core::KeyFault::unknown_change, [&] {
         const std::vector<ChangeRecords> source{root_made(), bootstrap(), missing_ancestor};
@@ -717,7 +724,7 @@ void opaque_source_positions_use_policy_and_reach_receivers_without_arithmetic()
         second.bytes[i] = static_cast<std::byte>(255 - i);
     }
     const auto root_unit = root_made();
-    const auto next = transaction(root, id(1001), 1, Version({{root, number(0)}}),
+    const auto next = transaction(root, id(1001), 1, Version::compose({root, number(0)}),
                                   {Records::set_store("opaque", Key::none(), integer(1))}, {true});
     std::vector<OpaqueChange> source{
         {root_unit.handle, root_unit.transaction, first, root_unit.records, root_unit.commit},
@@ -779,7 +786,7 @@ void streaming_plans_pin_one_change_and_never_finish_the_owner() {
     engine::apply_change(receiver, builtin_plan);
     const auto object = id(700);
     auto user =
-        transaction(root, id(1001), 2, Version({{root, number(1)}}),
+        transaction(root, id(1001), 2, Version::compose({root, number(1)}),
                     {Records::create(object, core::builtins::concept_id),
                      Records::set({object, "name", Key::none()}, Value::string("dropped")),
                      Records::set({object, "name", Key::none()}, Value::string("recorded"))},
@@ -814,7 +821,7 @@ void streaming_plans_pin_one_change_and_never_finish_the_owner() {
 }
 
 void streaming_plan_mismatches_are_refused_before_receiver_preparation() {
-    const auto input = transaction(root, id(1001), 2, Version({{root, number(1)}}),
+    const auto input = transaction(root, id(1001), 2, Version::compose({root, number(1)}),
                                    {Records::set_store("stream", Key::none(), integer(1))}, {true});
     const auto plan = engine::validate_change(input);
     auto observer = std::make_shared<Observer>();
@@ -876,7 +883,7 @@ void streamed_candidate_failure_aborts_without_consuming_the_recorded_change() {
     engine::apply_change(receiver, engine::validate_change(bootstrap()));
     const auto object = id(700);
     const auto change =
-        transaction(root, id(1001), 2, Version({{root, number(1)}}),
+        transaction(root, id(1001), 2, Version::compose({root, number(1)}),
                     {Records::create(object, core::builtins::concept_id),
                      Records::set({object, "name", Key::none()}, Value::string("replay retry"))},
                     {true, true}, {object});

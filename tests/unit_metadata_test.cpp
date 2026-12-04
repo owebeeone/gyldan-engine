@@ -56,16 +56,9 @@ struct Unit {
 };
 
 engine::UnitDescriptor root_descriptor() {
-    return {id(1),
-            {id(1),
-             std::nullopt,
-             core::HandleMode::overlay,
-             std::string("root\0binary-label-content", 25),
-             {}},
-            number(0),
-            {},
-            false,
-            engine::ChildOrdinal::first()};
+    return {id(1),     {id(1), {}, std::string("root\0binary-label-content", 25)},
+            number(0), core::Version::compose({id(1), number(0)}),
+            false,     engine::ChildOrdinal::first()};
 }
 
 base::Bytes subkey(std::uint64_t kind, std::uint64_t position) {
@@ -111,6 +104,7 @@ void indexed_unit_metadata_round_trips_with_previous_roots_and_opaque_publicatio
     const auto before = first->commit();
     auto changed = initial;
     changed.change = number(1);
+    changed.checkpoint = engine::capture::at_change(changed.version(), changed.change);
     changed.next_child = changed.next_child.next();
     const engine::UnitChildrenMetadata children{{id(2)}};
     const engine::UnitHistoryMetadata history{
@@ -142,7 +136,7 @@ void indexed_unit_metadata_round_trips_with_previous_roots_and_opaque_publicatio
             "descriptor reopen depended on a process cache or journal replay");
     const auto bytes = raw(published, Metadata::key());
     require(bytes.size() == 114 &&
-                Metadata::format(published) == engine::UnitMetadataVersion::packed_history,
+                Metadata::format(published) == engine::UnitMetadataVersion::captured_graph,
             "core descriptor lost its fixed versioned layout");
     const auto identity = initial.definition.id.bytes();
     require(std::search(bytes.begin(), bytes.end(), identity.begin(), identity.end()) ==
@@ -161,6 +155,7 @@ void indexed_unit_metadata_round_trips_with_previous_roots_and_opaque_publicatio
     auto last = unit.storage.begin();
     auto latest = changed;
     latest.change = number(2);
+    latest.checkpoint = engine::capture::at_change(latest.version(), latest.change);
     latest.closed = true;
     Metadata::write(*last, latest, {}, children);
     const auto final = last->commit();
@@ -173,11 +168,21 @@ void indexed_unit_metadata_round_trips_with_previous_roots_and_opaque_publicatio
 
 void child_definition_preserves_full_birth_and_current_ancestry_and_empty_text() {
     Unit unit;
+    const auto root_then = core::Version::compose({id(11), number(1)});
+    const auto root_now = core::Version::compose({id(11), number(3)});
+    const auto parent_then =
+        core::Version::compose({id(12), number(5)}, {{core::HandleMode::overlay, root_then}});
+    const auto parent_now =
+        core::Version::compose({id(12), number(9)}, {{core::HandleMode::overlay, root_now}});
     const engine::UnitDescriptor descriptor{
         id(10),
-        {id(13), id(12), core::HandleMode::cow, {}, {{id(12), number(5)}, {id(11), number(1)}}},
+        {id(13),
+         {{id(12), core::HandleMode::overlay, parent_then},
+          {id(11), core::HandleMode::cow, root_then}},
+         {}},
         number(7),
-        {{id(12), number(9)}, {id(11), number(3)}},
+        core::Version::compose({id(13), number(7)}, {{core::HandleMode::overlay, parent_now},
+                                                     {core::HandleMode::cow, root_then}}),
         false,
         engine::ChildOrdinal::first()};
     auto writer = unit.storage.begin();
@@ -233,7 +238,7 @@ void selector_lists_are_indexed_and_loaded_only_by_explicit_history_or_children_
                 base::NumberAccess::raw(generations::SegmentSize::smallest().bytes()),
             "fixture does not exceed one segment as a monolithic cell");
     CountingRead core_read{view};
-    require(Metadata::require(core_read) == descriptor && core_read.rows == 1,
+    require(Metadata::require(core_read) == descriptor && core_read.rows == 3,
             "ordinary metadata read scanned transaction selectors or children");
     require(same_history(Metadata::history_metadata(view), history),
             "indexed large transaction metadata was truncated");
@@ -286,7 +291,7 @@ void malformed_metadata_has_named_damage_and_lazy_rows_are_validated_when_reache
     bytes[89] = 1;
     corrupt_main(bytes, base::Damage::inconsistent);
     bytes = original;
-    bytes[97] = 4;
+    bytes[97] = 3;
     corrupt_main(bytes, base::Damage::unknown_kind);
 
     auto corrupt = unit.storage.begin();
@@ -369,9 +374,7 @@ void structural_refusals_and_private_candidate_abort_preserve_the_published_root
     const auto published = writer->commit();
     auto candidate = unit.storage.begin();
     auto self = original;
-    self.definition.parent = self.definition.id;
-    self.definition.creation_version = {{self.definition.id, number(0)}};
-    self.base = self.definition.creation_version;
+    self.definition.links = {{self.definition.id, core::HandleMode::overlay, self.version()}};
     refuses<base::Damaged>(base::Damage::inconsistent, [&] { Metadata::write(*candidate, self); });
     refuses<base::Damaged>(base::Damage::not_canonical, [&] {
         Metadata::write(*candidate, original, {{id(200), id(200)}, {}});
@@ -406,6 +409,7 @@ void normal_publication_preserves_child_rows_without_decoding_or_rewriting_them(
     const auto prior_cell = before.get(engine::model_detail::storage_bytes(child_key));
     auto writer = unit.storage.begin();
     descriptor.change = number(1);
+    descriptor.checkpoint = engine::capture::at_change(descriptor.version(), descriptor.change);
     Metadata::write_preserving_children(*writer, descriptor, {{id(200)}, {}});
     const auto after = writer->commit();
     const auto retained_cell = after.get(engine::model_detail::storage_bytes(child_key));
@@ -417,6 +421,7 @@ void normal_publication_preserves_child_rows_without_decoding_or_rewriting_them(
     const auto missing = corrupt->commit();
     auto preserve = unit.storage.begin();
     descriptor.change = number(2);
+    descriptor.checkpoint = engine::capture::at_change(descriptor.version(), descriptor.change);
     Metadata::write_preserving_children(*preserve, descriptor);
     const auto published = preserve->commit();
     require(Metadata::require(published) == descriptor,
@@ -438,10 +443,9 @@ void normal_publication_preserves_child_rows_without_decoding_or_rewriting_them(
 engine::UnitDefinition adoption_definition(const engine::UnitDescriptor &parent, Uuid child,
                                            std::uint64_t ordinal,
                                            core::HandleMode mode = core::HandleMode::overlay) {
-    std::vector<core::LayerChange> birth{{parent.definition.id, parent.change}};
-    birth.insert(birth.end(), parent.base.begin(), parent.base.end());
-    return {child, parent.definition.id, mode,
-            parent.definition.label + "." + std::to_string(ordinal), std::move(birth)};
+    return {child,
+            {{parent.definition.id, mode, parent.version()}},
+            parent.definition.label + "." + std::to_string(ordinal)};
 }
 
 base::Bytes definition_key(const Storage::View &view, Uuid child) {
@@ -465,65 +469,6 @@ void replace_word(base::Bytes &bytes, std::size_t offset, std::uint64_t value) {
     base::Bytes encoded;
     engine::model_detail::append_word(encoded, value);
     std::copy(encoded.begin(), encoded.end(), bytes.begin() + static_cast<std::ptrdiff_t>(offset));
-}
-
-void row_wise_history_survives_a_packed_successor_and_reopen() {
-    Unit unit;
-    auto descriptor = root_descriptor();
-    descriptor.change = number(1);
-    const auto first = id(200), second = id(201);
-    const std::string property = "payload";
-    const engine::UnitHistoryMetadata original{
-        {first, second}, {{second, property, Key::none()}, {first, property, Key::flag(true)}}};
-    auto writer = unit.storage.begin();
-    Metadata::write(*writer, descriptor);
-    auto header = engine::model_detail::model_bytes(
-        *writer->get(engine::model_detail::storage_bytes(Metadata::key())));
-    const auto versioned_header = header.first(98);
-    base::Bytes row_wise_header(versioned_header.begin(), versioned_header.end());
-    replace_word(row_wise_header, 66, original.creations.size());
-    replace_word(row_wise_header, 74, original.touched.size());
-    replace_word(row_wise_header, 90, 2);
-    put(*writer, Metadata::key(), row_wise_header);
-    std::uint64_t position = 0;
-    for (const auto creation : original.creations) {
-        base::Bytes cell;
-        engine::model_detail::append_word(
-            cell, engine::InternIdCodec::to_external(Layout::intern_uuid(*writer, creation)));
-        put(*writer, subkey(3, position++), cell);
-    }
-    position = 0;
-    for (const auto &slot : original.touched) {
-        base::Bytes cell;
-        engine::model_detail::append_word(
-            cell, engine::InternIdCodec::to_external(Layout::intern_uuid(*writer, slot.instance)));
-        engine::model_detail::append_word(
-            cell, engine::InternIdCodec::to_external(Layout::intern_name(*writer, slot.property)));
-        key_encoding::KeyWriter key;
-        engine::KeyCodec<>::append(key, slot.key);
-        base::append(cell, key.bytes());
-        put(*writer, subkey(4, position++), cell);
-    }
-    const auto row_wise = writer->commit();
-    require(Metadata::format(row_wise) == engine::UnitMetadataVersion::child_definitions &&
-                same_history(Metadata::history_metadata(row_wise), original),
-            "row-wise descriptor did not decode its own history");
-
-    const engine::UnitHistoryMetadata successor{{id(202)}, {{first, property, Key::none()}}};
-    auto packed = unit.storage.begin();
-    descriptor.change = number(2);
-    Metadata::write_preserving_children(*packed, descriptor, successor);
-    const auto published = packed->commit();
-    require(Metadata::format(published) == engine::UnitMetadataVersion::packed_history &&
-                raw(published, subkey(4, 0)) == raw(row_wise, subkey(4, 0)),
-            "packed publication aliased the legacy history keys");
-    Storage reopened(unit.base);
-    const auto latest = reopened.latest();
-    const auto retained = latest.previous();
-    require(same_history(Metadata::history_metadata(latest), successor) && retained &&
-                Metadata::format(*retained) == engine::UnitMetadataVersion::child_definitions &&
-                same_history(Metadata::history_metadata(*retained), original),
-            "mixed-format history changed order or retained rows after reopen");
 }
 
 void packed_history_keeps_block_and_native_payload_boundaries() {
@@ -555,7 +500,7 @@ void packed_history_keeps_block_and_native_payload_boundaries() {
                 raw(view, subkey(9, 2)).size() == max_payload,
             "selector packing added framing or crossed an oversized entry");
     CountingRead reader{view};
-    require(same_history(Metadata::history_metadata(reader), history) && reader.rows == 7,
+    require(same_history(Metadata::history_metadata(reader), history) && reader.rows == 9,
             "history did not hydrate all six blocks in original order");
 
     auto oversized = raw(view, subkey(9, 1));
@@ -579,6 +524,7 @@ void a_damaged_history_count_does_not_reach_a_stale_packed_block() {
     const auto original = initial->commit();
 
     descriptor.change = number(1);
+    descriptor.checkpoint = engine::capture::at_change(descriptor.version(), descriptor.change);
     const engine::UnitHistoryMetadata after{{}, {{id(200), "payload", Key::none()}}};
     auto shorter = unit.storage.begin();
     Metadata::write_preserving_children(*shorter, descriptor, after);
@@ -603,6 +549,7 @@ void committed_child_definitions_are_lazy_transactional_and_survive_rewrites() {
     Unit unit;
     auto parent = root_descriptor();
     parent.change = number(3);
+    parent.checkpoint = engine::capture::at_change(parent.version(), parent.change);
     auto initialise = unit.storage.begin();
     Metadata::write(*initialise, parent);
     const auto initial = initialise->commit();
@@ -620,10 +567,10 @@ void committed_child_definitions_are_lazy_transactional_and_survive_rewrites() {
     Metadata::write_adopting_child(*second, parent, second_definition);
     const auto published = second->commit();
     CountingRead selected{published};
-    require(Metadata::child_definition(selected, id(2)) == first_definition && selected.rows == 4,
+    require(Metadata::child_definition(selected, id(2)) == first_definition && selected.rows == 6,
             "lazy child lookup hydrated unrelated child IDs/definitions");
     CountingRead absent{published};
-    require(!Metadata::child_definition(absent, id(99)) && absent.rows == 1,
+    require(!Metadata::child_definition(absent, id(99)) && absent.rows == 3,
             "absent child lookup scanned the registry");
     Storage reopened(unit.base);
     require(Metadata::child_definition(reopened.latest(), id(3)) == second_definition,
@@ -632,6 +579,7 @@ void committed_child_definitions_are_lazy_transactional_and_survive_rewrites() {
     const auto original_cell = published.get(engine::model_detail::storage_bytes(key));
     auto rewrite = unit.storage.begin();
     parent.change = number(4);
+    parent.checkpoint = engine::capture::at_change(parent.version(), parent.change);
     Metadata::write_preserving_children(*rewrite, parent);
     const auto after = rewrite->commit();
     const auto retained_cell = after.get(engine::model_detail::storage_bytes(key));
@@ -665,50 +613,11 @@ void committed_child_definitions_are_lazy_transactional_and_survive_rewrites() {
                            [&] { static_cast<void>(Metadata::child_definition(damaged, id(3))); });
 }
 
-void legacy_metadata_is_readable_without_inventing_child_definition_authority() {
-    Unit unit;
-    auto parent = root_descriptor();
-    parent.change = number(2);
-    parent.next_child = parent.next_child.next();
-    auto writer = unit.storage.begin();
-    Metadata::write(*writer, parent, {}, {{id(2)}});
-    const auto current = writer->commit();
-    auto original_bytes = raw(current, Metadata::key());
-    original_bytes.resize(90);
-    auto legacy_writer = unit.storage.begin();
-    put(*legacy_writer, Metadata::key(), original_bytes);
-    const auto legacy = legacy_writer->commit();
-    require(Metadata::format(legacy) == engine::UnitMetadataVersion::legacy &&
-                Metadata::require(legacy) == parent &&
-                Metadata::children_metadata(legacy).children == std::vector{id(2)} &&
-                !Metadata::child_definition(legacy, id(2)),
-            "legacy ID-only metadata became unreadable or fabricated birth authority");
-    auto preserve = unit.storage.begin();
-    parent.change = number(3);
-    const engine::UnitHistoryMetadata history{{id(200), id(201)}, {}};
-    Metadata::write_preserving_children(*preserve, parent, history);
-    const auto kept = preserve->commit();
-    require(Metadata::format(kept) == engine::UnitMetadataVersion::legacy &&
-                raw(kept, Metadata::key()).size() == 90 &&
-                !Metadata::child_definition(kept, id(2)) &&
-                same_history(Metadata::history_metadata(kept), history),
-            "ordinary legacy rewrite silently invented a definition format");
-    const auto fresh = adoption_definition(parent, id(3), 2, core::HandleMode::cow);
-    parent.next_child = parent.next_child.next();
-    auto append = unit.storage.begin();
-    Metadata::write_adopting_child(*append, parent, fresh);
-    const auto upgraded = append->commit();
-    require(Metadata::format(upgraded) == engine::UnitMetadataVersion::packed_history &&
-                Metadata::children_metadata(upgraded).children == std::vector{id(2), id(3)} &&
-                !Metadata::child_definition(upgraded, id(2)) &&
-                Metadata::child_definition(upgraded, id(3)) == fresh,
-            "v1 append fabricated an old proof or lost the new committed definition");
-}
-
 void child_definition_ordinal_owner_and_birth_damage_are_refused() {
     Unit unit;
     auto parent = root_descriptor();
     parent.change = number(3);
+    parent.checkpoint = engine::capture::at_change(parent.version(), parent.change);
     auto initial = unit.storage.begin();
     Metadata::write(*initial, parent);
     initial->commit();
@@ -746,32 +655,18 @@ void child_definition_ordinal_owner_and_birth_damage_are_refused() {
         engine::InternIdCodec::to_external(*Layout::find_uuid(valid, parent.definition.id)));
     corrupt_header(bytes, base::Damage::inconsistent);
     bytes = original;
-    replace_word(bytes, 16, engine::InternIdCodec::to_external(*Layout::find_uuid(valid, id(2))));
-    corrupt_header(bytes, base::Damage::inconsistent);
-    bytes = original;
-    bytes[24] = 2;
-    corrupt_header(bytes, base::Damage::invalid_value);
-    bytes = original;
     replace_word(
-        bytes, 25,
+        bytes, 16,
         engine::InternIdCodec::to_external(*Layout::find_name(valid, parent.definition.label)));
     corrupt_header(bytes, base::Damage::inconsistent);
     bytes = original;
-    replace_word(bytes, 33, 0);
-    corrupt_header(bytes, base::Damage::inconsistent);
-    auto birth_writer = unit.storage.begin();
-    put(*birth_writer, key, original);
-    auto birth = raw(valid, birth_key(valid, id(2)));
-    replace_word(birth, 8, 4);
-    put(*birth_writer, birth_key(valid, id(2)), birth);
-    const auto future = birth_writer->commit();
-    refuses<base::Damaged>(base::Damage::inconsistent,
-                           [&] { static_cast<void>(Metadata::child_definition(future, id(2))); });
+    replace_word(bytes, 24, 0);
+    corrupt_header(bytes, base::Damage::invalid_value);
     auto candidate = unit.storage.begin();
     auto next = parent;
     next.next_child = next.next_child.next();
     auto foreign = adoption_definition(parent, id(3), 2);
-    foreign.parent = id(99);
+    foreign.links.front().parent = id(99);
     refuses<base::Damaged>(base::Damage::inconsistent,
                            [&] { Metadata::write_adopting_child(*candidate, next, foreign); });
     auto wrong_label = adoption_definition(parent, id(3), 2);
@@ -779,7 +674,7 @@ void child_definition_ordinal_owner_and_birth_damage_are_refused() {
     refuses<base::Damaged>(base::Damage::inconsistent,
                            [&] { Metadata::write_adopting_child(*candidate, next, wrong_label); });
     auto wrong_birth = adoption_definition(parent, id(3), 2);
-    wrong_birth.creation_version.front().change = number(2);
+    wrong_birth.links.front().capture = core::Version::compose({parent.definition.id, number(2)});
     refuses<base::Damaged>(base::Damage::inconsistent,
                            [&] { Metadata::write_adopting_child(*candidate, next, wrong_birth); });
     candidate->abort();
@@ -787,9 +682,14 @@ void child_definition_ordinal_owner_and_birth_damage_are_refused() {
 
 void nested_birth_is_immutable_but_bounded_by_parent_ancestry() {
     Unit unit;
+    const auto link = [](unsigned n) { return core::Version::compose({id(1), number(n)}); };
+    const auto checkpoint = [&](unsigned change, unsigned bound) {
+        return core::Version::compose({id(2), number(change)},
+                                      {{core::HandleMode::overlay, link(bound)}});
+    };
     engine::UnitDescriptor parent{
-        id(1),     {id(2), id(1), core::HandleMode::overlay, "main.1", {{id(1), number(2)}}},
-        number(4), {{id(1), number(5)}},
+        id(1),     {id(2), {{id(1), core::HandleMode::overlay, link(2)}}, "main.1"},
+        number(4), checkpoint(4, 5),
         false,     engine::ChildOrdinal::first()};
     auto initial = unit.storage.begin();
     Metadata::write(*initial, parent);
@@ -801,23 +701,21 @@ void nested_birth_is_immutable_but_bounded_by_parent_ancestry() {
     const auto born = create->commit();
     auto advance = unit.storage.begin();
     parent.change = number(5);
-    parent.base.front().change = number(8);
+    parent.checkpoint = engine::capture::at_change(parent.version(), parent.change);
+    parent.checkpoint = checkpoint(5, 8);
     Metadata::write_preserving_children(*advance, parent);
     const auto latest = advance->commit();
     require(Metadata::child_definition(latest, id(3)) == child &&
                 Metadata::child_definition(born, id(3)) == child,
             "later parent ancestry changed the committed nested birth view");
-    const auto row = birth_key(latest, id(3), 1);
-    const auto original = raw(latest, row);
-    for (const auto outside : {1U, 9U}) {
-        auto bytes = original;
-        replace_word(bytes, 8, outside);
-        auto writer = unit.storage.begin();
-        put(*writer, row, bytes);
-        const auto bad = writer->commit();
-        refuses<base::Damaged>(base::Damage::inconsistent,
-                               [&] { static_cast<void>(Metadata::child_definition(bad, id(3))); });
-    }
+    const auto row = birth_key(latest, id(3));
+    auto invalid = raw(latest, row);
+    invalid.back() = 0xff;
+    auto writer = unit.storage.begin();
+    put(*writer, row, invalid);
+    const auto bad = writer->commit();
+    refuses<base::Damaged>(base::Damage::invalid_value,
+                           [&] { static_cast<void>(Metadata::child_definition(bad, id(3))); });
 }
 
 void publication_row_holds_its_attempt_uuid_inline_and_names_its_damage() {
@@ -899,13 +797,11 @@ int main() {
         child_definition_preserves_full_birth_and_current_ancestry_and_empty_text();
         selector_lists_are_indexed_and_loaded_only_by_explicit_history_or_children_access();
         malformed_metadata_has_named_damage_and_lazy_rows_are_validated_when_reached();
-        row_wise_history_survives_a_packed_successor_and_reopen();
         packed_history_keeps_block_and_native_payload_boundaries();
         a_damaged_history_count_does_not_reach_a_stale_packed_block();
         structural_refusals_and_private_candidate_abort_preserve_the_published_root();
         normal_publication_preserves_child_rows_without_decoding_or_rewriting_them();
         committed_child_definitions_are_lazy_transactional_and_survive_rewrites();
-        legacy_metadata_is_readable_without_inventing_child_definition_authority();
         child_definition_ordinal_owner_and_birth_damage_are_refused();
         nested_birth_is_immutable_but_bounded_by_parent_ancestry();
         publication_row_holds_its_attempt_uuid_inline_and_names_its_damage();

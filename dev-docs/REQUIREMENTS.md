@@ -587,20 +587,18 @@ own changes. A **view** and its **version** are defined in ENG-131.
   of its directory; each handle has its own handle UUID. The root handle's
   UUID is permitted to equal the database UUID. This equality does not
   identify two copied directories as one runtime instance (CORE-28).
-- **ENG-88.** A handle's direct parents are represented as a list in runtime
-  state, stored handle metadata and core lifecycle records. A root has an
-  empty list; a child created by the first-build single-parent API has
-  exactly one entry, its direct parent's handle UUID. The list is distinct
-  from a captured `Version`, which names the full ancestry and its change
-  numbers, and from the multiple inheritance of concepts (ENG-100).
-  Every direct parent belongs to the same logical database. Self-parenting
-  and indirect ancestry cycles are refused before publication, and the
-  same validation applies when loading stored metadata or applying replay.
-  A list with several direct parents is outside the first build and is
-  refused with a named unsupported-feature reason; it is never silently
-  reduced to one parent. Multiple-parent handle inheritance, including its
-  read, query and merge precedence, remains deferred. Existing single-parent
-  operations and full-ancestor view capture retain their current semantics.
+- **ENG-88.** A root has no parents. A child has one or more distinct
+  ordered direct parents in the same database. Each link has a mode and
+  an exact creation capture. The first parent owns the birth record,
+  ordinal and public listing. COW links retain the complete creation
+  subview and overlay links select current captures. A full version
+  restores the ordered graph, including independently bounded occurrences
+  of the same handle. Creation and replay verify topology and bounds.
+  Point reads, keyed enumeration and queries use the latest eligible write
+  per source, causal dominance and first admitting occurrence. A merge
+  into a child’s direct parent requires an explicit destination when the
+  child has multiple parents. A current-format merge contributes both
+  source and destination observations to the causal frontier.
 
 ### Merge
 
@@ -902,7 +900,7 @@ public:
                     Publish&& publish);     // this unit is the root's; makes it, under `handle` and with the built-ins, the first time
     template<class Publish>
     ChildMade create_child(const View& parent, const core::Uuid& child, core::HandleMode,
-                           Publish&& publish);                      // this unit is the parent's; records one direct parent (ENG-88)
+                           Publish&& publish);                      // the owner records ordered direct links (ENG-88)
     template<class Publish>
     Closing close(const View&, Publish&& publish);                  // closed, already_closed
 
@@ -1001,13 +999,12 @@ in all of them while retaining readable stale views (ENG-32, ENG-38).
   number stability, and child local 0/first change 1. Replay must neither
   regenerate a builtin from the current manifest nor add a compatibility
   marker or duplicate bootstrap.
-- ENG-87 and ENG-88: round-trip a root with no direct parents and a child
-  with one, including a root whose handle UUID equals its database UUID.
-  A child's one direct parent remains distinct from a full captured version
-  containing several ancestors. Creation, metadata load and replay refuse
-  foreign-database parents, self-parenting, indirect cycles and unsupported
-  multiple-parent handles before publishing any state. Concept multiple
-  inheritance remains supported under its separate rules.
+- ENG-87 and ENG-88: round-trip empty root ancestry and ordered,
+  mixed-mode children. Verify owner-only listing, COW immutability,
+  divergent shared revisions, causal resolution, and explicit destination
+  selection. Refuse repeated or foreign parents, cycles and malformed
+  captures before publication.
+
 - ENG-33 and ENG-36: the mark and the identity each published state
   records, against a journal that records what it was asked.
 - ENG-24 to ENG-26: a transaction that writes the value already there, one
@@ -1151,10 +1148,6 @@ undoing what is built first.
   sealing/protection and power-loss qualification are later Shared/provider
   gates, not Memory completion criteria; Engine preserves their integration
   boundary without claiming a successful native seal on heap storage.
-- **Multiple-parent handle inheritance:** ENG-88. Direct parents have a list
-  representation now, but the first build supports only roots and children
-  with one direct parent. Multiple-parent read, query and merge precedence
-  need a later contract; concept multiple inheritance is separate.
 - **Migration publication and reads:** ENG-52. Detached assessment is covered
   by ENG-51 and ENG-51a. Live conversion and publication follow the
   [migration contract](../../dev-docs/MIGRATION_CONTRACT.md). A stored conversion

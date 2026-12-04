@@ -259,8 +259,13 @@ template <class Traits, class Reader> class HistoryCursor {
         checkpoint_type checkpoint;
     };
 
-    static std::span<const coordinate_type>
-    projection(const std::vector<coordinate_type> &frontier) {
+    std::span<const coordinate_type>
+    projection(const std::vector<coordinate_type> &frontier) const {
+        if constexpr (requires { captured_->receiver_bound(); }) {
+            if (captured_->receiver_bound()) {
+                return frontier;
+            }
+        }
         std::size_t first = 0;
         while (first != frontier.size() && Traits::is_initial(frontier[first])) {
             ++first;
@@ -270,6 +275,16 @@ template <class Traits, class Reader> class HistoryCursor {
 
     std::optional<Selection> select(std::size_t index,
                                     const std::vector<coordinate_type> &floor) const {
+        if constexpr (requires { captured_->next_index(frontier_); }) {
+            if (captured_->receiver_bound()) {
+                const auto chosen = captured_->next_index(frontier_);
+                if (!chosen) {
+                    return std::nullopt;
+                }
+                return Selection{*chosen, history_detail::local_checkpoint<Traits>(
+                                              *captured_, frontier_[*chosen])};
+            }
+        }
         if (index == frontier_.size()) {
             return std::nullopt;
         }

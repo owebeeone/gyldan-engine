@@ -27,6 +27,7 @@
 #include <gyldan/engine/replay.h>
 #include <gyldan/engine/unit_metadata.h>
 #include <gyldan/engine/core_history.h>
+#include <gyldan/engine/structural_audit.h>
 
 namespace gyldan::engine {
 namespace detail {
@@ -91,6 +92,8 @@ template <class Factory> class BasicDatabase {
         // Whether `creations` and `touched` name everything this publication
         // changed. The read index absorbs only complete lists.
         read_index::ChangeLists lists = read_index::ChangeLists::complete;
+        std::optional<core::Version> capture{};
+        capture::Frontier observations{};
 
         UnitHistoryMetadata history_metadata() const {
             return lazy_history ? UnitMetadata<Storage>::history_metadata(storage)
@@ -103,9 +106,8 @@ template <class Factory> class BasicDatabase {
         core::Uuid id;
         Storage storage;
         std::string label;
-        core::HandleMode mode = core::HandleMode::overlay;
+        std::vector<core::ParentLink> links;
         std::weak_ptr<Unit> parent;
-        std::vector<Layer> creation_base;
         std::vector<std::shared_ptr<Unit>> children;
         std::vector<core::Uuid> child_ids;
         std::shared_ptr<const Publication> latest;
@@ -225,18 +227,69 @@ template <class Factory> class BasicDatabase {
 
         enum class Refresh { current, last_admitted };
 
+        std::vector<Layer> resolve_unlocked(const core::Version &version,
+                                            bool verify = true) const {
+            std::vector<Layer> result;
+            for (const auto index : capture::precedence(version)) {
+                const auto coordinate = version.layer(index);
+                const auto found = units.find(coordinate.handle);
+                if (found == units.end()) {
+                    throw core::KeyError(core::KeyFault::unknown_change);
+                }
+                const auto point = checkpoint_unlocked(found->second, coordinate.change);
+                capture::Subview subview(version, index);
+                if (verify) {
+                    UnitDescriptor descriptor{logical, definition(found->second), coordinate.change,
+                                              *subview};
+                    UnitMetadata<Storage>::validate_checkpoint(descriptor);
+                    if (point->capture && !capture::at_least(*subview, *point->capture)) {
+                        throw core::KeyError(core::KeyFault::unknown_change);
+                    }
+                }
+                auto layer = stamped(coordinate.handle, coordinate.change, point->storage);
+                layer.capture = std::move(subview);
+                result.push_back(std::move(layer));
+            }
+            return result;
+        }
+
+        std::vector<Layer> birth_layers_unlocked(const UnitDefinition &definition) const {
+            std::vector<Layer> result;
+            const auto graph = definition.birth();
+            for (const auto index : capture::precedence(graph)) {
+                if (index == graph.graph().nodes.size() - 1) {
+                    continue;
+                }
+                const capture::Subview subview(graph, index);
+                const auto point = graph.layer(index);
+                const auto local = checkpoint_unlocked(units.at(point.handle), point.change);
+                auto layer = stamped(point.handle, point.change, local->storage);
+                layer.capture = subview;
+                result.push_back(std::move(layer));
+            }
+            return result;
+        }
+
         std::vector<Layer> capture_unlocked(const std::shared_ptr<Unit> &unit,
                                             Refresh refresh = Refresh::current) const {
-            if (refresh == Refresh::current) {
-                const_cast<State *>(this)->refresh_unlocked(unit);
-            }
-            std::vector<Layer> result{
-                stamped(unit->id, unit->latest->change, unit->latest->storage)};
-            if (const auto parent = unit->parent.lock()) {
-                auto ancestors = unit->mode == core::HandleMode::cow
-                                     ? unit->creation_base
-                                     : capture_unlocked(parent, refresh);
-                result.insert(result.end(), ancestors.begin(), ancestors.end());
+            std::set<core::Uuid> seen;
+            auto graph = capture::live_graph(
+                unit->id,
+                [&](core::Uuid id) -> capture::LivePublication {
+                    const auto &current = units.at(id);
+                    if (refresh == Refresh::current) {
+                        const_cast<State *>(this)->refresh_local_unlocked(current);
+                    }
+                    return {current->latest->change, current->links};
+                },
+                seen);
+            auto result = resolve_unlocked(graph, false);
+            // Current captures include unnumbered adoptions at the same change.
+            for (auto &layer : result) {
+                const auto &point = units.at(layer.handle)->latest;
+                if (point->change == layer.change && seen.contains(layer.handle)) {
+                    layer.storage = point->storage;
+                }
             }
             return result;
         }
@@ -268,9 +321,7 @@ template <class Factory> class BasicDatabase {
                 refresh_unlocked(unit);
             }
             const auto point = checkpoint_unlocked(unit, change);
-            std::vector<Layer> layers{stamped(unit->id, point->change, point->storage)};
-            layers.insert(layers.end(), point->base.begin(), point->base.end());
-            return View(std::move(layers), identity);
+            return View(resolve_unlocked(*point->capture), identity);
         }
 
         View historical(const std::shared_ptr<Unit> &unit, const core::Version &version,
@@ -279,20 +330,14 @@ template <class Factory> class BasicDatabase {
             if (refresh == Refresh::current) {
                 refresh_unlocked(unit);
             }
-            std::vector<Layer> layers;
-            auto current = unit;
-            for (const auto &coordinate : version.layers()) {
-                if (!current || current->id != coordinate.handle) {
-                    throw core::KeyError(core::KeyFault::unknown_change);
-                }
-                const auto point = checkpoint_unlocked(current, coordinate.change);
-                layers.push_back(stamped(current->id, point->change, point->storage));
-                current = current->parent.lock();
-            }
-            if (current) {
+            if (version.layers().front().handle != unit->id) {
                 throw core::KeyError(core::KeyFault::unknown_change);
             }
-            return View(std::move(layers), identity);
+            try {
+                return View(resolve_unlocked(version), identity);
+            } catch (const base::Damaged &) {
+                throw core::KeyError(core::KeyFault::unknown_change);
+            }
         }
 
         std::vector<Layer>
@@ -341,7 +386,7 @@ template <class Factory> class BasicDatabase {
             std::ranges::reverse(saved);
             const auto &last = saved.back().descriptor;
             const auto parent = unit->parent.lock();
-            if (last.definition.parent != (parent ? std::optional(parent->id) : std::nullopt)) {
+            if (last.definition.owner() != (parent ? std::optional(parent->id) : std::nullopt)) {
                 throw base::Damaged(base::Damage::inconsistent, "unit metadata parent");
             }
             if (unit->latest && definition(unit) != last.definition) {
@@ -364,12 +409,13 @@ template <class Factory> class BasicDatabase {
                 auto publication = std::make_shared<Publication>(
                     Publication{item.storage,
                                 item.descriptor.change,
-                                layers_unlocked(item.descriptor.base),
+                                layers_unlocked(item.descriptor.ancestors()),
                                 {},
                                 {},
                                 item.link ? std::optional(item.link->attempt) : std::nullopt,
                                 item.link ? std::move(item.link->prior) : base::Bytes{},
                                 true});
+                publication->capture = item.descriptor.version();
                 // The oldest retained generation of a reloaded history may stand
                 // in for a pruned one, with lists that are not that change's.
                 if (!incremental && &item == &saved.front()) {
@@ -398,8 +444,6 @@ template <class Factory> class BasicDatabase {
                 }
                 newest = std::move(publication);
             }
-            auto birth = incremental ? std::vector<Layer>{}
-                                     : layers_unlocked(last.definition.creation_version);
             std::optional<UnitChildrenMetadata> registry;
             if (!incremental || ChildOrdinalCodec::to_external(last.next_child) !=
                                     static_cast<std::uint64_t>(unit->child_ids.size()) + 1) {
@@ -417,9 +461,8 @@ template <class Factory> class BasicDatabase {
                 // latest publication, in one uninterrupted region.
                 read_index->history_replaced(unit->id);
                 unit->history = std::move(history);
-                unit->creation_base = std::move(birth);
             }
-            unit->mode = last.definition.mode;
+            unit->links = last.definition.links;
             unit->closed = last.closed;
             unit->latest = std::move(newest);
             if (registry) {
@@ -444,7 +487,7 @@ template <class Factory> class BasicDatabase {
                                             std::shared_ptr<Unit> parent = {}) {
             const auto descriptor = UnitMetadata<Storage>::require(latest);
             if (descriptor.database_uuid != logical ||
-                descriptor.definition.parent !=
+                descriptor.definition.owner() !=
                     (parent ? std::optional(parent->id) : std::nullopt) ||
                 units.contains(descriptor.definition.id)) {
                 throw base::Damaged(base::Damage::inconsistent, "adopted unit identity");
@@ -479,12 +522,14 @@ template <class Factory> class BasicDatabase {
                 auto storage = factory.open(id);
                 const auto latest = admission_view(storage);
                 const auto descriptor = UnitMetadata<Storage>::require(latest);
-                if (!descriptor.definition.parent || descriptor.definition.id != id ||
+                if (!descriptor.definition.owner() || descriptor.definition.id != id ||
                     descriptor.database_uuid != logical) {
                     throw core::KeyError(core::KeyFault::unknown_instance);
                 }
-                const auto parent =
-                    ensure_unlocked(*descriptor.definition.parent, std::move(active));
+                const auto parent = ensure_unlocked(*descriptor.definition.owner(), active);
+                for (const auto &link : descriptor.definition.links) {
+                    ensure_unlocked(link.parent, active);
+                }
                 refresh_unlocked<true>(parent);
                 if (std::ranges::find(parent->child_ids, id) == parent->child_ids.end()) {
                     throw core::KeyError(core::KeyFault::unknown_instance);
@@ -497,11 +542,129 @@ template <class Factory> class BasicDatabase {
             }
         }
 
+        struct Evidence {
+            UnitDescriptor descriptor;
+            typename Storage::View storage;
+        };
+
+        using CatalogEvidence = std::map<core::Uuid, Evidence>;
+
+        typename Storage::View evidence_unlocked(core::Uuid id) const {
+            if constexpr (requires { factory.open_for_migration_assessment(id); }) {
+                return factory.open_for_migration_assessment(id).latest();
+            } else {
+                const auto it = units.find(id);
+                if (it == units.end() || it->second->recovery_attempt ||
+                    it->second->recovery_change) {
+                    throw core::StateError(core::StateFault::migration_scan_incomplete);
+                }
+                return it->second->latest->storage;
+            }
+        }
+
+        CatalogEvidence catalog_unlocked(std::vector<core::Uuid> *missing = nullptr) const {
+            CatalogEvidence result;
+            std::vector<std::pair<core::Uuid, std::optional<UnitDefinition>>> queue{
+                {root ? root->id : logical, std::nullopt}};
+            std::set<core::Uuid> seen;
+            for (std::size_t i = 0; i < queue.size(); ++i) {
+                const auto [id, birth] = queue[i];
+                try {
+                    if (!seen.insert(id).second) {
+                        throw core::StateError(core::StateFault::migration_scan_incomplete);
+                    }
+                    auto storage = evidence_unlocked(id);
+                    auto descriptor = UnitMetadata<Storage>::require(storage);
+                    if (descriptor.database_uuid != logical || descriptor.definition.id != id ||
+                        (birth ? descriptor.definition != *birth
+                               : !descriptor.definition.links.empty())) {
+                        throw core::StateError(core::StateFault::migration_scan_incomplete);
+                    }
+                    for (const auto child :
+                         UnitMetadata<Storage>::children_metadata(storage).children) {
+                        auto registered = UnitMetadata<Storage>::child_definition(storage, child);
+                        if (!registered || registered->owner() != id) {
+                            throw core::StateError(core::StateFault::migration_scan_incomplete);
+                        }
+                        queue.emplace_back(child, std::move(registered));
+                    }
+                    result.emplace(id, Evidence{std::move(descriptor), std::move(storage)});
+                } catch (const std::bad_alloc &) {
+                    throw;
+                } catch (const std::exception &) {
+                    if (!missing) {
+                        throw core::StateError(core::StateFault::migration_scan_incomplete);
+                    }
+                    missing->push_back(id);
+                }
+            }
+            return result;
+        }
+
+        View evidence_view(const CatalogEvidence &catalog, core::Uuid id) const {
+            std::set<core::Uuid> seen;
+            const auto graph = capture::live_graph(
+                id,
+                [&](core::Uuid current) -> capture::LivePublication {
+                    auto item = catalog.find(current);
+                    if (item == catalog.end()) {
+                        throw core::StateError(core::StateFault::migration_scan_incomplete);
+                    }
+                    return {item->second.descriptor.change,
+                            item->second.descriptor.definition.links};
+                },
+                seen);
+            std::vector<Layer> layers;
+            for (const auto index : capture::precedence(graph)) {
+                const auto point = graph.layer(index);
+                const auto item = catalog.find(point.handle);
+                if (item == catalog.end()) {
+                    throw core::StateError(core::StateFault::migration_scan_incomplete);
+                }
+                auto storage = item->second.storage;
+                for (;;) {
+                    const auto saved = UnitMetadata<Storage>::require(storage);
+                    if (saved.definition != item->second.descriptor.definition ||
+                        saved.change < point.change) {
+                        throw core::StateError(core::StateFault::migration_scan_incomplete);
+                    }
+                    if (saved.change == point.change) {
+                        break;
+                    }
+                    const auto before = storage.previous();
+                    if (!before || before->empty()) {
+                        throw core::StateError(core::StateFault::migration_scan_incomplete);
+                    }
+                    storage = *before;
+                }
+                layers.push_back({point.handle,
+                                  point.change,
+                                  std::move(storage),
+                                  {},
+                                  capture::Subview(graph, index)});
+            }
+            return View(std::move(layers), identity);
+        }
+
         template <bool Admitting = false>
         void refresh_unlocked(const std::shared_ptr<Unit> &unit) {
-            if (const auto parent = unit->parent.lock()) {
-                refresh_unlocked<Admitting>(parent);
-            }
+            std::set<core::Uuid> done;
+            const auto visit = [&](const auto &self, const std::shared_ptr<Unit> &current) -> void {
+                if (!done.insert(current->id).second) {
+                    return;
+                }
+                for (const auto &link : current->links) {
+                    if (link.mode == core::HandleMode::overlay) {
+                        self(self, units.at(link.parent));
+                    }
+                }
+                refresh_local_unlocked<Admitting>(current);
+            };
+            visit(visit, unit);
+        }
+
+        template <bool Admitting = false>
+        void refresh_local_unlocked(const std::shared_ptr<Unit> &unit) {
             if (unit->writer_open) {
                 return;
             }
@@ -544,9 +707,49 @@ template <class Factory> class BasicDatabase {
     }
 
     static UnitDefinition definition(const std::shared_ptr<Unit> &unit) {
-        const auto parent = unit->parent.lock();
-        return {unit->id, parent ? std::optional(parent->id) : std::nullopt, unit->mode,
-                unit->label, coordinates(unit->creation_base)};
+        return {unit->id, unit->links, unit->label};
+    }
+
+    static std::vector<StructuralConflict> structural_conflicts(const View &view) {
+        std::vector<StructuralConflict> result;
+        const auto graph = view.version();
+        const auto receiver = graph.layers().front().handle;
+        const auto live = capture::live_nodes(graph);
+        if (live.size() == 1) {
+            return result;
+        }
+        const auto schema = migration::capture_graph(view, view.visible_concepts());
+        for (const auto index : live) {
+            if (index == graph.graph().nodes.size() - 1) {
+                continue;
+            }
+            const auto subview = graph.subview(index);
+            std::vector<Layer> layers;
+            for (const auto i : capture::precedence(subview)) {
+                const auto target = subview.subview(i);
+                const auto found = std::ranges::find_if(view.layers(), [&](const auto &layer) {
+                    return layer.capture && *layer.capture == target;
+                });
+                if (found == view.layers().end()) {
+                    throw core::StateError(core::StateFault::migration_scan_incomplete);
+                }
+                layers.push_back(*found);
+            }
+            const View ancestor(std::move(layers), view.database_identity());
+            const auto other = migration::capture_graph(ancestor, ancestor.visible_concepts());
+            for (const auto &item : schema) {
+                const auto parent = migration::descriptor(other, item.concept_id);
+                for (const auto &property : item.properties) {
+                    const auto against = migration::binding(parent, property.name);
+                    if (against && !migration::copy_compatible(&property, against)) {
+                        result.push_back({receiver, subview.layers().front().handle,
+                                          item.concept_id, property.name, property.definition,
+                                          against->definition, capture::live_path(graph, index)});
+                    }
+                }
+            }
+        }
+        return result;
     }
 
     static Storage make_storage(State &state, const UnitDefinition &unit,
@@ -581,17 +784,31 @@ template <class Factory> class BasicDatabase {
     }
 
     static void record_metadata(State &state, typename Storage::Writer &writer,
-                                const std::shared_ptr<Unit> &unit, const Publication &publication,
+                                const std::shared_ptr<Unit> &unit, Publication &publication,
                                 bool closed = false,
                                 std::optional<UnitDefinition> registered = {}) {
         const auto child_count = unit->child_ids.size() + (registered ? 1U : 0U);
+        if (!publication.capture) {
+            publication.capture = core::Version::compose({unit->id, publication.change});
+        }
         UnitDescriptor descriptor{
             state.logical,
             definition(unit),
             publication.change,
-            coordinates(publication.base),
+            *publication.capture,
             closed,
             ChildOrdinalCodec::from_external(static_cast<std::uint64_t>(child_count) + 1)};
+        if (!unit->latest || publication.change > unit->latest->change) {
+            auto observed = publication.observations;
+            if (unit->latest) {
+                capture::observe(observed, {unit->id, unit->latest->change});
+            }
+            for (const auto &layer : publication.base) {
+                capture::observe(observed, {layer.handle, layer.change});
+                capture::observe(observed, UnitMetadata<Storage>::frontier(layer.storage));
+            }
+            UnitMetadata<Storage>::write_frontier(writer, observed);
+        }
         if (registered) {
             UnitMetadata<Storage>::write_adopting_child(
                 writer, descriptor, *registered, {publication.creations, publication.touched});
@@ -1101,11 +1318,11 @@ template <class Factory> class BasicDatabase {
                     return unit->storage.begin();
                 }
             } catch (const generations::HeapLockRefused &) {
-                throw core::WriterBusy();
+                throw core::WriterBusy(unit->id);
             } catch (const generations::InvalidUse &error) {
                 if (error.fault() == generations::UsageFault::commit_already_open ||
                     error.fault() == generations::UsageFault::commit_still_open) {
-                    throw core::WriterBusy();
+                    throw core::WriterBusy(unit->id);
                 }
                 throw;
             }
@@ -1227,7 +1444,7 @@ template <class Factory> class BasicDatabase {
                     throw core::StateError(core::StateFault::closed_handle);
                 }
                 if (unit->writer_open) {
-                    throw core::WriterBusy();
+                    throw core::WriterBusy(unit->id);
                 }
             }
             auto writer = begin_writer(unit);
@@ -1489,6 +1706,8 @@ template <class Factory> class BasicDatabase {
                                 {},
                                 {},
                                 logical.attempt_id()});
+                publication->capture =
+                    capture::at_change(logical.base_view().version(), *prepared.change);
                 publication->prior = open.prior;
                 publication->base.assign(logical.base_view().layers().begin() + 1,
                                          logical.base_view().layers().end());
@@ -1628,6 +1847,7 @@ template <class Factory> class BasicDatabase {
         class Handle final : public core::HandleProvider<>,
                              public std::enable_shared_from_this<Handle> {
             friend struct Session;
+            friend struct detail::MigrationFixtureAccess;
 
             struct MigrationRead {
                 std::recursive_mutex mutex;
@@ -2305,63 +2525,28 @@ template <class Factory> class BasicDatabase {
                 }
             }
 
-            std::vector<Layer> migration_birth_layers(const std::vector<Layer> &parent,
-                                                      const UnitDefinition &child) const {
-                if (parent.size() != child.creation_version.size()) {
-                    throw core::StateError(core::StateFault::migration_scan_incomplete);
-                }
-                std::vector<Layer> result;
-                for (std::size_t i = 0; i != parent.size(); ++i) {
-                    const auto birth = child.creation_version[i];
-                    if (birth.handle != parent[i].handle || birth.change > parent[i].change) {
-                        throw core::StateError(core::StateFault::migration_scan_incomplete);
-                    }
-                    auto storage = parent[i].storage;
-                    for (;;) {
-                        const auto saved = UnitMetadata<Storage>::require(storage);
-                        if (saved.definition.id != birth.handle ||
-                            saved.database_uuid != session_->database->logical ||
-                            saved.change < birth.change) {
-                            throw core::StateError(core::StateFault::migration_scan_incomplete);
-                        }
-                        if (saved.change == birth.change) {
-                            result.push_back({birth.handle, birth.change, std::move(storage)});
-                            break;
-                        }
-                        auto previous = storage.previous();
-                        if (!previous) {
-                            throw core::StateError(core::StateFault::migration_scan_incomplete);
-                        }
-                        storage = std::move(*previous);
-                    }
-                }
-                return result;
-            }
-
             enum class MigrationCapture { assessment, direct_probe, direct_recheck };
 
             // Build pins under the metadata mutex, then release it before
             // compiling the candidate graph or running any report/converter.
-            void
-            capture_migration_views(migration::Prepared<View> &result,
-                                    const View *active_base = nullptr,
-                                    MigrationCapture capture = MigrationCapture::assessment) const {
+            void capture_migration_views(migration::Prepared<View> &result,
+                                         const View *active_base = nullptr,
+                                         MigrationCapture capture = MigrationCapture::assessment,
+                                         bool live_check = false) const {
                 auto &database = *session_->database;
                 const std::lock_guard lock(database.metadata);
                 if (!active_base) {
                     require_idle_migration_endpoint_unlocked();
                 }
                 result.runner = fixed_ ? fixed_runner_ : endpoint_->migration_runner;
-                const auto selected = active_base ? *active_base
-                                      : fixed_
-                                          ? fixed_->committed()
-                                          : session_->read_unlocked(unit_, *endpoint_).committed();
+                const auto selected =
+                    live_check    ? View(database.capture_unlocked(unit_), database.identity)
+                    : active_base ? *active_base
+                    : fixed_      ? fixed_->committed()
+                                  : session_->read_unlocked(unit_, *endpoint_).committed();
                 const auto add = [&](const UnitDefinition &unit, bool closed, const View &view,
                                      bool affected, bool scan) {
-                    const auto mode = !unit.parent                         ? "root"
-                                      : unit.mode == core::HandleMode::cow ? "cow"
-                                                                           : "overlay";
-                    result.views.push_back({{unit.id, unit.parent, mode, closed, view.version()},
+                    result.views.push_back({{unit.id, closed, view.version()},
                                             unit.label,
                                             view,
                                             affected,
@@ -2371,59 +2556,74 @@ template <class Factory> class BasicDatabase {
                                             {}});
                 };
                 add(definition(unit_), unit_->closed, selected, true, true);
+                const auto graph = selected.version();
+                const auto live = capture::live_nodes(graph);
                 const auto &layers = selected.layers();
-                for (auto from = layers.begin() + 1; from != layers.end(); ++from) {
+                std::set<core::Uuid> included{unit_->id};
+                for (const auto index : live) {
+                    const auto point = graph.layer(index);
+                    if (!included.insert(point.handle).second) {
+                        continue;
+                    }
+                    const auto from = std::ranges::find_if(layers, [&](const auto &l) {
+                        return l.handle == point.handle && l.change == point.change;
+                    });
                     const auto ancestor = UnitMetadata<Storage>::require(from->storage);
                     add(ancestor.definition, ancestor.closed,
-                        View(std::vector<Layer>(from, layers.end()), database.identity), false,
-                        false);
+                        View(database.resolve_unlocked(graph.subview(index)), database.identity),
+                        false, false);
                 }
                 if (!fixed_ && !session_->stale && !unit_->closed) {
-                    const auto descendants = [&](const auto &self,
-                                                 const std::vector<Layer> &base) -> void {
-                        const auto parent = base.front();
-                        const auto registry =
-                            UnitMetadata<Storage>::children_metadata(parent.storage);
-                        for (const auto id : registry.children) {
-                            const auto birth =
-                                UnitMetadata<Storage>::child_definition(parent.storage, id);
-                            if (!birth || birth->parent != parent.handle) {
-                                throw core::StateError(core::StateFault::migration_scan_incomplete);
-                            }
-                            const auto overlay = birth->mode == core::HandleMode::overlay;
-                            if (!overlay && capture != MigrationCapture::assessment) {
-                                continue;
-                            }
-                            auto storage = migration_participant_storage_unlocked(id);
-                            const auto saved = UnitMetadata<Storage>::require(storage);
-                            if (saved.definition != *birth ||
-                                saved.database_uuid != database.logical) {
-                                throw core::StateError(core::StateFault::migration_scan_incomplete);
-                            }
-                            auto ancestry = overlay ? base : migration_birth_layers(base, *birth);
-                            std::vector<Layer> child_layers{{id, saved.change, std::move(storage)}};
-                            child_layers.insert(child_layers.end(), ancestry.begin(),
-                                                ancestry.end());
-                            add(*birth, saved.closed, View(child_layers, database.identity),
-                                overlay, true);
-                            if (overlay) {
-                                self(self, child_layers);
-                            }
+                    const auto items = database.catalog_unlocked();
+                    for (const auto &[id, item] : items) {
+                        if (included.contains(id)) {
+                            continue;
                         }
-                    };
-                    descendants(descendants, layers);
+                        const auto view = database.evidence_view(items, id);
+                        const auto version = view.version();
+                        const auto paths = capture::live_nodes(version);
+                        const bool affected = std::ranges::any_of(paths, [&](auto index) {
+                            return version.layer(index).handle == unit_->id;
+                        });
+                        const bool inherits =
+                            std::ranges::any_of(version.layers(), [&](const auto &layer) {
+                                return layer.handle == unit_->id;
+                            });
+                        if (affected || (capture == MigrationCapture::assessment && inherits)) {
+                            add(item.descriptor.definition, item.descriptor.closed, view, affected,
+                                true);
+                        }
+                    }
+                    std::set<core::Uuid> needed;
+                    for (const auto &item : result.views) {
+                        if (!item.affected) {
+                            continue;
+                        }
+                        for (const auto index : capture::live_nodes(item.topology.version)) {
+                            needed.insert(item.topology.version.layer(index).handle);
+                        }
+                    }
+                    for (const auto id : needed) {
+                        if (std::ranges::any_of(result.views, [&](const auto &pin) {
+                                return pin.topology.handle == id;
+                            })) {
+                            continue;
+                        }
+                        const auto &item = items.at(id);
+                        add(item.descriptor.definition, item.descriptor.closed,
+                            database.evidence_view(items, id), false, false);
+                    }
                 }
                 if (capture != MigrationCapture::direct_probe && !fixed_ && !session_->stale &&
                     !unit_->closed) {
-                    // Check the same live frontier after the descendant reads
-                    // so newer child state cannot certify an older parent.
-                    for (const auto &layer : layers) {
-                        const auto latest = migration_participant_storage_unlocked(layer.handle);
-                        if (layer.storage.generation() != latest.generation()) {
+                    for (const auto index : live) {
+                        const auto point = graph.layer(index);
+                        const auto layer = std::ranges::find_if(layers, [&](const auto &at) {
+                            return at.handle == point.handle && at.change == point.change;
+                        });
+                        const auto latest = migration_participant_storage_unlocked(point.handle);
+                        if (layer->storage.generation() != latest.generation()) {
                             throw core::StateError(core::StateFault::migration_capture_changed);
-                        }
-                        if (database.units.at(layer.handle)->mode == core::HandleMode::cow) {
-                            break;
                         }
                     }
                     for (const auto &pin : result.views) {
@@ -2446,33 +2646,36 @@ template <class Factory> class BasicDatabase {
             publication_units(const std::vector<migration::PinnedView<View>> &pins,
                               const View &base) const {
                 std::set<core::Uuid> units;
-                for (const auto &layer : base.layers()) {
-                    if (layer.handle != unit_->id) {
-                        units.insert(layer.handle);
-                    }
-                    if (UnitMetadata<Storage>::require(layer.storage).definition.mode ==
-                        core::HandleMode::cow) {
-                        break;
+                const auto version = base.version();
+                for (const auto index : capture::live_nodes(version)) {
+                    const auto point = version.layer(index);
+                    if (point.handle != unit_->id) {
+                        units.insert(point.handle);
                     }
                 }
                 for (const auto &pin : pins) {
-                    if (pin.topology.handle != unit_->id &&
-                        std::ranges::any_of(pin.view.layers(), [&](const auto &layer) {
-                            return layer.handle == unit_->id;
-                        })) {
-                        units.insert(pin.topology.handle);
+                    if (!pin.affected) {
+                        continue;
+                    }
+                    for (const auto index : capture::live_nodes(pin.topology.version)) {
+                        const auto id = pin.topology.version.layer(index).handle;
+                        if (id != unit_->id) {
+                            units.insert(id);
+                        }
                     }
                 }
                 return {units.begin(), units.end()};
             }
 
-            void require_publication_pins(
-                const migration::Prepared<View> &prepared, const View &committed,
-                MigrationCapture capture = MigrationCapture::assessment) const {
+            void require_publication_pins(const migration::Prepared<View> &prepared,
+                                          const View &committed,
+                                          MigrationCapture capture = MigrationCapture::assessment,
+                                          bool live_check = false) const {
                 migration::Prepared<View> observed(session_->database->identity);
                 try {
-                    session_->with_storage_admission(
-                        [&] { capture_migration_views(observed, &committed, capture); });
+                    session_->with_storage_admission([&] {
+                        capture_migration_views(observed, &committed, capture, live_check);
+                    });
                 } catch (const core::StateError &error) {
                     if (error.reason() == core::StateFault::migration_capture_changed) {
                         throw core::StateError(core::StateFault::migration_token_stale);
@@ -2484,8 +2687,7 @@ template <class Factory> class BasicDatabase {
                 const auto same = [](const auto &before, const auto &after) {
                     const auto &a = before.topology;
                     const auto &b = after.topology;
-                    return a.handle == b.handle && a.parent == b.parent && a.mode == b.mode &&
-                           a.closed == b.closed && a.version == b.version &&
+                    return a.handle == b.handle && a.closed == b.closed && a.version == b.version &&
                            before.view.layers().front().storage.generation() ==
                                after.view.layers().front().storage.generation();
                 };
@@ -2494,12 +2696,16 @@ template <class Factory> class BasicDatabase {
                 }
             }
 
-            std::shared_ptr<const void>
-            guard_direct_migration_tail(const View &committed, const View &pending,
-                                        std::span<const core::Uuid> held = {},
-                                        std::vector<migration::PinnedView<View>> *frontier = nullptr) const {
-                const auto effects = migration::pending_schema_effects(pending);
-                if (effects.slots.empty()) {
+            std::shared_ptr<const void> guard_direct_migration_tail(
+                const View &committed, const View &pending, std::span<const core::Uuid> held = {},
+                std::vector<migration::PinnedView<View>> *frontier = nullptr,
+                bool check_bindings = true, const Txn *transaction = nullptr) const {
+                bool staged_schema = false;
+                const auto effects = migration::pending_schema_effects(pending, [&](const SlotDelta &slot) {
+                    staged_schema = true;
+                    return !transaction || transaction->publishes_slot(slot);
+                });
+                if (!staged_schema) {
                     return {};
                 }
                 if (pending.instance_origin(migration::migration_concept)) {
@@ -2539,19 +2745,47 @@ template <class Factory> class BasicDatabase {
                         const auto id = std::get<0>(edit.first);
                         return effects.concepts.contains(id) || effects.definitions.contains(id);
                     });
-                if (!possible_map_schema && new_schema_only) {
+                const bool binding_edit =
+                    check_bindings && std::ranges::any_of(effects.slots, [&](const auto &edit) {
+                        const auto &[record, property, key] = edit.first;
+                        return (property == "properties" || property == "extends" ||
+                                property == "property_type" || property == "shape" ||
+                                property == "element_type" || property == "value_type" ||
+                                property == "target_concept" ||
+                                (property == "name" &&
+                                 pending.concept_of(record) == core::builtins::property_id)) &&
+                               committed.resolve_slot(record, property, key).value != edit.second;
+                    });
+                if (!possible_map_schema && !binding_edit && new_schema_only) {
                     return {};
                 }
                 migration::Prepared<View> initial(session_->database->identity);
                 capture_migration_views(initial, &committed, MigrationCapture::direct_probe);
-                const bool has_heads = std::ranges::any_of(initial.views, [](const auto &pin) {
+                const bool has_heads =
+                    !new_schema_only && std::ranges::any_of(initial.views, [](const auto &pin) {
                         return pin.affected &&
                                std::ranges::any_of(pin.view.visible_concepts(), [&](const auto id) {
                                    return migration::migration_head(pin.view, id).has_value();
                                });
                     });
-                const bool migration_guard = !new_schema_only && has_heads &&
-                    migration::require_direct_tail(unit_->id, pending, initial.views, effects);
+                migration::Prepared<View> structural(session_->database->identity);
+                bool structural_guard = false;
+                if (binding_edit) {
+                    // Certification sees today's live fallback, while Begin
+                    // and the transaction's own validations keep the start view.
+                    capture_migration_views(structural, &committed, MigrationCapture::direct_probe,
+                                            true);
+                    structural_guard =
+                        std::ranges::any_of(
+                            structural.views,
+                            [](const auto &pin) {
+                                return pin.affected &&
+                                       capture::live_nodes(pin.topology.version).size() > 1;
+                            }) &&
+                        migration::require_direct_tail(unit_->id, pending, structural.views,
+                                                       effects,
+                                                       migration::DirectSchemaCheck::live_fallback);
+                }
                 // A live writer may be attaching a currently detached definition.
                 const bool existing_map_shape = possible_map_schema && std::ranges::any_of(effects.slots, [&](const auto &edit) {
                     const auto &[record, property, key] = edit.first;
@@ -2559,6 +2793,10 @@ template <class Factory> class BasicDatabase {
                            committed.instance_origin(record) &&
                            committed.resolve_slot(record, property, key).value != edit.second;
                 });
+                const bool migration_guard =
+                    has_heads &&
+                    migration::require_direct_tail(unit_->id, pending, initial.views, effects,
+                                                   migration::DirectSchemaCheck::protected_tail);
                 const bool map_schema = existing_map_shape || (possible_map_schema && std::ranges::any_of(initial.views, [&](const auto &pin) {
                     if (!pin.affected) {
                         return false;
@@ -2567,16 +2805,34 @@ template <class Factory> class BasicDatabase {
                                                                      pending.pending());
                     return after.can_change_map_binding(pin.view);
                 }));
-                if (!map_schema && !migration_guard) {
+                if (!map_schema && !migration_guard && !structural_guard) {
                     return {};
                 }
-                auto units = publication_units(initial.views, committed);
+                auto units = map_schema || migration_guard
+                                 ? publication_units(initial.views, committed)
+                                 : std::vector<core::Uuid>{};
+                if (structural_guard) {
+                    const auto owner = std::ranges::find_if(structural.views, [&](const auto &pin) {
+                        return pin.topology.handle == unit_->id;
+                    });
+                    auto live_units = publication_units(structural.views, owner->view);
+                    units.insert(units.end(), live_units.begin(), live_units.end());
+                    std::ranges::sort(units);
+                    units.erase(std::ranges::unique(units).begin(), units.end());
+                }
                 std::erase_if(units, [&](const auto id) {
                     return std::ranges::find(held, id) != held.end();
                 });
                 auto holds = session_->reserve_publication_units(units);
                 try {
-                    require_publication_pins(initial, committed, MigrationCapture::direct_recheck);
+                    if (map_schema || migration_guard) {
+                        require_publication_pins(initial, committed,
+                                                 MigrationCapture::direct_recheck);
+                    }
+                    if (structural_guard) {
+                        require_publication_pins(structural, committed,
+                                                 MigrationCapture::direct_recheck, true);
+                    }
                 } catch (const core::StateError &error) {
                     if (error.reason() == core::StateFault::migration_token_stale) {
                         throw core::StateError(core::StateFault::schema_changed);
@@ -2874,14 +3130,9 @@ template <class Factory> class BasicDatabase {
                 if (fixed_ || endpoint_->transaction) {
                     const auto frontier =
                         fixed_ ? *fixed_ : endpoint_->transaction->logical->base_view();
-                    if (view.layers().size() != frontier.layers().size()) {
+                    if (view.layers().front().handle != unit_->id ||
+                        !capture::covers(frontier.version(), view)) {
                         throw core::KeyError(core::KeyFault::unknown_change);
-                    }
-                    for (std::size_t i = 0; i != view.layers().size(); ++i) {
-                        if (view.layers()[i].handle != frontier.layers()[i].handle ||
-                            view.layers()[i].change > frontier.layers()[i].change) {
-                            throw core::KeyError(core::KeyFault::unknown_change);
-                        }
                     }
                 }
                 const auto refresh = fixed_ || endpoint_->transaction
@@ -2903,30 +3154,65 @@ template <class Factory> class BasicDatabase {
                 return session_->handle(unit_, snapshot_view(state), migration_runner());
             }
 
-            core::Handle ancestor(const core::Uuid &identity) const override {
-                const auto view = current();
-                const auto from = std::ranges::find_if(
-                    view.layers(), [&](const auto &layer) { return layer.handle == identity; });
-                if (from == view.layers().end()) {
-                    throw core::KeyError(core::KeyFault::unknown_change);
-                }
-                if (from == view.layers().begin()) {
+            View selected_view(const core::Version &graph) const {
+                std::lock_guard lock(session_->database->metadata);
+                return View(session_->database->resolve_unlocked(graph),
+                            session_->database->identity);
+            }
+
+            core::Handle projected(const View &view, const core::Version &graph) const {
+                if (view.version() == graph) {
                     return session_->handle(unit_, view, migration_runner());
                 }
-                std::shared_ptr<Unit> selected;
-                {
-                    std::lock_guard lock(session_->database->metadata);
-                    selected = session_->database->units.at(identity);
+                auto runner = migration_runner();
+                const auto occurrence = std::ranges::find_if(view.layers(), [&](const auto &layer) {
+                    return layer.handle == graph.layers().front().handle && layer.capture &&
+                           *layer.capture == graph;
+                });
+                if (occurrence == view.layers().end()) {
+                    throw core::KeyError(core::KeyFault::unknown_change);
                 }
-                std::vector<Layer> suffix(from, view.layers().end());
-                return session_->handle(std::move(selected),
-                                        View(std::move(suffix), view.database_identity()),
-                                        migration_runner());
+                auto projected =
+                    view.scope_view(static_cast<std::size_t>(occurrence - view.layers().begin()));
+                auto unit = session_->registered_unit(graph.layers().front().handle);
+                return session_->handle(std::move(unit), std::move(projected), std::move(runner));
+            }
+
+            core::Handle ancestor(const core::Uuid &identity) const override {
+                const auto view = current();
+                return projected(view, view.version().ancestor(identity));
+            }
+
+            core::Handle ancestor(const std::vector<core::Uuid> &path) const override {
+                const auto view = current();
+                return projected(view, view.version().ancestor(path));
             }
 
             core::Handle create_handle(core::HandleMode mode, base::TreeLayout layout) override {
+                return lifecycle(
+                    [&] { return session_->child({{unit_, mode}}, migration_runner(), layout); });
+            }
+
+            core::Handle
+            create_handle(const std::vector<std::pair<core::Handle, core::HandleMode>> &links,
+                          base::TreeLayout layout) override {
                 return lifecycle([&] {
-                    return session_->child(unit_, mode, migration_runner(), layout);
+                    if (links.empty() || links.front().first.uuid() != unit_->id) {
+                        throw core::ValueError(core::ValueFault::invalid_version);
+                    }
+                    std::vector<std::pair<std::shared_ptr<Unit>, core::HandleMode>> parents;
+                    std::set<core::Uuid> seen;
+                    for (const auto &[parent, mode] : links) {
+                        if (parent.database() != session_->database->identity ||
+                            !seen.insert(parent.uuid()).second) {
+                            throw core::ValueError(core::ValueFault::invalid_version);
+                        }
+                        if (parent.pinning() != core::Pinning::live) {
+                            throw core::StateError(core::StateFault::fixed_handle);
+                        }
+                        parents.emplace_back(session_->registered_unit(parent.uuid()), mode);
+                    }
+                    return session_->child(parents, migration_runner(), layout);
                 });
             }
 
@@ -2994,7 +3280,7 @@ template <class Factory> class BasicDatabase {
                 writable();
                 attest_sealed_publication();
                 return session_->commit(unit_, endpoint_, [&](const Txn &txn, auto &frontier) {
-                    return guard_direct_migration_tail(txn.base_view(), txn.view(), {}, &frontier);
+                    return guard_direct_migration_tail(txn.base_view(), txn.view(), {}, &frontier, true, &txn);
                 });
             }
 
@@ -3426,6 +3712,44 @@ template <class Factory> class BasicDatabase {
                     make_property_history(current(), lookup(), property, guard), guard);
             }
 
+            core::HistoryCursor instance_history(const core::Uuid &instance,
+                                                 const core::Uuid &branch) const override {
+                const auto graph = current().version().ancestor(branch);
+                auto guard = session_->guard();
+                return make_core_history_cursor(
+                    make_instance_history(selected_view(graph), lookup(), instance, guard, true),
+                    guard);
+            }
+
+            core::HistoryCursor
+            instance_history(const core::Uuid &instance,
+                             const std::vector<core::Uuid> &branch) const override {
+                const auto graph = current().version().ancestor(branch);
+                auto guard = session_->guard();
+                return make_core_history_cursor(
+                    make_instance_history(selected_view(graph), lookup(), instance, guard, true),
+                    guard);
+            }
+
+            core::HistoryCursor property_history(const core::PropertyRef &property,
+                                                 const core::Uuid &branch) const override {
+                const auto graph = current().version().ancestor(branch);
+                auto guard = session_->guard();
+                return make_core_history_cursor(
+                    make_property_history(selected_view(graph), lookup(), property, guard, true),
+                    guard);
+            }
+
+            core::HistoryCursor
+            property_history(const core::PropertyRef &property,
+                             const std::vector<core::Uuid> &branch) const override {
+                const auto graph = current().version().ancestor(branch);
+                auto guard = session_->guard();
+                return make_core_history_cursor(
+                    make_property_history(selected_view(graph), lookup(), property, guard, true),
+                    guard);
+            }
+
             core::LayerChange last_change(const core::Uuid &instance) const override {
                 return history_last_change(current(), lookup(), instance, session_->guard());
             }
@@ -3473,6 +3797,18 @@ template <class Factory> class BasicDatabase {
                 return lifecycle([&] { return session_->merge_unit(unit_, endpoint_, {}, true); });
             }
 
+            core::ChangeNumber merge_to_parent(const std::vector<core::PropertyRef> &selection,
+                                               const core::Handle &destination) override {
+                return lifecycle([&] {
+                    return session_->merge_unit(unit_, endpoint_, selection, false, &destination);
+                });
+            }
+
+            core::ChangeNumber merge_all_to_parent(const core::Handle &destination) override {
+                return lifecycle(
+                    [&] { return session_->merge_unit(unit_, endpoint_, {}, true, &destination); });
+            }
+
             auto lookup() const {
                 return [database = session_->database](const core::LayerChange &coordinate) {
                     std::lock_guard lock(database->metadata);
@@ -3500,7 +3836,8 @@ template <class Factory> class BasicDatabase {
                 const auto attempt_id = attempt.attempt;
                 auto &durable = attempt.result;
                 auto recording = journal.begin(unit->id, attempt_id);
-                const core::Version base({{unit->id, core::ChangeNumber::before_first()}});
+                const auto base =
+                    core::Version::compose({unit->id, core::ChangeNumber::before_first()});
                 std::vector<core::Record> records{core::Records::begin(unit->id, base)};
                 std::vector<core::ReplayDecision> decisions;
                 std::vector<core::Uuid> identities;
@@ -3639,15 +3976,11 @@ template <class Factory> class BasicDatabase {
             auto unit = attempt.run([&] {
                 const auto attempt_id = attempt.attempt;
                 auto &durable = attempt.result;
-                auto unit =
-                    retry_unit
-                        ? retry_unit
-                        : std::make_shared<Unit>(
-                              id,
-                              make_storage(
-                                  *database,
-                                  {id, {}, core::HandleMode::overlay, std::string(name), {}}),
-                              std::string(name));
+                auto unit = retry_unit
+                                ? retry_unit
+                                : std::make_shared<Unit>(
+                                      id, make_storage(*database, {id, {}, std::string(name)}),
+                                      std::string(name));
                 attempt.affected = unit;
                 auto writer =
                     retry_writer.writer ? std::move(retry_writer.writer) : begin_writer(unit);
@@ -3697,23 +4030,56 @@ template <class Factory> class BasicDatabase {
             return handle(unit);
         }
 
-        core::Handle child(const std::shared_ptr<Unit> &parent, core::HandleMode mode,
-                           std::shared_ptr<core::MigrationRunner> runner, base::TreeLayout layout) {
+        core::Handle
+        child(const std::vector<std::pair<std::shared_ptr<Unit>, core::HandleMode>> &parents,
+              std::shared_ptr<core::MigrationRunner> runner, base::TreeLayout layout) {
             check(true);
             if (!layout.valid()) {
                 throw core::ValueError(core::ValueFault::invalid_tree_layout);
             }
+            const auto &parent = parents.front().first;
+            std::set<core::Uuid> reservation{parent->id};
             {
                 std::lock_guard lock(database->metadata);
-                if (parent->writer_open) {
-                    throw core::StateError(core::StateFault::transaction_open);
-                }
-                database->refresh_unlocked(parent);
-                if (parent->closed) {
-                    throw core::StateError(core::StateFault::closed_handle);
+                for (const auto &[source, mode] : parents) {
+                    if (source == parent && source->writer_open) {
+                        throw core::StateError(core::StateFault::transaction_open);
+                    }
+                    database->refresh_unlocked(source);
+                    if (source->closed) {
+                        throw core::StateError(core::StateFault::closed_handle);
+                    }
+                    if (parents.size() > 1 && mode == core::HandleMode::overlay) {
+                        reservation.insert(source->id);
+                        const auto captured =
+                            View(database->capture_unlocked(source), database->identity).version();
+                        for (const auto index : capture::live_nodes(captured)) {
+                            reservation.insert(captured.layer(index).handle);
+                        }
+                    }
                 }
             }
-            auto parent_writer = begin_writer(parent);
+            const std::vector<core::Uuid> units(reservation.begin(), reservation.end());
+            auto admission = [&] {
+                if constexpr (requires { database->factory.begin_birth(parent->id, units); }) {
+                    return database->factory.begin_birth(parent->id, units);
+                } else {
+                    std::unique_ptr<typename Storage::Writer> owner;
+                    std::vector<std::unique_ptr<PrivateWriter>> holds;
+                    for (const auto id : units) {
+                        auto writer = begin_writer(registered_unit(id));
+                        if (id == parent->id) {
+                            owner = std::move(writer);
+                        } else {
+                            auto hold = std::make_unique<PrivateWriter>();
+                            hold->writer = std::move(writer);
+                            holds.push_back(std::move(hold));
+                        }
+                    }
+                    return std::pair{std::move(owner), std::move(holds)};
+                }
+            }();
+            auto &parent_writer = admission.first;
             recover_if_needed(parent->id);
             const auto id = next();
             std::unique_lock lock(database->metadata);
@@ -3724,29 +4090,64 @@ template <class Factory> class BasicDatabase {
             auto unit = attempt.run([&] {
                 const auto attempt_id = attempt.attempt;
                 auto &durable = attempt.result;
-                auto base = database->capture_unlocked(parent);
+                std::vector<core::ParentLink> links;
+                std::vector<Layer> base;
+                for (const auto &[source, mode] : parents) {
+                    auto layers = database->capture_unlocked(source);
+                    if (source->closed) {
+                        throw core::StateError(core::StateFault::closed_handle);
+                    }
+                    links.push_back({source->id, mode, *layers.front().capture});
+                    if (base.empty()) {
+                        base = std::move(layers);
+                    }
+                }
                 const auto label =
                     parent->label + "." + std::to_string(parent->child_ids.size() + 1);
-                auto unit = std::make_shared<Unit>(
-                    id, make_storage(*database, {id, parent->id, mode, label, coordinates(base)},
-                                     layout),
-                    label);
+                UnitDefinition born{id, std::move(links), label};
+                auto ancestors = database->birth_layers_unlocked(born);
+                auto prospective = ancestors;
+                // An unpublished root has no read-index lineage. Keep the prospective
+                // schema read wholly detached until its owner adoption succeeds.
+                for (auto &layer : prospective) {
+                    layer.stamp = {};
+                }
+                prospective.insert(prospective.begin(), Layer{id,
+                                                              core::ChangeNumber::before_first(),
+                                                              base.front().storage.empty_model(),
+                                                              {},
+                                                              born.birth()});
+                const View candidate(std::move(prospective), database->identity);
+                if (parents.size() > 1) {
+                    // Independently valid parents can compose an inheritance cycle,
+                    // including when every edge is frozen. Refuse that candidate
+                    // before recording the child or publishing owner adoption.
+                    for (const auto concept_id : candidate.visible_concepts()) {
+                        (void)schema::detail::ancestry(candidate, concept_id,
+                                                      schema::detail::Purpose::candidate);
+                    }
+                }
+                const auto conflicts = structural_conflicts(candidate);
+                if (!conflicts.empty()) {
+                    throw StructuralConflictError(conflicts.front());
+                }
+                auto unit =
+                    std::make_shared<Unit>(id, make_storage(*database, born, layout), label);
                 unit->parent = parent;
-                unit->mode = mode;
-                unit->creation_base = base;
+                unit->links = born.links;
                 auto writer = unit->storage.begin();
                 auto recording = journal.begin(parent->id, attempt_id);
-                recording.add(core::Records::child(id, parent->id, mode,
-                                                   View(base, database->identity).version()));
+                recording.add(core::Records::child(id, born.links));
                 const auto body = core::Commits::make(std::nullopt, base.front().change, {}, {});
                 auto publication =
                     std::make_shared<Publication>(Publication{unit->storage.latest(),
                                                               core::ChangeNumber::before_first(),
-                                                              base,
+                                                              ancestors,
                                                               {},
                                                               {},
                                                               std::nullopt,
                                                               {}});
+                publication->capture = born.birth();
                 record_metadata(*database, *writer, unit, *publication);
                 auto parent_publication =
                     std::make_shared<Publication>(Publication{base.front().storage,
@@ -3756,6 +4157,7 @@ template <class Factory> class BasicDatabase {
                                                               {},
                                                               attempt_id,
                                                               recording.publication_bytes()});
+                parent_publication->capture = *base.front().capture;
                 parent_publication->base.assign(base.begin() + 1, base.end());
                 Layout::publication(*parent_writer, attempt_id, parent_publication->prior);
                 record_metadata(*database, *parent_writer, parent, *parent_publication, false,
@@ -3839,6 +4241,7 @@ template <class Factory> class BasicDatabase {
                                                               {},
                                                               attempt_id,
                                                               recording.publication_bytes()});
+                publication->capture = unit->latest->capture;
                 publication->base = unit->latest->base;
                 prepare_publication(unit, publication);
                 Layout::publication(*writer, attempt_id, publication->prior);
@@ -3861,12 +4264,16 @@ template <class Factory> class BasicDatabase {
         struct MergeReader {
             View view;
             std::shared_ptr<Unit> unit;
+            std::optional<core::Uuid> destination{};
 
             core::Uuid unit_uuid() const {
                 return unit->id;
             }
 
             std::optional<core::Uuid> parent_uuid() const {
+                if (destination) {
+                    return destination;
+                }
                 const auto parent = unit->parent.lock();
                 return parent ? std::optional(parent->id) : std::nullopt;
             }
@@ -3928,13 +4335,11 @@ template <class Factory> class BasicDatabase {
             const auto parent = destination.layers().front().handle;
             std::set<core::Uuid> units;
             for (const auto *view : {&source, &destination}) {
-                for (const auto &layer : view->layers()) {
-                    if (layer.handle != child && layer.handle != parent) {
-                        units.insert(layer.handle);
-                    }
-                    if (UnitMetadata<Storage>::require(layer.storage).definition.mode ==
-                        core::HandleMode::cow) {
-                        break;
+                const auto graph = view->version();
+                for (const auto index : capture::live_nodes(graph)) {
+                    const auto handle = graph.layer(index).handle;
+                    if (handle != child && handle != parent) {
+                        units.insert(handle);
                     }
                 }
             }
@@ -3953,9 +4358,23 @@ template <class Factory> class BasicDatabase {
 
         core::ChangeNumber merge_unit(const std::shared_ptr<Unit> &child,
                                       const std::shared_ptr<Endpoint> &endpoint,
-                                      std::span<const core::PropertyRef> selection, bool all) {
+                                      std::span<const core::PropertyRef> selection, bool all,
+                                      const core::Handle *destination_handle = nullptr) {
             check(true);
-            const auto parent = child->parent.lock();
+            auto parent = child->parent.lock();
+            if (destination_handle) {
+                if (destination_handle->database() != database->identity ||
+                    std::ranges::find(child->links, destination_handle->uuid(),
+                                      &core::ParentLink::parent) == child->links.end()) {
+                    throw core::ValueError(core::ValueFault::invalid_version);
+                }
+                if (destination_handle->pinning() != core::Pinning::live) {
+                    throw core::StateError(core::StateFault::fixed_handle);
+                }
+                parent = registered_unit(destination_handle->uuid());
+            } else if (child->links.size() > 1) {
+                throw core::ValueError(core::ValueFault::invalid_version);
+            }
             if (!parent) {
                 throw core::StateError(core::StateFault::read_only);
             }
@@ -3987,7 +4406,7 @@ template <class Factory> class BasicDatabase {
                     throw core::StateError(core::StateFault::closed_handle);
                 }
             }
-            const MergeReader from{source, child}, to{destination, parent};
+            const MergeReader from{source, child, parent->id}, to{destination, parent};
             MergePlan plan;
             std::vector<StoreDelta> stores;
             std::vector<std::pair<core::Uuid, core::MigrationRecordPatch>> merge_receipts;
@@ -4194,6 +4613,12 @@ template <class Factory> class BasicDatabase {
                                                               {},
                                                               attempt_id,
                                                               recording.publication_bytes()});
+                publication->capture = capture::at_change(destination.version(), change);
+                for (const auto &layer : source.layers()) {
+                    capture::observe(publication->observations, {layer.handle, layer.change});
+                    capture::observe(publication->observations,
+                                     UnitMetadata<Storage>::frontier(layer.storage));
+                }
                 publication->base.assign(destination.layers().begin() + 1,
                                          destination.layers().end());
                 for (const auto &write : plan.writes) {
@@ -4298,6 +4723,7 @@ template <class Factory> class BasicDatabase {
             core::ChangeNumber after_change;
             std::vector<core::Uuid> creations;
             core::CommitBody commit;
+            bool legacy_no_source_evidence = false;
         };
 
         struct Candidate {
@@ -4471,7 +4897,12 @@ template <class Factory> class BasicDatabase {
             }
             // Parent-only reconstruction consumes resolved merge facts. Its
             // source coordinates are provenance, not physical data inputs.
-            if (header.source && children_ == ChildReplayPolicy::full) {
+            for (const auto &link : header.links) {
+                for (const auto point : link.capture.layers()) {
+                    add(point);
+                }
+            }
+            if (header.source) {
                 for (const auto coordinate : header.source->layers()) {
                     add(coordinate);
                 }
@@ -4520,7 +4951,7 @@ template <class Factory> class BasicDatabase {
             Candidate candidate{ImportHeader{header.kind, header.handle, header.transaction,
                                              marks_(header.before), header.base, header.source,
                                              header.change, header.after_change, header.creations,
-                                             header.commit}};
+                                             header.commit, header.legacy_no_source_evidence}};
             if (header.kind == ReplayKind::root) {
                 if (header.base || header.change) {
                     inconsistent();
@@ -4528,8 +4959,7 @@ template <class Factory> class BasicDatabase {
                 if (!header.root_name) {
                     inconsistent();
                 }
-                const UnitDefinition definition{
-                    header.handle, {}, core::HandleMode::overlay, *header.root_name, {}};
+                const UnitDefinition definition{header.handle, {}, *header.root_name};
                 if (state_->root) {
                     if (state_->root->id != header.handle ||
                         state_->root->recovery_attempt != header.transaction ||
@@ -4557,22 +4987,24 @@ template <class Factory> class BasicDatabase {
                     candidate.parent->child_ids.end()) {
                     inconsistent();
                 }
-                if (candidate.parent->latest->change != header.after_change || !header.child_mode) {
+                if (candidate.parent->latest->change != header.after_change ||
+                    header.links.empty()) {
                     inconsistent();
                 }
                 candidate.base = state_->historical(candidate.parent, *header.base);
                 const auto label = candidate.parent->label + "." +
                                    std::to_string(candidate.parent->child_ids.size() + 1);
-                const UnitDefinition definition{header.handle, candidate.parent->id,
-                                                *header.child_mode, label,
-                                                coordinates(candidate.base->layers())};
+                const UnitDefinition definition{header.handle, header.links, label};
                 candidate.child_definition = definition;
                 if (children_ == ChildReplayPolicy::full) {
+                    for (const auto &link : header.links) {
+                        const auto direct = state_->ensure_unlocked(link.parent);
+                        (void)state_->historical(direct, link.capture);
+                    }
                     candidate.unit = std::make_shared<Unit>(
                         header.handle, make_storage(*state_, definition), label);
                     candidate.unit->parent = candidate.parent;
-                    candidate.unit->mode = *header.child_mode;
-                    candidate.unit->creation_base = candidate.base->layers();
+                    candidate.unit->links = header.links;
                 }
                 candidate.parent_writer = candidate.parent->storage.begin();
             } else {
@@ -4590,6 +5022,10 @@ template <class Factory> class BasicDatabase {
                     std::vector<Layer> layers{state_->stamped(candidate.unit->id,
                                                               candidate.unit->latest->change,
                                                               candidate.unit->latest->storage)};
+                    // Close preserves the exact last checkpoint. Without its
+                    // capture the raw stack would be interpreted as overlays,
+                    // losing frozen edges and repeated ancestor occurrences.
+                    layers.front().capture = *candidate.unit->latest->capture;
                     layers.insert(layers.end(), candidate.unit->latest->base.begin(),
                                   candidate.unit->latest->base.end());
                     candidate.base = View(std::move(layers), state_->identity);
@@ -4603,25 +5039,12 @@ template <class Factory> class BasicDatabase {
                     if (!header.source) {
                         inconsistent();
                     }
-                    const auto source_id = header.source->layers().front().handle;
-                    if (children_ == ChildReplayPolicy::adoption_only) {
-                        if (std::ranges::find(candidate.unit->child_ids, source_id) ==
-                            candidate.unit->child_ids.end()) {
-                            inconsistent();
-                        }
-                        auto ancestor = candidate.unit;
-                        for (std::size_t i = 1; i != header.source->layers().size(); ++i) {
-                            if (!ancestor || ancestor->id != header.source->layers()[i].handle) {
-                                inconsistent();
-                            }
-                            ancestor = ancestor->parent.lock();
-                        }
-                        if (ancestor) {
-                            inconsistent();
-                        }
-                    } else {
-                        const auto source = state_->ensure_unlocked(source_id);
-                        if (source->closed || source->parent.lock() != candidate.unit) {
+                    if (!uses_plan_frontier()) {
+                        const auto source =
+                            state_->ensure_unlocked(header.source->layers().front().handle);
+                        if (source->closed ||
+                            std::ranges::find(source->links, candidate.unit->id,
+                                              &core::ParentLink::parent) == source->links.end()) {
                             inconsistent();
                         }
                         (void)state_->historical(source, *header.source);
@@ -4645,17 +5068,11 @@ template <class Factory> class BasicDatabase {
                 candidate.lifecycle = true;
             } else if (wire.kind == core::RecordKind::Child) {
                 if (candidate.header.kind != ReplayKind::child || operation ||
-                    candidate.lifecycle || wire.child->parents.size() != 1 ||
-                    core::RecordFields::uuid(wire.child->parents.front()) != candidate.parent->id) {
+                    candidate.lifecycle || !candidate.child_definition ||
+                    wire.child->links.empty() ||
+                    core::RecordFields::uuid(wire.child->links.front().parent) !=
+                        candidate.parent->id) {
                     inconsistent();
-                }
-                const auto mode =
-                    wire.child->mode == 0 ? core::HandleMode::overlay : core::HandleMode::cow;
-                if (!candidate.child_definition || candidate.child_definition->mode != mode) {
-                    inconsistent();
-                }
-                if (candidate.unit) {
-                    candidate.unit->mode = mode;
                 }
                 candidate.lifecycle = true;
             } else if (wire.kind == core::RecordKind::Close) {
@@ -4699,6 +5116,27 @@ template <class Factory> class BasicDatabase {
             }
         }
 
+        bool uses_plan_frontier() const {
+            return children_ == ChildReplayPolicy::adoption_only &&
+                   requires(Factory &factory, const core::Version &source) {
+                       factory.replay_frontier(source);
+                   };
+        }
+
+        capture::Frontier source_frontier(const core::Version &source) const {
+            if constexpr (requires { state_->factory.replay_frontier(source); }) {
+                if (uses_plan_frontier()) {
+                    return state_->factory.replay_frontier(source);
+                }
+            }
+            capture::Frontier result;
+            for (const auto &layer : state_->resolve_unlocked(source)) {
+                capture::observe(result, {layer.handle, layer.change});
+                capture::observe(result, UnitMetadata<Storage>::frontier(layer.storage));
+            }
+            return result;
+        }
+
         void publish(Candidate &candidate) {
             const auto lifecycle = candidate.header.kind == ReplayKind::root ||
                                    candidate.header.kind == ReplayKind::child ||
@@ -4721,6 +5159,7 @@ template <class Factory> class BasicDatabase {
                                                               {},
                                                               candidate.header.transaction,
                                                               candidate.header.before});
+                publication->capture = candidate.base->version();
                 publication->base.assign(layers.begin() + 1, layers.end());
                 candidate.parent->child_ids.reserve(candidate.parent->child_ids.size() + 1);
                 state_->outcomes.try_emplace(
@@ -4780,7 +5219,7 @@ template <class Factory> class BasicDatabase {
                                                            : candidate.header.after_change);
             std::vector<Layer> base;
             if (candidate.header.kind == ReplayKind::child) {
-                base = candidate.base->layers();
+                base = state_->birth_layers_unlocked(*candidate.child_definition);
             } else if (candidate.base) {
                 base.assign(candidate.base->layers().begin() + 1, candidate.base->layers().end());
             }
@@ -4796,6 +5235,13 @@ template <class Factory> class BasicDatabase {
             if (candidate.header.kind == ReplayKind::child) {
                 publication->attempt.reset();
                 publication->prior.clear();
+                publication->capture = candidate.child_definition->birth();
+            } else if (candidate.base) {
+                publication->capture = capture::at_change(candidate.base->version(), change);
+            }
+            if (candidate.header.source && !candidate.header.legacy_no_source_evidence) {
+                capture::observe(publication->observations,
+                                 source_frontier(*candidate.header.source));
             }
             for (const auto &write : candidate.writes) {
                 publication->touched.push_back(write.slot);
@@ -4919,6 +5365,7 @@ template <class Factory> class BasicDatabase {
                                                               {},
                                                               candidate.header.transaction,
                                                               candidate.header.before});
+                parent_publication->capture = candidate.base->version();
                 parent_publication->base.assign(layers.begin() + 1, layers.end());
                 Layout::publication(*candidate.parent_writer, candidate.header.transaction,
                                     candidate.header.before);
@@ -4979,11 +5426,10 @@ template <class Factory> class BasicDatabase {
             if constexpr (requires { state_->factory.check_write(); }) {
                 state_->factory.check_write();
             }
-            if (!unit_definition.parent || unit_definition.creation_version.empty() ||
-                state_->units.contains(unit_definition.id)) {
+            if (unit_definition.links.empty() || state_->units.contains(unit_definition.id)) {
                 inconsistent();
             }
-            const auto parent = state_->ensure_unlocked(*unit_definition.parent);
+            const auto parent = state_->ensure_unlocked(*unit_definition.owner());
             const auto place = std::ranges::find(parent->child_ids, unit_definition.id);
             if (place == parent->child_ids.end()) {
                 inconsistent();
@@ -4993,22 +5439,29 @@ template <class Factory> class BasicDatabase {
             if (unit_definition.label != parent->label + "." + std::to_string(ordinal)) {
                 inconsistent();
             }
-            const auto birth =
-                state_->historical(parent, core::Version(unit_definition.creation_version));
+            const auto registered = UnitMetadata<Storage>::child_definition(parent->latest->storage,
+                                                                            unit_definition.id);
+            if (!registered || *registered != unit_definition) {
+                inconsistent();
+            }
+            for (const auto &link : unit_definition.links) {
+                (void)state_->historical(state_->ensure_unlocked(link.parent), link.capture);
+            }
+            auto layers = state_->birth_layers_unlocked(unit_definition);
             auto unit = std::make_shared<Unit>(
                 unit_definition.id, make_storage(*state_, unit_definition), unit_definition.label);
             unit->parent = parent;
-            unit->mode = unit_definition.mode;
-            unit->creation_base = birth.layers();
+            unit->links = unit_definition.links;
             auto writer = unit->storage.begin();
             auto publication =
                 std::make_shared<Publication>(Publication{State::admission_view(unit->storage),
                                                           core::ChangeNumber::before_first(),
-                                                          birth.layers(),
+                                                          std::move(layers),
                                                           {},
                                                           {},
                                                           {},
                                                           {}});
+            publication->capture = unit_definition.birth();
             unit->history.reserve(1);
             parent->children.reserve(parent->children.size() + 1);
             state_->units.emplace(unit->id, unit);
@@ -5102,6 +5555,40 @@ template <class Factory> class BasicDatabase {
     // asked about it after this object has been moved from.
     std::shared_ptr<read_index::ReadIndex> read_index_owner() const noexcept {
         return state_->read_index;
+    }
+
+    StructuralAudit audit_structural_bindings(const std::vector<core::Uuid> &scope = {}) const {
+        StructuralAudit result;
+        result.scope = scope;
+        std::lock_guard lock(state_->metadata);
+        const auto catalog = state_->catalog_unlocked(&result.missing);
+        if (scope.empty()) {
+            for (const auto &[id, evidence] : catalog) {
+                (void)evidence;
+                result.scope.push_back(id);
+            }
+            result.scope.insert(result.scope.end(), result.missing.begin(), result.missing.end());
+        } else {
+            std::erase_if(result.missing, [&](core::Uuid id) {
+                return std::ranges::find(scope,id) == scope.end();
+            });
+        }
+        for (const auto id : result.scope) {
+            if (std::ranges::find(result.missing, id) != result.missing.end()) {
+                continue;
+            }
+            try {
+                const auto view = state_->evidence_view(catalog, id);
+                result.captures.push_back(view.version());
+                const auto findings = structural_conflicts(view);
+                result.conflicts.insert(result.conflicts.end(), findings.begin(), findings.end());
+            } catch (const std::bad_alloc &) {
+                throw;
+            } catch (const std::exception &) {
+                result.missing.push_back(id);
+            }
+        }
+        return result;
     }
 
     core::Uuid uuid() const noexcept {

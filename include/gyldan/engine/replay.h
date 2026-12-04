@@ -36,7 +36,8 @@ template <class Mark> struct BasicReplayHeader {
     std::vector<core::Uuid> creations;
     core::CommitBody commit; // original owning commit, including decisions
     std::optional<std::string> root_name = std::nullopt;
-    std::optional<core::HandleMode> child_mode = std::nullopt;
+    std::vector<core::ParentLink> links{};
+    bool legacy_no_source_evidence = false;
 };
 
 using ReplayHeader = BasicReplayHeader<JournalMark>;
@@ -127,10 +128,17 @@ template <class Traits> auto validate(const BasicChangeRecords<Traits> &change) 
     case core::RecordKind::Child:
         header.kind = ReplayKind::child;
         recorded_handle = core::RecordFields::uuid(first.child->handle);
-        header.child_mode =
-            first.child->mode == 0 ? core::HandleMode::overlay : core::HandleMode::cow;
-        header.base = core::RecordFields::version(first.child->version);
-        if (change.handle != core::RecordFields::uuid(first.child->parents.front())) {
+        for (const auto &link : first.child->links) {
+            header.links.push_back(
+                {core::RecordFields::uuid(link.parent),
+                 link.mode == 0 ? core::HandleMode::overlay : core::HandleMode::cow,
+                 core::RecordFields::version(link.capture)});
+        }
+        if (header.links.empty() || change.handle != header.links.front().parent) {
+            inconsistent();
+        }
+        header.base = header.links.front().capture;
+        if (recorded_handle == change.handle) {
             inconsistent();
         }
         if (header.after_change != header.base->layers().front().change) {
@@ -151,6 +159,7 @@ template <class Traits> auto validate(const BasicChangeRecords<Traits> &change) 
         recorded_handle = core::RecordFields::uuid(first.merge->destination);
         header.base = core::RecordFields::version(first.merge->destination_version);
         header.source = core::RecordFields::version(first.merge->source_version);
+        header.legacy_no_source_evidence = first.merge->legacy_no_source_evidence.value_or(false);
         break;
     default:
         inconsistent();

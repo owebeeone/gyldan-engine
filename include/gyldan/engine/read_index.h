@@ -169,6 +169,8 @@ struct OrderedMapAddress {
     core::Uuid instance;
     std::string property;
 
+    std::string capture{};
+
     friend auto operator<=>(const OrderedMapAddress &, const OrderedMapAddress &) = default;
 };
 
@@ -262,6 +264,7 @@ struct SlotState {
     std::optional<core::KeyedPlacement> placement = std::nullopt;
     std::optional<core::ChangeNumber> run_start = std::nullopt;
     std::optional<core::LayerChange> continued_binding = std::nullopt;
+    std::optional<core::ChangeNumber> last_write = std::nullopt;
 };
 
 // The concept of an instance whose row is in the layer, if it has one there.

@@ -12,12 +12,14 @@
 #include <utility>
 #include <vector>
 #include <gyldan/engine/history.h>
+#include <gyldan/engine/capture/temporal.h>
 #include <gyldan/engine/model_view.h>
 
 namespace gyldan::engine {
 struct DatabaseHistorySelection {
     std::optional<core::Uuid> instance;
     std::vector<core::PropertyRef> properties;
+    bool local_only = false;
 };
 
 namespace database_history_detail {
@@ -191,8 +193,41 @@ template <class Storage, class Lookup> class DatabaseHistoryReader {
             : view_(std::move(view)), lookup_(std::move(lookup)), selection_(std::move(selection)),
               guard_(std::move(guard)) {
             for (const auto &layer : view_.layers()) {
-                frontier_.push_back({layer.handle, layer.change});
+                const auto prior = std::ranges::find(frontier_, layer.handle, &Coordinate::handle);
+                if (prior == frontier_.end()) {
+                    frontier_.push_back({layer.handle, layer.change});
+                } else {
+                    prior->change = std::max(prior->change, layer.change);
+                }
             }
+        }
+
+        bool receiver_bound() const {
+            return view_.layers().front().capture.has_value();
+        }
+
+        std::optional<std::size_t> next_index(std::span<const Coordinate> bounds) const {
+            std::call_once(order_->once, [&] {
+                order_->ranks =
+                    capture::temporal_ranks(view_.version(), [&](const auto &coordinate) {
+                        const auto point = get(coordinate);
+                        return UnitMetadata<Storage>::frontier(point->storage);
+                    });
+            });
+            std::optional<std::size_t> best;
+            std::size_t highest = 0;
+            for (std::size_t i = 0; i < bounds.size(); ++i) {
+                const auto point = bounds[i];
+                if (Traits::is_initial(point)) {
+                    continue;
+                }
+                const auto rank = order_->ranks.at({point.handle, point.change});
+                if (!best || rank > highest) {
+                    best = i;
+                    highest = rank;
+                }
+            }
+            return best;
         }
 
         std::span<const Coordinate> frontier() const {
@@ -215,6 +250,9 @@ template <class Storage, class Lookup> class DatabaseHistoryReader {
 
         bool touches(const Checkpoint &checkpoint) const {
             check();
+            if (selection_.local_only && checkpoint.at.handle != frontier_.front().handle) {
+                return false;
+            }
             const auto publication = get(checkpoint.at);
             return with_history(
                 checkpoint.at, publication, [&](const auto &creations, const auto &touched) {
@@ -238,6 +276,23 @@ template <class Storage, class Lookup> class DatabaseHistoryReader {
         Item state(std::span<const Coordinate> coordinates) const {
             check();
             std::vector<typename View::Layer> layers;
+            if (receiver_bound()) {
+                capture::Frontier bounds;
+                for (const auto &point : coordinates) {
+                    capture::observe(bounds, point);
+                }
+                const auto graph = capture::prefix(view_.version(), bounds);
+                for (const auto index : capture::precedence(graph)) {
+                    const auto point = graph.layer(index);
+                    layers.push_back({point.handle,
+                                      point.change,
+                                      get(point)->storage,
+                                      {},
+                                      capture::Subview(graph, index)});
+                }
+                return Item(View(std::move(layers), view_.database_identity()),
+                            {coordinates.begin(), coordinates.end()}, selection_, guard_);
+            }
             for (const auto &coordinate : coordinates) {
                 layers.push_back({coordinate.handle, coordinate.change, get(coordinate)->storage});
             }
@@ -255,6 +310,9 @@ template <class Storage, class Lookup> class DatabaseHistoryReader {
 
         bool equivalent(const Item &before, const Item &after) const {
             check();
+            if (selection_.local_only) {
+                return false;
+            }
             if (!selection_.instance) {
                 for (const auto &slot : selection_.properties) {
                     if (before.read(slot) != after.read(slot)) {
@@ -378,6 +436,13 @@ template <class Storage, class Lookup> class DatabaseHistoryReader {
         Lookup lookup_;
         DatabaseHistorySelection selection_;
         std::shared_ptr<const core::ViewGuard> guard_;
+
+        struct Order {
+            std::once_flag once;
+            capture::TemporalRanks ranks;
+        };
+
+        std::shared_ptr<Order> order_ = std::make_shared<Order>();
         std::vector<Coordinate> frontier_;
         std::shared_ptr<SelectorCache> selector_cache_ = std::make_shared<SelectorCache>();
     };
@@ -406,20 +471,22 @@ template <class Storage, class Lookup> class DatabaseHistoryReader {
 
 template <class Storage, class Lookup>
 auto make_instance_history(ModelView<Storage> view, Lookup lookup, core::Uuid instance,
-                           std::shared_ptr<const core::ViewGuard> guard = {}) {
+                           std::shared_ptr<const core::ViewGuard> guard = {},
+                           bool local_only = false) {
     DatabaseHistoryReader<Storage, Lookup> reader(std::move(view), std::move(lookup),
                                                   std::move(guard));
     return HistoryCursor<DatabaseHistoryTraits<Storage>, decltype(reader)>(
-        reader, DatabaseHistorySelection{instance, {}});
+        reader, DatabaseHistorySelection{instance, {}, local_only});
 }
 
 template <class Storage, class Lookup>
 auto make_property_history(ModelView<Storage> view, Lookup lookup, core::PropertyRef property,
-                           std::shared_ptr<const core::ViewGuard> guard = {}) {
+                           std::shared_ptr<const core::ViewGuard> guard = {},
+                           bool local_only = false) {
     DatabaseHistoryReader<Storage, Lookup> reader(std::move(view), std::move(lookup),
                                                   std::move(guard));
     return HistoryCursor<DatabaseHistoryTraits<Storage>, decltype(reader)>(
-        reader, DatabaseHistorySelection{std::nullopt, {std::move(property)}});
+        reader, DatabaseHistorySelection{std::nullopt, {std::move(property)}, local_only});
 }
 
 template <class Storage, class Lookup>

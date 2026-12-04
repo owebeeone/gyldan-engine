@@ -370,8 +370,8 @@ void adopted_publications_load_indexed_selectors_lazily_once_per_captured_cursor
         auto writer = unit.storage.begin();
         write(*writer);
         const engine::UnitDescriptor descriptor{
-            id(700),        {parent_unit_id, std::nullopt, core::HandleMode::overlay, "main", {}},
-            number(change), {},
+            id(700),        {parent_unit_id, {}, "main"},
+            number(change), core::Version::compose({parent_unit_id, number(change)}),
             false,          engine::ChildOrdinal::first()};
         engine::UnitMetadata<Storage>::write(*writer, descriptor, selectors);
         points->emplace(number(change),

@@ -199,7 +199,7 @@ template <class Traits = CoreJournalTraits> class BasicCaptureJournal {
             const auto [head, inserted] = state_->heads.try_emplace(handle_, before_);
             static_cast<void>(inserted);
             if (head->second != before_) {
-                throw core::WriterBusy();
+                throw core::WriterBusy(handle_);
             }
             state_->committed.push_back(std::move(candidate));
             head->second = after;

@@ -687,7 +687,7 @@ struct SharedFactory {
     Storage make(const engine::UnitDefinition &definition) const {
         auto storage = Factory{}.make(definition.id);
         state->units.insert_or_assign(definition.id, storage);
-        if (!definition.parent) {
+        if (!definition.owner()) {
             state->root = definition.id;
         }
         return storage;

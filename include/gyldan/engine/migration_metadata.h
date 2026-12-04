@@ -96,9 +96,9 @@ using core::Version;
 using namespace std::string_view_literals;
 
 constexpr std::string_view transition_format = "gyldan.migration.v1";
-constexpr std::string_view schema_format = "gyldan.migration_schema.v1";
-constexpr std::string_view binding_format = "gyldan.migration_binding.v1";
-constexpr std::string_view receipt_format = "gyldan.migration_applied.v1";
+constexpr std::string_view schema_format = "gyldan.migration_schema.v2";
+constexpr std::string_view binding_format = "gyldan.migration_binding.v2";
+constexpr std::string_view receipt_format = "gyldan.migration_applied.v2";
 
 struct VocabularyConcept {
     Uuid id;
@@ -418,18 +418,11 @@ inline std::vector<Uuid> decode_ids(json::Value item) {
 }
 
 inline Version decode_version(json::Value item) {
-    std::vector<core::LayerChange> result;
-    for (const auto value : item.as_array()) {
-        const auto pair = value.as_array();
-        if (pair.size() != json::ElementCount::elements(2)) {
-            invalid();
-        }
-        auto entry = pair.begin();
-        const auto handle = uuid((*entry).as_string());
-        const auto change = decimal<std::uint64_t>((*++entry).as_string());
-        result.push_back({handle, core::ChangeNumberCodec::from_external(change)});
+    try {
+        return Version::from_text(item.as_string());
+    } catch (const core::ValueError &) {
+        invalid();
     }
-    return Version(std::move(result));
 }
 
 inline PropertyDefinition decode_definition(json::Value item) {
@@ -492,7 +485,7 @@ inline std::vector<MigrationReadEvidence> decode_evidence(json::Value item) {
 }
 
 inline std::string evidence_bytes(const std::vector<MigrationReadEvidence> &rows) {
-    constexpr std::string_view prefix = R"(["gyldan.migration.read_set.v1",)";
+    constexpr std::string_view prefix = R"(["gyldan.migration.read_set.v2",)";
     auto bytes = encoding::read_set(rows);
     return bytes.substr(prefix.size(), bytes.size() - prefix.size() - 1);
 }
@@ -516,7 +509,12 @@ auto canonical(std::string_view bytes, Decode decode, Encode encode) {
 }
 
 inline Version version(std::string_view bytes) {
-    return canonical(bytes, decode_version, encoding::version);
+    check_size(bytes, metadata_limit);
+    try {
+        return Version::from_text(bytes);
+    } catch (const core::ValueError &) {
+        invalid();
+    }
 }
 
 inline Graph graph(std::string_view bytes) {
@@ -773,41 +771,24 @@ inline bool same_snapshot(const MigrationSchemaSnapshot &a, const MigrationSchem
 }
 
 inline bool advances_layer(const Version &before, const Version &after, Uuid publisher) {
-    const auto &old_layers = before.layers();
-    const auto &new_layers = after.layers();
-    if (old_layers.size() != new_layers.size()) {
-        return false;
-    }
-    bool found_publisher = false;
-    for (std::size_t i = 0; i < old_layers.size(); ++i) {
-        const auto &old_layer = old_layers[i];
-        const auto &new_layer = new_layers[i];
-        if (old_layer.handle != new_layer.handle) {
-            return false;
+    for (const auto index : capture::live_nodes(before)) {
+        if (before.layer(index).handle != publisher) {
+            continue;
         }
-        if (old_layer.handle == publisher) {
-            found_publisher = true;
-            if (new_layer.change <= old_layer.change ||
-                core::ChangeNumberCodec::to_external(new_layer.change) -
-                        core::ChangeNumberCodec::to_external(old_layer.change) !=
-                    1) {
-                return false;
-            }
-        } else if (old_layer.change != new_layer.change) {
-            return false;
-        }
+        const auto current = before.subview(index);
+        const auto next = capture::at_change(current, current.layers().front().change.next());
+        return after == capture::replace_live(before, next);
     }
-    return found_publisher;
+    return false;
 }
 
 inline bool exact_suffix(const Version &descendant, const Version &ancestor) {
-    const auto &layers = descendant.layers();
-    const auto &suffix = ancestor.layers();
-    return layers.size() >= suffix.size() &&
-           std::ranges::equal(
-               std::ranges::subrange(layers.end() - static_cast<std::ptrdiff_t>(suffix.size()),
-                                     layers.end()),
-               suffix);
+    for (std::size_t i = 0; i < descendant.graph().nodes.size(); ++i) {
+        if (descendant.layer(i) == ancestor.layers().front() && descendant.subview(i) == ancestor) {
+            return true;
+        }
+    }
+    return false;
 }
 
 inline void validate_binding(const StoredTransition &step, const StoredBinding &item) {
@@ -963,8 +944,8 @@ inline const StoredBinding *binding_for(const StoredTransition &step, Uuid handl
 
 inline const StoredBinding *binding_in_ancestry(const StoredTransition &step,
                                                 const core::Version &view) {
-    for (const auto &layer : view.layers()) {
-        if (const auto *binding = binding_for(step, layer.handle)) {
+    for (const auto index : capture::live_nodes(view)) {
+        if (const auto *binding = binding_for(step, view.layer(index).handle)) {
             return binding;
         }
     }
@@ -1004,20 +985,7 @@ inline bool compatible_tail(const Graph &before, const Graph &after,
 }
 
 inline bool version_contains(const core::Version &capture, const core::Version &required) {
-    const auto &layers = capture.layers();
-    const auto &ancestry = required.layers();
-    if (layers.size() < ancestry.size()) {
-        return false;
-    }
-    const auto offset = layers.size() - ancestry.size();
-    for (std::size_t index = 0; index < ancestry.size(); ++index) {
-        const auto &visible = layers[index + offset];
-        const auto &needed = ancestry[index];
-        if (visible.handle != needed.handle || visible.change < needed.change) {
-            return false;
-        }
-    }
-    return true;
+    return engine::capture::covers(capture, required);
 }
 
 template <class View>
@@ -1105,7 +1073,7 @@ void add_schema(MetadataBatch &batch, const View &view, const MigrationSchemaSna
     batch.instances.push_back({snapshot.id, migration_schema_concept});
     batch.put(snapshot.id, "format", text(schema_format));
     batch.put(snapshot.id, "concept", Value::reference(snapshot.subject_concept));
-    batch.put(snapshot.id, "view", text(encoding::version(snapshot.anchor)));
+    batch.put(snapshot.id, "view", text(snapshot.anchor.to_text()));
     batch.put(snapshot.id, "graph", text(encoding::graph(snapshot.graph)));
     batch.put(snapshot.id, "digest", text(encoding::hex(snapshot.digest)));
 }
@@ -1166,7 +1134,7 @@ MetadataBatch transition_batch(const View &view, const StoredTransition &step) {
         batch.put(item.id, "handle_uuid", text(item.handle.text()));
         batch.put(item.id, "source_schema", Value::reference(item.source.id));
         batch.put(item.id, "target_schema", Value::reference(item.target.id));
-        batch.put(item.id, "source_version", text(encoding::version(item.source_version)));
+        batch.put(item.id, "source_version", text(item.source_version.to_text()));
         batch.put(item.id, "role", text(role_name(item.role)));
         batch.put(item.id, "closed", Value::boolean(item.closed));
         batch.put(item.id, "topology_digest", text(encoding::hex(item.topology_digest)));
@@ -1393,7 +1361,7 @@ template <class View> MetadataBatch receipt_batch(const View &view, const Applie
         batch.put(item.id, "source_schema", Value::reference(*item.source_schema));
     }
     if (item.source_version) {
-        batch.put(item.id, "source_version", text(encoding::version(*item.source_version)));
+        batch.put(item.id, "source_version", text(item.source_version->to_text()));
     }
     if (item.runtime_digest) {
         batch.put(item.id, "runtime_digest", text(encoding::hex(*item.runtime_digest)));

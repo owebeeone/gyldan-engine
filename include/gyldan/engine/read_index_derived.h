@@ -127,6 +127,7 @@ template <class Generation> struct LayerSchemaState {
     core::Uuid handle;
     Generation generation;
     core::ChangeNumber epoch;
+    std::string capture{};
 
     friend auto operator<=>(const LayerSchemaState &, const LayerSchemaState &) = default;
 };

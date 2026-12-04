@@ -503,13 +503,15 @@ report_row(const Prepared<View> &prepared, const PinnedView<View> &view, Migrati
 
 template <class View>
 void check_structural_fallback(Prepared<View> &prepared, PinnedView<View> &child) {
-    if (child.topology.mode != "overlay") {
-        return;
-    }
     std::set<std::pair<Uuid, std::string>> reported;
-    for (const auto &layer : child.view.layers() | std::views::drop(1)) {
+    const auto &version = child.topology.version;
+    for (const auto index : capture::live_nodes(version)) {
+        if (index == version.graph().nodes.size() - 1) {
+            continue;
+        }
+        const auto ancestor_id = version.layer(index).handle;
         const auto found = std::ranges::find_if(
-            prepared.views, [&](const auto &pin) { return pin.topology.handle == layer.handle; });
+            prepared.views, [&](const auto &pin) { return pin.topology.handle == ancestor_id; });
         if (found == prepared.views.end() || !found->target) {
             continue;
         }
@@ -532,16 +534,14 @@ void check_structural_fallback(Prepared<View> &prepared, PinnedView<View> &child
                 const auto *old_parent = binding(previous, name);
                 const auto *new_parent = binding(ancestor, name);
                 if (new_parent && new_local && !copy_compatible(new_local, new_parent) &&
-                    (!old_parent || !old_local || copy_compatible(old_local, old_parent)) &&
+                    (!old_parent || !old_local || !copy_compatible(old_local, new_local) ||
+                     !copy_compatible(old_parent, new_parent)) &&
                     reported.emplace(before.concept_id, name).second) {
                     child.issues.push_back(
                         report_row(prepared, child, MigrationOutcome::repair_required,
                                    "migration_conflict", true, {}, before.concept_id, new_local));
                 }
             }
-        }
-        if (found->topology.mode == "cow") {
-            break;
         }
     }
 }

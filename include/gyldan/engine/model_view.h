@@ -14,6 +14,7 @@
 #include <vector>
 #include <gyldan/core/cursor.h>
 #include <gyldan/engine/model_layout.h>
+#include <gyldan/engine/capture/graph.h>
 #include <gyldan/engine/pending_trie.h>
 #include <gyldan/engine/read_index.h>
 #include <gyldan/engine/schema.h>
@@ -199,6 +200,7 @@ template <class Storage> class ModelView {
         core::ChangeNumber change;
         typename Storage::View storage;
         read_index::Stamp stamp{};
+        capture::Subview capture{};
     };
 
     ModelView(std::vector<Layer> layers, core::DatabaseIdentity database,
@@ -324,7 +326,17 @@ template <class Storage> class ModelView {
     ModelView with_publisher_delta(const ModelView &publisher_base, core::ChangeNumber change,
                                    std::shared_ptr<const PendingDelta> delta) const {
         const auto publisher = publisher_base.layers_.front().handle;
-        const auto where = std::ranges::find(layers_, publisher, &Layer::handle);
+        const auto version = this->version();
+        const auto live = capture::live_nodes(version);
+        const auto index = std::ranges::find_if(
+            live, [&](auto i) { return version.layer(i).handle == publisher; });
+        if (index == live.end()) {
+            return *this;
+        }
+        const auto selected = version.subview(*index);
+        const auto where = std::ranges::find_if(layers_, [&](const auto &layer) {
+            return layer.handle == publisher && (!layer.capture || *layer.capture == selected);
+        });
         if (where == layers_.end()) {
             throw base::Damaged(base::Damage::inconsistent, "missing activation publisher");
         }
@@ -341,11 +353,21 @@ template <class Storage> class ModelView {
     }
 
     core::Version version() const {
-        std::vector<core::LayerChange> result;
-        for (const auto &layer : layers_) {
-            result.push_back({layer.handle, layer.change});
+        if (layers_.empty()) {
+            throw core::ValueError(core::ValueFault::invalid_version);
         }
-        return core::Version(std::move(result));
+        if (layers_.front().capture) {
+            return capture::at_change(*layers_.front().capture, layers_.front().change);
+        }
+        // Explicitly stacked raw storage layers (without a hydrated graph)
+        // are an overlay stack in the order supplied by the caller.
+        auto it = layers_.rbegin();
+        auto graph = core::Version::compose({it->handle, it->change});
+        while (++it != layers_.rend()) {
+            graph = core::Version::compose({it->handle, it->change},
+                                           {{core::HandleMode::overlay, graph}});
+        }
+        return graph;
     }
 
     core::ViewIdentity view_identity() const {
@@ -403,37 +425,115 @@ template <class Storage> class ModelView {
         throw core::KeyError(core::KeyFault::unknown_instance);
     }
 
-    ResolvedSlot resolve_slot(core::Uuid instance, std::string_view property,
-                              const core::Key &key, bool binding_proof = false) const {
+    ResolvedSlot resolve_slot(core::Uuid instance, std::string_view property, const core::Key &key,
+                              bool binding_proof = false,
+                              capture::TraversalWork *work = nullptr) const {
         core::require_property_name(property);
         const core::PropertyRef slot{instance, std::string(property), key};
+
+        struct Candidate {
+            const Layer *layer;
+            core::ChangeNumber write;
+            ResolvedSlot slot;
+            std::size_t first;
+            capture::Frontier past;
+            bool projected = false;
+        };
+
+        std::map<core::Uuid, const Layer *> latest;
+        for (const auto &layer : layers_) {
+            const auto [it, inserted] = latest.emplace(layer.handle, &layer);
+            if (!inserted && it->second->change < layer.change) {
+                it->second = &layer;
+            }
+        }
+        std::vector<Candidate> candidates;
         for (std::size_t index = 0; index < layers_.size(); ++index) {
             const auto &layer = layers_[index];
             if (index == pending_position_ && pending_) {
                 const auto encoded = model_detail::pending_slot_key(slot);
                 if (const auto found = pending_->slots.find(encoded)) {
-                    if (!binding_proof) {
-                        return {found->value, layer.handle, found->placement};
+                    const auto change = pending_change_ ? *pending_change_ : layer.change.next();
+                    ResolvedSlot staged{found->value, layer.handle, found->placement};
+                    if (binding_proof) {
+                        const auto local = layer_slot(layer, slot);
+                        if (found->value == local.value && local.run_start) {
+                            staged.run_start = local.run_start;
+                            staged.continued_binding = local.continued_binding;
+                        } else {
+                            staged.run_start = change;
+                            if (model_detail::schema_link(slot, found->value)) {
+                                const auto before =
+                                    pending_binding_base_ ? *pending_binding_base_ : committed();
+                                staged.continued_binding =
+                                    before.continued_link_binding(slot, found->value);
+                            }
+                        }
                     }
-                    const auto local = layer_slot(layer, slot);
-                    if (found->value == local.value && local.run_start) {
-                        return {found->value, layer.handle, found->placement,
-                                local.run_start, local.continued_binding};
+                    if (index == 0 || !layers_.front().capture) {
+                        return staged;
                     }
-                    const auto run = pending_change_ ? *pending_change_ : layer.change.next();
-                    std::optional<core::LayerChange> continued;
-                    if (model_detail::schema_link(slot, found->value)) {
-                        const auto before = pending_binding_base_ ? *pending_binding_base_ : committed();
-                        continued = before.continued_link_binding(slot, found->value);
+                    capture::Frontier past;
+                    if (pending_binding_base_) {
+                        const auto base = pending_binding_base_->version();
+                        for (const auto &observed : base.layers()) {
+                            capture::observe(past, observed);
+                        }
                     }
-                    return {found->value, layer.handle, found->placement, run, continued};
+                    candidates.push_back(
+                        {&layer, change, std::move(staged), index, std::move(past), true});
+                    continue;
                 }
             }
-            auto found = layer_slot(layer, slot);
-            if (found.found) {
-                return {std::move(found.value), layer.handle, found.placement,
-                        found.run_start, found.continued_binding};
+            if (latest.at(layer.handle) != &layer) {
+                continue;
             }
+            if (work) {
+                ++work->local_slots;
+            }
+            auto found = layer_slot(layer, slot);
+            if (!found.found) {
+                continue;
+            }
+            ResolvedSlot resolved{std::move(found.value), layer.handle, found.placement,
+                                  found.run_start, found.continued_binding};
+            if (index == 0 || !layers_.front().capture) {
+                return resolved;
+            }
+            const auto write = found.last_write.value_or(layer.change);
+            const auto first = std::ranges::find_if(layers_, [&](const Layer &at) {
+                return at.handle == layer.handle && at.change >= write;
+            });
+            candidates.push_back({&layer,
+                                  write,
+                                  std::move(resolved),
+                                  static_cast<std::size_t>(first - layers_.begin()),
+                                  {}});
+        }
+        if (candidates.size() == 1) {
+            return candidates.front().slot;
+        }
+        for (auto &candidate : candidates) {
+            if (candidate.projected) {
+                continue;
+            }
+            const auto publication = numbered_root(*candidate.layer, candidate.write).first;
+            candidate.past = UnitMetadata<Storage>::frontier(publication.storage);
+        }
+        const Candidate *winner = nullptr;
+        for (const auto &candidate : candidates) {
+            const bool superseded = std::ranges::any_of(candidates, [&](const Candidate &other) {
+                const auto bound = other.past.find(candidate.layer->handle);
+                return other.layer->handle == candidate.layer->handle
+                           ? other.write > candidate.write
+                           : bound != other.past.end() && bound->second >= candidate.write;
+            });
+            if (!superseded && (!winner || candidate.first < winner->first)) {
+                winner = &candidate;
+            }
+        }
+        if (winner) {
+            return winner->slot;
         }
         return {};
     }
@@ -463,30 +563,27 @@ template <class Storage> class ModelView {
     std::vector<core::Key> keys(core::Uuid instance, std::string_view property) const {
         core::require_property_name(property);
         (void)concept_of(instance);
-        std::vector<core::Key> seen, result;
-        const auto accept = [&](const core::PropertyRef &slot, bool present) {
-            if (std::ranges::find(seen, slot.key) != seen.end()) {
-                return;
-            }
-            seen.push_back(slot.key);
-            // Single-valued data has no keyed entry in keys() (ENG-113).
-            if (present && !slot.key.is_none()) {
-                result.push_back(slot.key);
+        std::set<core::Key> candidates;
+        const auto add = [&](const core::PropertyRef &slot) {
+            if (!slot.key.is_none()) {
+                candidates.insert(slot.key);
             }
         };
-        for (std::size_t index = 0; index < layers_.size(); ++index) {
-            const auto &layer = layers_[index];
-            if (index == pending_position_ && pending_) {
-                const auto prefix = model_detail::pending_slot_prefix(instance, property);
-                pending_->slots.for_prefix(prefix, [&](const SlotDelta &slot) {
-                    accept(slot.slot, slot.value.has_value());
-                });
-            }
+        if (pending_) {
+            const auto prefix = model_detail::pending_slot_prefix(instance, property);
+            pending_->slots.for_prefix(prefix, [&](const SlotDelta &slot) { add(slot.slot); });
+        }
+        for (const auto &layer : layers_) {
             for (const auto &row : layer_listing(layer, instance, property)) {
-                accept(row.slot, !row.tombstone);
+                add(row.slot);
             }
         }
-        std::ranges::sort(result);
+        std::vector<core::Key> result;
+        for (const auto &key : candidates) {
+            if (resolve_slot(instance, property, key).value) {
+                result.push_back(key);
+            }
+        }
         return result;
     }
 
@@ -668,10 +765,45 @@ template <class Storage> class ModelView {
     }
 
     ModelView scope_view(std::size_t start) const {
-        ModelView result(std::vector<Layer>(layers_.begin() + start, layers_.end()), database_);
-        if (pending_ && pending_position_ >= start) {
+        if (start == 0) {
+            return *this;
+        }
+        const auto &root = layers_.at(start);
+        std::vector<Layer> layers;
+        std::optional<std::size_t> pending_position;
+        if (root.capture) {
+            const auto &graph = root.capture.graph();
+            for (const auto i : capture::precedence(graph, root.capture.index())) {
+                const auto point = graph.layer(i);
+                const auto found = std::ranges::find_if(layers_, [&](const auto &layer) {
+                    if (layer.handle != point.handle || layer.change != point.change ||
+                        !layer.capture) {
+                        return false;
+                    }
+                    if (&layer.capture.graph().graph() == &graph.graph()) {
+                        return layer.capture.index() == i;
+                    }
+                    return *layer.capture == graph.subview(i);
+                });
+                if (found == layers_.end()) {
+                    throw base::Damaged(base::Damage::inconsistent,
+                                        "subview missing from read plan");
+                }
+                if (static_cast<std::size_t>(found - layers_.begin()) == pending_position_) {
+                    pending_position = layers.size();
+                }
+                layers.push_back(*found);
+            }
+        } else {
+            layers.assign(layers_.begin() + start, layers_.end());
+            if (pending_position_ >= start) {
+                pending_position = pending_position_ - start;
+            }
+        }
+        ModelView result(std::move(layers), database_);
+        if (pending_ && pending_position) {
             result.pending_ = pending_;
-            result.pending_position_ = pending_position_ - start;
+            result.pending_position_ = *pending_position;
             result.pending_change_ = pending_change_;
             result.pending_binding_base_ = pending_binding_base_;
             result.selection_.reset();
@@ -714,28 +846,25 @@ template <class Storage> class ModelView {
         return std::move(*result);
     }
 
-    bool contains_ancestor_capture(std::span<const core::LayerChange> ancestors) const {
-        if (ancestors.size() + 1 != layers_.size()) {
-            throw base::Damaged(base::Damage::inconsistent, "binding continuation ancestry");
-        }
-        bool contained = true;
-        for (std::size_t index = 0; index < ancestors.size(); ++index) {
-            if (ancestors[index].handle != layers_[index + 1].handle) {
-                throw base::Damaged(base::Damage::inconsistent, "binding continuation ancestor");
-            }
-            contained = contained && ancestors[index].change <= layers_[index + 1].change;
-        }
-        return contained;
-    }
-
-    std::optional<ModelView> captured_publication(Layer own,
-        std::span<const core::LayerChange> ancestors) const {
-        if (!contains_ancestor_capture(ancestors)) {
+    std::optional<ModelView> captured_publication(Layer own, const core::Version &version) const {
+        if (!capture::at_least(this->version(), version)) {
             return std::nullopt;
         }
-        std::vector<Layer> layers{std::move(own)};
-        for (std::size_t index = 0; index < ancestors.size(); ++index) {
-            layers.push_back(numbered_root(layers_[index + 1], ancestors[index].change).first);
+        std::vector<Layer> layers;
+        for (const auto index : capture::precedence(version)) {
+            const auto point = version.layer(index);
+            auto selected = own;
+            if (index + 1 != version.graph().nodes.size()) {
+                const auto source = std::ranges::find_if(layers_, [&](const auto &item) {
+                    return item.handle == point.handle && item.change >= point.change;
+                });
+                if (source == layers_.end()) {
+                    return std::nullopt;
+                }
+                selected = numbered_root(*source, point.change).first;
+            }
+            selected.capture = capture::Subview(version, index);
+            layers.push_back(std::move(selected));
         }
         return ModelView(std::move(layers), database_);
     }
@@ -745,7 +874,7 @@ template <class Storage> class ModelView {
             takeover == (pending_change_ ? *pending_change_ : layers_.front().change.next())) {
             auto before = pending_binding_base_ ? *pending_binding_base_ : committed();
             const auto captured = before.version();
-            if (contains_ancestor_capture(std::span(captured.layers()).subspan(1))) {
+            if (capture::at_least(version(), captured)) {
                 return before;
             }
             return std::nullopt;
@@ -753,7 +882,8 @@ template <class Storage> class ModelView {
         const auto [own, published] = numbered_root(layers_.front(), takeover);
         const auto previous = core::ChangeNumberCodec::from_external(
             core::ChangeNumberCodec::to_external(takeover) - 1);
-        return captured_publication(numbered_root(own, previous).first, published.base);
+        return captured_publication(numbered_root(own, previous).first,
+                                    capture::at_change(published.version(), previous));
     }
 
     static bool same_map_definition(const core::PropertyDefinition &a,
@@ -785,7 +915,7 @@ template <class Storage> class ModelView {
             return std::nullopt;
         }
         const auto earlier = lower.captured_publication(
-            numbered_root(lower.layers_.front(), cut.front().change).first, std::span(cut).subspan(1));
+            numbered_root(lower.layers_.front(), cut.front().change).first, activation.before);
         if (!earlier) {
             return std::nullopt;
         }
@@ -806,7 +936,8 @@ template <class Storage> class ModelView {
             });
         };
         for (auto layer = layers_.begin(); layer != prefix_end; ++layer) {
-            if (!within_cut(UnitMetadata<Storage>::require(layer->storage).definition.creation_version)) {
+            if (!within_cut(
+                    UnitMetadata<Storage>::require(layer->storage).definition.birth().layers())) {
                 return std::nullopt;
             }
         }
@@ -819,7 +950,8 @@ template <class Storage> class ModelView {
                 upper_source = true;
                 const auto pending = pending_ && layer == layers_.begin() + pending_position_ &&
                     point.change == (pending_change_ ? *pending_change_ : layer->change.next());
-                if (pending || !within_cut(numbered_root(*layer, point.change).second.base)) {
+                if (pending ||
+                    !within_cut(numbered_root(*layer, point.change).second.ancestors())) {
                     return std::nullopt;
                 }
             } else if (!within_cut(std::span(&point, 1))) {
@@ -1047,9 +1179,7 @@ template <class Storage> class ModelView {
             if (activation->owner.handle != layer.handle || activation->owner.change > through) {
                 throw base::Damaged(base::Damage::inconsistent, "activation owner coordinate");
             }
-            const auto &before = activation->before.layers();
-            if (contains_ancestor_capture(std::span(before).subspan(1)) &&
-                before.front().change <= head.change) {
+            if (capture::at_least(version(), activation->before)) {
                 return activation;
             }
             if (activation->binding == binding && layer.handle != head.handle) {
@@ -1068,42 +1198,34 @@ template <class Storage> class ModelView {
 
     std::optional<ModelView> activation_predecessor(const ActivationPredecessor &point,
                                                     const Layer *archived = nullptr) const {
-        const auto owner = std::ranges::find(layers_, point.publisher, &Layer::handle);
-        const auto &before = point.before.layers();
-        const auto cut = std::ranges::find(before, point.publisher, &core::LayerChange::handle);
-        const auto suffix = std::ranges::subrange(cut, before.end());
-        if (!std::ranges::equal(std::ranges::subrange(owner, layers_.end()), suffix,
-                                {}, &Layer::handle, &core::LayerChange::handle)) {
-            throw base::Damaged(base::Damage::inconsistent, "activation predecessor ancestry");
-        }
-        const auto fits_cut = [&](std::span<const core::LayerChange> coordinates) {
-            return std::ranges::none_of(coordinates, [&](const auto &coordinate) {
-                const auto bound = std::ranges::find(suffix, coordinate.handle, &core::LayerChange::handle);
-                return bound != suffix.end() && bound->change < coordinate.change;
-            });
-        };
-        for (auto upper = layers_.begin(); upper != owner; ++upper) {
-            const auto &published = numbered_root(*upper, upper->change).second;
-            if (!fits_cut(published.base) || !fits_cut(published.definition.creation_version)) {
-                return std::nullopt;
-            }
-        }
-        std::vector<Layer> earlier(layers_.begin(), owner);
-        auto coordinate = cut;
-        bool earlier_cut = false;
-        for (auto lower = owner; lower != layers_.end(); ++lower, ++coordinate) {
-            if (coordinate->change > lower->change) {
-                return std::nullopt;
-            }
-            earlier_cut = earlier_cut || coordinate->change < lower->change;
-            earlier.push_back(archived && lower == owner ? *archived
-                : numbered_root(*lower, coordinate->change).first);
-        }
-        if (!earlier_cut) {
+        const auto source = point.before.ancestor(point.publisher);
+        const auto upper = version();
+        const auto earlier = capture::replace_live(upper, source);
+        if (upper == earlier || !capture::at_least(upper, earlier)) {
             return std::nullopt;
         }
-        // Keep the selected upper roots and use only the bounded earlier suffix.
-        return ModelView(std::move(earlier), database_);
+        std::vector<Layer> layers;
+        for (const auto index : capture::precedence(earlier)) {
+            const auto at = earlier.layer(index);
+            const auto selected = std::ranges::find_if(layers_, [&](const Layer &layer) {
+                return layer.handle == at.handle && layer.change >= at.change;
+            });
+            if (selected == layers_.end()) {
+                return std::nullopt;
+            }
+            auto local = archived && at.handle == point.publisher && archived->change == at.change
+                             ? *archived
+                             : numbered_root(*selected, at.change).first;
+            const auto descriptor = UnitMetadata<Storage>::require(local.storage);
+            const auto subview = earlier.subview(index);
+            if (!capture::at_least(subview, descriptor.definition.birth()) ||
+                !capture::at_least(subview, descriptor.version())) {
+                return std::nullopt;
+            }
+            local.capture = subview;
+            layers.push_back(std::move(local));
+        }
+        return ModelView(std::move(layers), database_);
     }
 
     std::optional<core::MapPlacement> retained_lower_activation(const core::PropertyRef &slot,
@@ -1140,8 +1262,8 @@ template <class Storage> class ModelView {
             };
             for (const auto &upper : std::span(layers_).first(index)) {
                 const auto published = numbered_root(upper, upper.change).second;
-                include(published.base);
-                include(published.definition.creation_version);
+                include(published.ancestors());
+                include(published.definition.birth().layers());
             }
             auto change = head.change;
             // This scope no longer exposes the map. Its numbered roots may
@@ -1150,9 +1272,7 @@ template <class Storage> class ModelView {
                  storage && !storage->empty() && change >= floor;) {
                 const auto [archived, published] = numbered_root(
                     Layer{head.handle, change, *storage}, change);
-                std::vector<core::LayerChange> coordinates{{head.handle, change}};
-                coordinates.insert(coordinates.end(), published.base.begin(), published.base.end());
-                const ActivationPredecessor point{head.handle, core::Version(std::move(coordinates))};
+                const ActivationPredecessor point{head.handle, published.version()};
                 if (const auto before = activation_predecessor(point, &archived)) {
                     const auto before_lower = before->scope_view(index);
                     const auto old = before_lower.collection_definition(slot.instance, slot.property);
@@ -1199,7 +1319,8 @@ template <class Storage> class ModelView {
         if (published.definition.id != owner.handle || published.change > owner.change) {
             throw base::Damaged(base::Damage::inconsistent, "raw incarnation birth");
         }
-        const auto capture = captured_publication({owner.handle, published.change, *birth}, published.base);
+        const auto capture =
+            captured_publication({owner.handle, published.change, *birth}, published.version());
         if (!capture) {
             return false;
         }
@@ -1402,6 +1523,7 @@ template <class Storage> class ModelView {
             return compute();
         }
         read_index::OrderedMapAddress address{{}, instance, std::string(property)};
+        address.capture = mixed_cache_key();
         address.layers.reserve(layers_.size());
         for (const auto &layer : layers_) {
             if (!layer.stamp.index_for(layer.handle, layer.change) || layer.stamp.shared() != counters_) {
@@ -1592,7 +1714,11 @@ template <class Storage> class ModelView {
     // The one way a layer's change is renamed. The result names a change its
     // storage does not hold, so it carries no stamp.
     static Layer renamed(const Layer &layer, core::ChangeNumber change) {
-        return Layer{layer.handle, change, layer.storage, {}};
+        auto result = Layer{layer.handle, change, layer.storage, {}, {}};
+        if (layer.capture) {
+            result.capture = capture::at_change(*layer.capture, change);
+        }
+        return result;
     }
 
     // The layer's index, if its stamp attests it. An unstamped or altered
@@ -1623,8 +1749,9 @@ template <class Storage> class ModelView {
     read_index::SlotState layer_slot(const Layer &layer, const core::PropertyRef &slot) const {
         const auto direct = [&] {
             auto found = Layout::slot(layer.storage, slot);
-            return read_index::SlotState{found.found, found.tombstone, std::move(found.value),
-                                         found.placement, found.run_start, found.continued_binding};
+            return read_index::SlotState{found.found,     found.tombstone, std::move(found.value),
+                                         found.placement, found.run_start, found.continued_binding,
+                                         found.last_write};
         };
         if (auto *index = index_of(layer)) {
             if (auto kept = index->read(read_index::SlotAt{slot}, layer.stamp.claim(),
@@ -1720,9 +1847,22 @@ template <class Storage> class ModelView {
         }
     }
 
+    std::string mixed_cache_key() const {
+        if (!layers_.front().capture) {
+            return {};
+        }
+        const auto &graph = *layers_.front().capture;
+        if (!std::ranges::any_of(graph.graph().nodes,
+                                 [](const auto &node) { return node.links.size() > 1; })) {
+            return {};
+        }
+        return graph.to_text();
+    }
+
     std::shared_ptr<read_index::DerivedSet> select_derived() const {
         try {
             typename decltype(counters_->derived)::State state;
+
             for (const auto &layer : layers_) {
                 auto *index = layer.stamp.index_for(layer.handle, layer.change);
                 if (!index) {
@@ -1736,6 +1876,7 @@ template <class Storage> class ModelView {
                 }
                 state.push_back({layer.handle, position->generation, position->epoch});
             }
+            state.front().capture = mixed_cache_key();
             return counters_->derived.select(state);
         } catch (...) {
             // Selection is an optimisation. A view that cannot select reads

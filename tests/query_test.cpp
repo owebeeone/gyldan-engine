@@ -161,8 +161,8 @@ struct Counts {
 
 core::ViewIdentity view(core::DatabaseIdentity database, bool pending = false, bool later = false) {
     return {std::move(database),
-            core::Version({{id(900), later ? core::ChangeNumber::first().next()
-                                           : core::ChangeNumber::first()}}),
+            core::Version::compose({id(900), later ? core::ChangeNumber::first().next()
+                                                   : core::ChangeNumber::first()}),
             pending ? std::optional(id(901)) : std::nullopt};
 }
 

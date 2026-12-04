@@ -288,6 +288,12 @@ class UnitStorage {
             return root_.is_null();
         }
 
+        // A detached empty model can borrow an existing storage pin while a
+        // prospective unit is validated, before its factory creates files.
+        View empty_model() const {
+            return View(context_, view_, {}, {});
+        }
+
         base::ByteCount payload_limit() const noexcept {
             return storage_detail::value_payload_limit(context_->table.largest_object());
         }
