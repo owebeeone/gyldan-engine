@@ -212,6 +212,8 @@ void interned_reference_cells_and_binary_names_have_canonical_layout() {
     const std::string binary_name("n\0ame", 5);
     write(*writer, id(3), binary_name, Value::string(std::string("v\0alue", 6)),
           Key::text(std::string("k\0ey", 4)));
+    write(*writer, id(3), "payload", Value::bytes({0x00, 0x80, 0xff}));
+    write(*writer, id(6), "payload", Value::bytes({}));
     const auto second = writer->commit();
     const auto owner = *Layout::find_uuid(second, id(3));
     const auto property = *Layout::find_name(second, "ref");
@@ -226,6 +228,12 @@ void interned_reference_cells_and_binary_names_have_canonical_layout() {
     require(view.try_get(id(3), binary_name, Key::text(std::string("k\0ey", 4))) ==
                 Value::string(std::string("v\0alue", 6)),
             "binary property/key/value was truncated");
+    Storage reopened(unit.base);
+    const auto reopened_view = single(reopened.latest(), core::DatabaseIdentity::create());
+    require(reopened_view.try_get(id(3), "payload") == Value::bytes({0x00, 0x80, 0xff}) &&
+                reopened_view.try_get(id(6), "payload") == Value::bytes({}) &&
+                !reopened_view.try_get(id(8), "payload"),
+            "reopened byte strings lost content or collapsed with an absent slot");
     require(!single(first, core::DatabaseIdentity::create()).try_get(id(3), "ref"),
             "new cell changed held generation");
 }

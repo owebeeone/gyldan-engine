@@ -241,6 +241,8 @@ inline validator::Domain validator_domain(core::PropertyType type) {
     switch (type) {
     case core::PropertyType::string:
         return validator::Domain::text;
+    case core::PropertyType::bytes:
+        return validator::Domain::bytes;
     case core::PropertyType::number:
         return validator::Domain::number;
     case core::PropertyType::bigint:
@@ -261,6 +263,8 @@ inline validator::Value validator_value(const Value &value) {
     switch (value.kind()) {
     case core::ValueKind::text:
         return value.as_string();
+    case core::ValueKind::bytes:
+        return value.as_bytes();
     case core::ValueKind::integer:
         return core::NumericCodec::to_external(value.as_integer());
     case core::ValueKind::real:

@@ -10,7 +10,7 @@
 namespace gyldan::engine {
 
 template <class Traits = core::FoundationTraits> class ValueCodec {
-    enum class Kind : std::uint8_t { text = 1, integer, real, bigint, boolean, null, reference };
+    enum class Kind : std::uint8_t { text = 1, integer, real, bigint, boolean, null, reference, bytes };
     using Value = core::BasicValue<Traits>;
 
     static void word(base::Bytes &output, std::uint64_t bits) {
@@ -86,6 +86,11 @@ template <class Traits = core::FoundationTraits> class ValueCodec {
             }
             break;
         }
+        case core::ValueKind::bytes: {
+            result.push_back(static_cast<std::uint8_t>(Kind::bytes));
+            base::append(result, value.as_bytes());
+            break;
+        }
         }
         return result;
     }
@@ -152,6 +157,9 @@ template <class Traits = core::FoundationTraits> class ValueCodec {
             exact(bytes, base::ByteCount::bytes(id.size()));
             std::copy(bytes.begin(), bytes.end(), id.begin());
             return Value::reference(Traits::uuid_type::from_bytes(id));
+        }
+        case Kind::bytes: {
+            return Value::bytes(base::Bytes(bytes.begin(), bytes.end()));
         }
         }
         throw base::Damaged(base::Damage::unknown_kind);

@@ -374,6 +374,73 @@ void query_uses_exact_cross_numeric_comparison_without_narrowing() {
             "range inclusions or exact numeric comparison changed");
 }
 
+void substring_respects_value_kind_and_collection_look() {
+    auto model = world();
+    const auto chunks = id(109);
+    model->definition(chunks, "chunks", core::PropertyType::unknown);
+    model->set(chunks, "shape", Value::string("list"));
+    model->set(chunks, "element_type", Value::string("bytes"));
+    model->attach(person, "chunks", chunks);
+    model->set(first_instance_id, "payload", Value::bytes({0x01, 0x00, 0xff}));
+    model->set(derived, "payload", Value::bytes({}));
+    const auto index = Key::index(core::NumericCodec::position(0));
+    model->set(first_instance_id, "chunks", index, Value::bytes({0x01, 0x00, 0xff}));
+    model->set(derived, "chunks", index, Value::bytes({0x00, 0xff}));
+    const auto source = reader(model);
+    const auto needle = Value::bytes({0x00, 0xff});
+    const auto substring = Conditions::substring(needle);
+    require(run(source, Conditions::leaf("payload", substring)) == std::vector{first_instance_id},
+            "byte substring lost an embedded zero or non-UTF-8 byte");
+    require(run(source, Conditions::leaf("payload", Conditions::substring(Value::bytes({})))) ==
+                std::vector{first_instance_id, derived},
+            "empty substring failed on present bytes or matched an absent slot");
+    require(
+        run(source, Conditions::leaf("payload", Conditions::substring(Value::string("")))).empty(),
+        "text substring matched a bytes slot of unknown declared type");
+    require(run(source, Conditions::leaf("title", Conditions::substring(Value::string("ana")))) ==
+                std::vector{derived},
+            "text substring did not match or substituted a default");
+    require(run(source, Conditions::leaf("chunks", Conditions::entry(index), substring)) ==
+                std::vector{first_instance_id, derived},
+            "a selected list entry could not use a substring");
+    require(run(source, Conditions::leaf("chunks", Conditions::any_entry(),
+                                         Conditions::equals(needle))) == std::vector{derived},
+            "collection membership changed from equality to substring matching");
+
+    const auto clean = reader(model);
+    refuses<core::ValueError>(core::ValueFault::wrong_value_kind,
+                              [&] { (void)run(clean, Conditions::leaf("title", substring)); });
+    refuses<core::ValueError>(core::ValueFault::wrong_value_kind, [&] {
+        (void)run(clean, Conditions::leaf("chunks", Conditions::entry(index),
+                                          Conditions::substring(Value::string(""))));
+    });
+    refuses<core::ValueError>(core::ValueFault::invalid_condition, [&] {
+        (void)run(clean, Conditions::leaf("chunks", Conditions::any_entry(), substring));
+    });
+    require(clean.counts->enumerations == 0, "invalid substring enumerated candidates");
+}
+
+void bytes_use_unsigned_lexicographic_order() {
+    auto model = world();
+    model->definition(id(110), "data", core::PropertyType::bytes);
+    model->attach(person, "data", id(110));
+    const auto prefix = id(205);
+    model->add(prefix, person, true);
+    model->set(first_instance_id, "data", Value::bytes({0x80}));
+    model->set(derived, "data", Value::bytes({0x7f, 0xff}));
+    model->set(prefix, "data", Value::bytes({0x7f}));
+    const auto source = reader(model);
+    auto cursor =
+        engine::make_query_cursor(source, source, person, std::nullopt, guard(),
+                                  core::QueryOrder{{"data", core::SortDirection::ascending}});
+    require(identities(collect(cursor)) == std::vector{prefix, derived, first_instance_id, missing},
+            "bytes sorted by signed octets or length before content");
+    const auto range = Conditions::in_range(Conditions::exclusive(Value::bytes({0x7f})),
+                                            Conditions::exclusive(Value::bytes({0x80})));
+    require(run(source, Conditions::leaf("data", range)) == std::vector{derived},
+            "bytes range disagreed with the ordering");
+}
+
 void all_invalid_leaves_are_refused_before_candidates_are_enumerated() {
     auto source = reader(world());
     const std::vector<Condition> invalid{
@@ -644,6 +711,8 @@ int main() {
         direct_shared_ast_handles_independent_any_entries_and_exact_keys();
         raw_absence_defaults_nulls_and_empty_boolean_nodes_keep_query_semantics();
         query_uses_exact_cross_numeric_comparison_without_narrowing();
+        substring_respects_value_kind_and_collection_look();
+        bytes_use_unsigned_lexicographic_order();
         all_invalid_leaves_are_refused_before_candidates_are_enumerated();
         descriptors_are_complete_deduplicated_and_do_not_gather_instance_properties();
         matching_pending_and_committed_schema_views_remain_separate();

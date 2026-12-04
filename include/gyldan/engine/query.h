@@ -22,7 +22,7 @@
 namespace gyldan::engine {
 namespace query_detail {
 
-enum class OrderFamily { number, text, boolean };
+enum class OrderFamily { number, text, boolean, bytes };
 
 inline std::optional<OrderFamily> order_family(core::PropertyType type) {
     switch (type) {
@@ -30,6 +30,8 @@ inline std::optional<OrderFamily> order_family(core::PropertyType type) {
     case core::PropertyType::bigint: return OrderFamily::number;
     case core::PropertyType::string: return OrderFamily::text;
     case core::PropertyType::boolean: return OrderFamily::boolean;
+    case core::PropertyType::bytes:
+        return OrderFamily::bytes;
     default: return std::nullopt;
     }
 }
@@ -125,6 +127,21 @@ void validate_condition(const Reader &reader, core::Uuid concept_id,
             throw core::ValueError(core::ValueFault::wrong_value_kind);
         }
         const auto &test = current.test();
+        if (test.kind() == core::TestKind::substring) {
+            const auto look = current.look().kind();
+            auto type = definition->type;
+            if (look == core::LookKind::entry &&
+                (definition->shape == "list" || definition->shape == "map")) {
+                type = schema::entry_type(*definition);
+            } else if (look != core::LookKind::single_value ||
+                       (definition->shape && *definition->shape != "scalar")) {
+                throw core::ValueError(core::ValueFault::invalid_condition);
+            }
+            if (type != core::PropertyType::unknown && type != test.values().front().type()) {
+                throw core::ValueError(core::ValueFault::wrong_value_kind);
+            }
+            continue;
+        }
         const auto check_value = [&](const core::Value &value) {
             if (definition->type != core::PropertyType::unknown &&
                 definition->type != value.type()) {

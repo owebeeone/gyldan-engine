@@ -8,6 +8,8 @@ int main() {
         const std::vector<core::Value> values{
             core::Value::string(std::string("a\0\xff", 3)),
             core::Value::string(""),
+            core::Value::bytes({0x61, 0, 0xff}),
+            core::Value::bytes({}),
             core::Value::integer(
                 core::NumericCodec::integer(std::numeric_limits<std::int64_t>::min())),
             core::Value::real(-0.0),
@@ -22,6 +24,12 @@ int main() {
             if (engine::ValueCodec<>::decode(engine::ValueCodec<>::encode(value)) != value) {
                 throw std::runtime_error("value content or type changed");
             }
+        }
+        if (engine::ValueCodec<>::encode(core::Value::bytes({0x61, 0, 0xff})) !=
+                base::Bytes{8, 0x61, 0, 0xff} ||
+            engine::ValueCodec<>::encode(core::Value::string(std::string("a\0\xff", 3))) !=
+                base::Bytes{1, 0x61, 0, 0xff}) {
+            throw std::runtime_error("bytes and text did not retain distinct storage tags");
         }
         const std::vector<core::Key> keys{
             core::Key::none(),

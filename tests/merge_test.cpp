@@ -461,6 +461,24 @@ void writes_are_deterministic_and_core_value_identity_is_preserved() {
                 "selection order changed deterministic plan");
     }
 }
+
+void byte_string_merge_compares_payloads_and_preserves_empty_values() {
+    auto parent = parent_world();
+    parent.definition(id(9), "payload", core::PropertyType::bytes);
+    parent.attach(id(1), "payload", id(9));
+    parent.set(id(4), "payload", Value::bytes({0x00, 0xff}));
+    auto child = World::child_of(parent);
+    child.set(id(4), "payload", Value::bytes({0x00, 0xff}));
+    require(engine::merge::plan_all(child, parent).empty(),
+            "equal byte strings created a merge write");
+    child.set(id(4), "payload", Value::bytes({}));
+    const auto plan = engine::merge::plan_all(child, parent);
+    require(plan.writes.size() == 1 && plan.writes.front().value == Value::bytes({}),
+            "empty byte string merge became a removal");
+    parent.apply(plan);
+    require(parent.try_get(id(4), "payload", Key::none()) == Value::bytes({}),
+            "applied byte string merge lost the new value");
+}
 } // namespace
 
 int main() {
@@ -477,6 +495,7 @@ int main() {
         selected_type_default_mismatch_is_value_error_but_existing_damage_stays_damage();
         endpoint_and_selection_refusals_are_named();
         writes_are_deterministic_and_core_value_identity_is_preserved();
+        byte_string_merge_compares_payloads_and_preserves_empty_values();
     } catch (const std::exception &error) {
         std::cerr << error.what() << '\n';
         return 1;
