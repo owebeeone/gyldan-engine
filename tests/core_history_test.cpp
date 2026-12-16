@@ -1,6 +1,7 @@
 #include <iostream>
 #include <stdexcept>
 #include <gyldan/base/uuid_source.h>
+#include <gyldan/core/graph.h>
 #include <gyldan/engine/database.h>
 
 namespace {
@@ -60,6 +61,26 @@ void public_mixed_history_is_bidirectional_and_owned() {
     child.start_transaction();
     child.set(book.instance, "title", core::Key::none(), core::Value::string("child title two"));
     const auto second = child.commit();
+    // Every delivered coordinate remains a valid edit precondition.
+    // An update outside the projected fields must still invalidate a summary.
+    auto ids = std::make_shared<core::graph::Node>();
+    ids->items.push_back({book.instance, {}});
+    const core::graph::Selection summary{{{"book", ids, core::graph::Detail::summary}},
+                                         {{"Book", {"title"}}}};
+    const core::graph::Selection full{{{"book", ids, core::graph::Detail::full}}, {}};
+    const auto snapshot = child.fixed();
+    const auto tracked = core::graph::evaluate_tracked(snapshot, summary);
+    using Coordinates = std::vector<core::LayerChange>;
+    const Coordinates expected{{child.uuid(), second}, {parent.uuid(), author}};
+    require(tracked.result.records.at(book.instance).changes == expected,
+            "summary lost a local or inherited change");
+    require(core::graph::evaluate(cow, full).records.at(book.instance).changes ==
+                Coordinates{{parent.uuid(), book.created}},
+            "full projection crossed the copy-on-write cutoff");
+    require(core::graph::evaluate(child.at(first), full).records.at(book.instance).changes ==
+                Coordinates{{child.uuid(), first}, {parent.uuid(), book.created}},
+            "historical projection crossed its captured frontier");
+
     auto history = child.instance_history(book.instance);
     const auto latest = history.current();
     require(latest && latest->source == core::LayerChange{child.uuid(), second},
@@ -109,7 +130,13 @@ void public_mixed_history_is_bidirectional_and_owned() {
 
     parent.start_transaction();
     parent.set(book.instance, "author", core::Key::none(), core::Value::string("later author"));
-    static_cast<void>(parent.commit());
+    const auto later = parent.commit();
+    const auto advanced = core::graph::advance(child, summary, {}, tracked);
+    require(advanced.delta.updated.at(book.instance).changes ==
+                Coordinates{{child.uuid(), second}, {parent.uuid(), later}},
+            "unprojected property write failed to advance the precondition");
+    require(core::graph::evaluate(snapshot, full).records.at(book.instance).changes == expected,
+            "fixed projection changed after a newer write");
     require(history.current()->state.get("author") == core::Value::string("second author"),
             "later commit retargeted captured cursor");
     storage.reset();

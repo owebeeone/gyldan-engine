@@ -340,20 +340,28 @@ template <class Factory> class BasicDatabase {
             }
         }
 
-        std::vector<Layer>
-        layers_unlocked(const std::vector<core::LayerChange> &coordinates) const {
+        template <bool Admitting>
+        std::vector<Layer> layers_unlocked(const std::vector<core::LayerChange> &coordinates) {
             std::vector<Layer> layers;
             for (const auto &coordinate : coordinates) {
                 const auto found = units.find(coordinate.handle);
                 if (found == units.end()) {
                     throw base::Damaged(base::Damage::missing, "unit metadata ancestor");
                 }
-                const auto point = checkpoint_unlocked(found->second, coordinate.change);
+                // A live capture visits the child first. Its committed checkpoint
+                // can depend on a parent publication newer than our local cache,
+                // even if we refreshed the parent just before reading the child.
+                const auto &ancestor = found->second;
+                if (ancestor->latest && ancestor->latest->change < coordinate.change) {
+                    refresh_local_unlocked<Admitting>(ancestor);
+                }
+                const auto point = checkpoint_unlocked(ancestor, coordinate.change);
                 layers.push_back(stamped(coordinate.handle, coordinate.change, point->storage));
             }
             return layers;
         }
 
+        template <bool Admitting>
         void hydrate_unlocked(const std::shared_ptr<Unit> &unit, typename Storage::View latest) {
             struct Saved {
                 typename Storage::View storage;
@@ -409,7 +417,7 @@ template <class Factory> class BasicDatabase {
                 auto publication = std::make_shared<Publication>(
                     Publication{item.storage,
                                 item.descriptor.change,
-                                layers_unlocked(item.descriptor.ancestors()),
+                                layers_unlocked<Admitting>(item.descriptor.ancestors()),
                                 {},
                                 {},
                                 item.link ? std::optional(item.link->attempt) : std::nullopt,
@@ -498,7 +506,7 @@ template <class Factory> class BasicDatabase {
             units.emplace(unit->id, unit);
             drawn.insert(unit->id);
             try {
-                hydrate_unlocked(unit, latest);
+                hydrate_unlocked<true>(unit, latest);
             } catch (...) {
                 units.erase(unit->id);
                 throw;
@@ -676,7 +684,7 @@ template <class Factory> class BasicDatabase {
                 }
             }();
             if (!unit->latest || latest.generation() != unit->latest->storage.generation()) {
-                hydrate_unlocked(unit, latest);
+                hydrate_unlocked<Admitting>(unit, latest);
             }
             if (unit->recovery_attempt) {
                 const auto link = Layout::publication(unit->latest->storage);
@@ -3700,6 +3708,41 @@ template <class Factory> class BasicDatabase {
                 const core::LayerChange next{unit_->id, after.next()};
                 (void)get(next);
                 return next;
+            }
+
+            // A path-local history entry is any creation or effective slot
+            // write in that unit. It never needs the merged before/after
+            // states used to decide visibility in an unqualified history.
+            std::map<core::Uuid, core::LayerChange>
+            local_changes(const std::set<core::Uuid> &instances,
+                          const std::vector<core::Uuid> &path) const override {
+                const auto graph = current().version().ancestor(path);
+                const auto view = selected_view(graph);
+                const auto get = lookup();
+                auto point = graph.layers().front();
+                std::map<core::Uuid, core::LayerChange> result;
+                std::set<core::Uuid> pending;
+                for (const auto &instance : instances) {
+                    if (database_history_detail::concept_identity(view, instance)) {
+                        pending.insert(instance);
+                    }
+                }
+                const auto remember = [&](const auto &instance) {
+                    if (pending.erase(instance)) {
+                        result.emplace(instance, point);
+                    }
+                };
+                while (!pending.empty() && point.change != core::ChangeNumber::before_first()) {
+                    const auto selectors = get(point)->history_metadata();
+                    for (const auto &instance : selectors.creations) {
+                        remember(instance);
+                    }
+                    for (const auto &slot : selectors.touched) {
+                        remember(slot.instance);
+                    }
+                    point.change = database_history_detail::previous(point.change);
+                }
+                return result;
             }
 
             core::HistoryCursor instance_history(const core::Uuid &instance) const override {

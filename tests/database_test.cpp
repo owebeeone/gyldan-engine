@@ -2001,6 +2001,49 @@ struct RetainedFactory {
     }
 };
 
+void committed_overlay_snapshot_catches_up_missing_ancestor_publications() {
+    using Database = engine::BasicDatabase<RetainedFactory>;
+    RetainedFactory factory;
+    Database writer(database_id, factory);
+    auto storage = writer.open(base::CountingUuidSource{});
+    auto root = storage->get_handle("main");
+    const auto fixture = populate(root);
+    auto child = root.create_handle(core::HandleMode::overlay);
+    auto leaf = child.create_handle(core::HandleMode::overlay);
+
+    Database reader(database_id, factory);
+    reader.adopt(factory.open(root.uuid()));
+    auto session = reader.open(base::CountingUuidSource{});
+    auto observed = session->get_handle("main").children().at(0).children().at(0);
+    const auto pinned = observed.snapshot(core::SnapshotState::committed);
+
+    // Skip two publications between reads. Each child checkpoint needs the
+    // previous parent change, while the live view must see the latest one.
+    for (int value = 1; value <= 2; ++value) {
+        leaf.start_transaction();
+        leaf.set_store("leaf", core::Key::none(), integer(value));
+        leaf.commit();
+        child.start_transaction();
+        child.set_store("child", core::Key::none(), integer(value));
+        child.commit();
+        root.start_transaction();
+        root.set(fixture.instance, "payload", core::Key::none(), integer(value));
+        root.commit();
+    }
+
+    const auto current = observed.snapshot(core::SnapshotState::committed);
+    require(current.version() == leaf.version() &&
+                current.get(fixture.instance, "payload") == integer(2) &&
+                current.try_get_store("leaf") == integer(2),
+            "child-first refresh lost a committed ancestor or local publication");
+    const auto historical = observed.at(current.version().layers().front().change);
+    require(historical.get(fixture.instance, "payload") == integer(1) &&
+                historical.ancestor(child.uuid()).try_get_store("child") == integer(1),
+            "overlay checkpoint used the newest ancestor instead of the captured one");
+    require(!pinned.try_get(fixture.instance, "payload") && !pinned.try_get_store("leaf"),
+            "refresh changed an existing committed snapshot");
+}
+
 void trusted_root_adoption_rebuilds_only_metadata_and_refreshes_published_roots() {
     using Database = engine::BasicDatabase<RetainedFactory>;
     RetainedFactory factory;
@@ -3216,6 +3259,7 @@ int main(int argc, char **argv) {
         replay_close_preserves_frozen_and_mixed_checkpoint_links();
         change_metadata_admits_any_captured_occurrence();
         failed_bootstrap_retries_without_a_second_root_lifecycle();
+        committed_overlay_snapshot_catches_up_missing_ancestor_publications();
         trusted_root_adoption_rebuilds_only_metadata_and_refreshes_published_roots();
         child_refusal_precedes_source_journal_factory_and_storage_work();
         journal_failures_retain_accepted_pending_and_preserve_committed_outcomes();
