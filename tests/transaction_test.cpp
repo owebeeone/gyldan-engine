@@ -626,6 +626,18 @@ void final_equal_local_rewrites_keep_their_publication_stamp() {
 
         Storage child{std::make_shared<Provider>()};
         const auto child_id = world.uuids.next(), child_attempt = world.uuids.next();
+        if (values.size() == 1) {
+            // The child knows both names but owns neither the instance nor the value.
+            // Reusing these IDs in the parent would miss its equal original.
+            auto local = child.begin();
+            const auto instance_id = Layout::intern_uuid(*local, scalar.instance);
+            const auto name_id = Layout::intern_name(*local, scalar.property);
+            static_cast<void>(local->commit());
+            const auto &parent = current.layers().front().storage;
+            require(Layout::find_uuid(parent, scalar.instance) != instance_id &&
+                        Layout::find_name(parent, scalar.property) != name_id,
+                    "the overlay fixture needs distinct local and inherited intern IDs");
+        }
         const View inherited({{child_id, core::ChangeNumber::before_first(), child.latest()},
                               current.layers().front()},
                              world.identity);
@@ -785,6 +797,7 @@ struct Admission {
 
 struct ReadCounts {
     std::size_t accesses = 0;
+    std::map<base::Bytes, std::size_t, engine_test::ByteLess> intern_lookups;
     std::map<base::Bytes, std::size_t, engine_test::ByteLess> rows;
     std::map<base::Bytes, std::size_t, engine_test::ByteLess> scans;
 };
@@ -817,6 +830,8 @@ struct CountingStorage {
 
         std::optional<InternId> find_intern(KeyView key) const {
             ++counts->accesses;
+            const auto bytes = engine::model_detail::model_bytes(key);
+            ++counts->intern_lookups[base::Bytes(bytes.begin(), bytes.end())];
             return Storage::View::find_intern(key);
         }
 
@@ -855,6 +870,9 @@ void writes_retain_first_original_and_prepare_never_reads_storage() {
     Layout::write(*writer, {concept_id, "properties", core::Key::text("payload")},
                   core::Value::reference(definition));
     Layout::create(*writer, instance, concept_id);
+    const auto sibling = world.uuids.next();
+    Layout::create(*writer, sibling, concept_id);
+    Layout::write(*writer, {sibling, "payload", core::Key::none()}, number(8));
     std::vector<core::PropertyRef> slots;
     for (unsigned entry = 0; entry < 24; ++entry) {
         slots.push_back({instance, "payload", core::Key::text(std::to_string(entry))});
@@ -872,6 +890,21 @@ void writes_retain_first_original_and_prepare_never_reads_storage() {
         {{world.handle, core::ChangeNumber::first(), CountingStorage::View(persisted, counts)}},
         world.identity);
     engine::NoJournal journal;
+    {
+        auto batch = journal.begin(world.handle, world.uuids.next());
+        engine::Transaction<CountingStorage, decltype(batch)> scalars(base, world.uuids.next(),
+                                                                      std::move(batch));
+        scalars.set({instance, "payload", core::Key::none()}, number(2));
+        scalars.set({sibling, "payload", core::Key::none()}, number(9));
+        scalars.set({sibling, "payload", core::Key::none()}, number(8));
+        require(counts->intern_lookups[engine::model_detail::pool_uuid(instance)] == 1 &&
+                    counts->intern_lookups[engine::model_detail::pool_uuid(sibling)] == 1 &&
+                    counts->intern_lookups[engine::model_detail::pool_name("payload")] == 1,
+                "scalar originals looked up the same local instance or property twice");
+        require(scalars.prepare(core::ChangeNumber::first()).writes.size() == 2,
+                "restoring a value lost the original local ownership");
+        scalars.rollback();
+    }
     auto attempt = journal.begin(world.handle, world.uuids.next());
     engine::Transaction<CountingStorage, decltype(attempt)> tx(base, world.uuids.next(),
                                                                std::move(attempt));
@@ -1325,6 +1358,14 @@ void derived_schema_validation_reuses_read_index_and_invalidates_on_schema_edit(
         }
         require(refused_validator, "validator rule not enforced on DerivedSet path");
 
+        bool wrong_target = false;
+        try {
+            tx.set({second_item, "link", core::Key::none()}, core::Value::reference(title_prop));
+        } catch (const core::ValueError &error) {
+            wrong_target = error.reason() == core::ValueFault::wrong_reference_target;
+        }
+        require(wrong_target, "a cached link definition bypassed reference target validation");
+
         // Refused schema edit must not break subsequent writes.
         bool refused_schema = false;
         try {
@@ -1335,6 +1376,20 @@ void derived_schema_validation_reuses_read_index_and_invalidates_on_schema_edit(
         }
         require(refused_schema, "invalid property_type was accepted");
         tx.set({first_item, "title", core::Key::none()}, core::Value::string("alpha-2"));
+
+        tx.set({first_item, "count", core::Key::none()}, number(0));
+        tx.set(
+            {count_prop, "validator", core::Key::none()},
+            core::Value::string(
+                R"({"op":"ge","left":{"kind":"$self"},"right":{"kind":"literal","type":"integer","data":"1"}})"));
+        refused_validator = false;
+        try {
+            tx.set({second_item, "count", core::Key::none()}, number(0));
+        } catch (const core::ValueError &error) {
+            refused_validator = error.reason() == core::ValueFault::validator_failed;
+        }
+        require(refused_validator, "a prepared validator survived an accepted schema edit");
+        tx.set({first_item, "count", core::Key::none()}, number(1));
 
         // Accepted same-transaction schema edit must invalidate DerivedSet reuse immediately.
         const auto note_prop = world.uuids.next();

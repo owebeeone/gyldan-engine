@@ -4,6 +4,7 @@
 // derive from published state.
 #pragma once
 #include <algorithm>
+#include <map>
 #include <memory>
 #include <optional>
 #include <span>
@@ -303,7 +304,17 @@ inline void require_validated(const validator::Rule &rule, const Value &value) {
     }
 }
 
-inline void validate_definition_value(const PropertyDefinition &definition, const Value &value) {
+// A reader can supply this cache only for a stable schema. The rule is
+// parsed lazily to preserve type and name error precedence on invalid inputs.
+struct WriteDefinition {
+    std::shared_ptr<const PropertyDefinition> definition;
+    std::optional<validator::Rule> rule;
+};
+
+using WriteDefinitions = std::map<read_index::DerivedSet::PropertyKey, WriteDefinition>;
+
+inline void validate_definition_value(const PropertyDefinition &definition, const Value &value,
+                                      std::optional<validator::Rule> *prepared = nullptr) {
     if (definition.type != core::PropertyType::unknown && definition.type != value.type()) {
         throw core::ValueError(core::ValueFault::wrong_value_kind);
     }
@@ -314,7 +325,14 @@ inline void validate_definition_value(const PropertyDefinition &definition, cons
         value.as_string().empty()) {
         throw core::ValueError(core::ValueFault::empty_property_name);
     }
-    require_validated(prepare_validator(*definition.validator, definition.type), value);
+    if (prepared) {
+        if (!*prepared) {
+            prepared->emplace(prepare_validator(*definition.validator, definition.type));
+        }
+        require_validated(**prepared, value);
+    } else {
+        require_validated(prepare_validator(*definition.validator, definition.type), value);
+    }
 }
 
 template <class Reader>
@@ -515,20 +533,45 @@ void validate_value(const Reader &view, Uuid instance, std::string_view property
                     const Value &value) {
     core::require_property_name(property);
     const auto concept_id = view.concept_of(instance);
+    detail::WriteDefinitions *cache = nullptr;
+    if constexpr (requires { view.write_definitions(); }) {
+        cache = view.write_definitions();
+    }
     std::shared_ptr<const PropertyDefinition> shared;
     std::optional<PropertyDefinition> direct;
     const PropertyDefinition *definition = nullptr;
-    if (auto *set = read_index::derived_of(view)) {
-        shared = detail::named_definition_shared(view, *set, concept_id, property, true);
-        definition = shared.get();
-    } else {
-        direct = detail::named_definition(view, concept_id, property, true);
-        definition = direct ? &*direct : nullptr;
+    detail::WriteDefinition *cached = nullptr;
+    if (cache) {
+        const auto it = cache->find({concept_id, std::string(property)});
+        if (it != cache->end()) {
+            cached = &it->second;
+        }
     }
-    if (!definition) {
-        throw core::ValueError(core::ValueFault::wrong_value_kind);
+    if (!cached) {
+        if (auto *set = read_index::derived_of(view)) {
+            shared = detail::named_definition_shared(view, *set, concept_id, property, true);
+            definition = shared.get();
+        } else {
+            direct = detail::named_definition(view, concept_id, property, true);
+            definition = direct ? &*direct : nullptr;
+        }
+        if (!definition) {
+            throw core::ValueError(core::ValueFault::wrong_value_kind);
+        }
+        if (cache) {
+            if (direct) {
+                shared = std::make_shared<const PropertyDefinition>(std::move(*direct));
+            }
+            cached = &cache
+                          ->try_emplace({concept_id, std::string(property)},
+                                        detail::WriteDefinition{std::move(shared), {}})
+                          .first->second;
+        }
     }
-    detail::validate_definition_value(*definition, value);
+    if (cached) {
+        definition = cached->definition.get();
+    }
+    detail::validate_definition_value(*definition, value, cached ? &cached->rule : nullptr);
     if (!value.is_reference() || value.is_null_reference()) {
         return;
     }

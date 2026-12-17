@@ -9,6 +9,7 @@
 #include <span>
 #include <string>
 #include <type_traits>
+#include <unordered_map>
 #include <vector>
 #include <gyldan/core/records.h>
 #include <gyldan/engine/journal.h>
@@ -53,6 +54,7 @@ template <class Storage, class Attempt> class Transaction {
 
     struct Concept {
         std::optional<core::Uuid> identity;
+        std::optional<typename Layout::InternId> local;
     };
 
     View base_;
@@ -65,7 +67,9 @@ template <class Storage, class Attempt> class Transaction {
     // These caches contain only the captured committed baseline. Every reader
     // checks its prospective pending delta first; staged schema never enters
     // the cache, including when validation or journal admission refuses a call.
-    mutable PendingTrie<Concept> concepts_;
+    mutable std::unordered_map<core::Uuid, Concept> concepts_;
+    mutable typename View::LocalNames local_names_;
+    mutable schema::detail::WriteDefinitions write_definitions_;
     mutable PendingTrie<Original> schema_values_;
     mutable PendingTrie<std::vector<core::Key>> schema_keys_;
     mutable std::optional<std::vector<core::Uuid>> visible_concepts_;
@@ -93,30 +97,36 @@ template <class Storage, class Attempt> class Transaction {
                property == "validator";
     }
 
-    std::optional<core::Uuid> committed_concept(core::Uuid instance) const {
-        const auto key = model_detail::pending_instance_key(instance);
-        if (const auto cached = concepts_.find(key)) {
-            return cached->identity;
+    const Concept &committed_concept(core::Uuid instance) const {
+        if (const auto found = concepts_.find(instance); found != concepts_.end()) {
+            return found->second;
         }
-        std::optional<core::Uuid> result;
+        Concept result;
+        const auto &first = base_.layers().front();
+        result.local = Layout::find_uuid(first.storage, instance);
         for (const auto &layer : base_.layers()) {
-            if (const auto found = Layout::instance(layer.storage, instance)) {
-                result = found->concept_id;
-                break;
+            const auto id =
+                &layer == &first ? result.local : Layout::find_uuid(layer.storage, instance);
+            if (id) {
+                if (const auto found = Layout::instance(layer.storage, *id)) {
+                    result.identity = found->concept_id;
+                    break;
+                }
             }
         }
-        concepts_ = concepts_.with(key, Concept{result});
-        return result;
+        return concepts_.emplace(instance, result).first->second;
     }
 
     Original committed_slot(const core::PropertyRef &slot, bool schema) const {
-        const auto key = model_detail::pending_slot_key(slot);
+        const auto key = schema ? model_detail::pending_slot_key(slot) : base::Bytes{};
         if (schema) {
             if (const auto cached = schema_values_.find(key)) {
                 return *cached;
             }
         }
-        const auto selected = base_.resolve_slot(slot.instance, slot.property, slot.key);
+        const typename View::LocalLookup lookup{committed_concept(slot.instance).local,
+                                                local_names_};
+        const auto selected = base_.resolve_slot_impl(slot, false, nullptr, &lookup);
         Original result{selected.value, false, selected.placement,
                         selected.layer == base_.layers().front().handle};
         if (schema) {
@@ -171,6 +181,10 @@ template <class Storage, class Attempt> class Transaction {
                      bool schema_clean = false)
             : owner_(owner), pending_(std::move(pending)), schema_clean_(schema_clean) {}
 
+        schema::detail::WriteDefinitions *write_definitions() const {
+            return schema_clean_ ? &owner_.write_definitions_ : nullptr;
+        }
+
         read_index::DerivedSet *derived_set() const {
             return schema_clean_ ? owner_.base_.derived_set() : nullptr;
         }
@@ -188,7 +202,7 @@ template <class Storage, class Attempt> class Transaction {
                     return found->concept_id;
                 }
             }
-            return owner_.committed_concept(instance);
+            return owner_.committed_concept(instance).identity;
         }
 
         core::Uuid concept_of(core::Uuid instance) const {
@@ -618,7 +632,10 @@ template <class Storage, class Attempt> class Transaction {
         // decides the final slot effect against its first captured original.
         auto originals = remember_original(originals_, slot, false, previous.value, false,
                                            previous.placement, nullptr, previous.locally_owned);
-        const auto position = position_for_set(view(), current, slot, move_map_entry, &previous);
+        const auto position =
+            slot.key.is_none() && !move_map_entry
+                ? std::nullopt
+                : position_for_set(view(), current, slot, move_map_entry, &previous);
         auto candidate =
             std::make_shared<const PendingDelta>(pending_->with_slot(slot, value, position));
         validate_candidate(SchemaReader(*this, candidate), slot.instance, slot.property);

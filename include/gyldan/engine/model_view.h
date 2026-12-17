@@ -428,9 +428,39 @@ template <class Storage> class ModelView {
     ResolvedSlot resolve_slot(core::Uuid instance, std::string_view property, const core::Key &key,
                               bool binding_proof = false,
                               capture::TraversalWork *work = nullptr) const {
-        core::require_property_name(property);
-        const core::PropertyRef slot{instance, std::string(property), key};
+        return resolve_slot_impl({instance, std::string(property), key}, binding_proof, work,
+                                 nullptr);
+    }
 
+  private:
+    template <class, class> friend class Transaction;
+
+    // A transaction owns these lookups for its immutable first layer only.
+    // Inherited slots must resolve their names in the supplying layer's pool.
+    using InternId = typename Layout::InternId;
+    using LocalNames = std::map<std::string, std::optional<InternId>, std::less<>>;
+
+    struct LocalLookup {
+        std::optional<InternId> instance;
+        LocalNames &names;
+
+        typename Layout::Slot read(const Layer &layer, const core::PropertyRef &slot) const {
+            if (!instance) {
+                return {};
+            }
+            auto it = names.find(slot.property);
+            if (it == names.end()) {
+                const auto name = Layout::find_name(layer.storage, slot.property);
+                it = names.emplace(slot.property, name).first;
+            }
+            return it->second ? Layout::slot(layer.storage, *instance, *it->second, slot.key)
+                              : typename Layout::Slot{};
+        }
+    };
+
+    ResolvedSlot resolve_slot_impl(const core::PropertyRef &slot, bool binding_proof,
+                                   capture::TraversalWork *work, const LocalLookup *lookup) const {
+        core::require_property_name(slot.property);
         struct Candidate {
             const Layer *layer;
             core::ChangeNumber write;
@@ -441,10 +471,14 @@ template <class Storage> class ModelView {
         };
 
         std::map<core::Uuid, const Layer *> latest;
-        for (const auto &layer : layers_) {
-            const auto [it, inserted] = latest.emplace(layer.handle, &layer);
-            if (!inserted && it->second->change < layer.change) {
-                it->second = &layer;
+        // A root or a direct child with one distinct parent cannot repeat a handle.
+        if (layers_.size() > 2 ||
+            (layers_.size() == 2 && layers_.front().handle == layers_.back().handle)) {
+            for (const auto &layer : layers_) {
+                const auto [it, inserted] = latest.emplace(layer.handle, &layer);
+                if (!inserted && it->second->change < layer.change) {
+                    it->second = &layer;
+                }
             }
         }
         std::vector<Candidate> candidates;
@@ -485,13 +519,13 @@ template <class Storage> class ModelView {
                     continue;
                 }
             }
-            if (latest.at(layer.handle) != &layer) {
+            if (!latest.empty() && latest.at(layer.handle) != &layer) {
                 continue;
             }
             if (work) {
                 ++work->local_slots;
             }
-            auto found = layer_slot(layer, slot);
+            auto found = layer_slot(layer, slot, index == 0 ? lookup : nullptr);
             if (!found.found) {
                 continue;
             }
@@ -538,6 +572,7 @@ template <class Storage> class ModelView {
         return {};
     }
 
+  public:
     std::optional<core::LayerChange>
     continued_link_binding(const core::PropertyRef &slot, const std::optional<core::Value> &value) const {
         if (model_detail::schema_link(slot, value)) {
@@ -1746,9 +1781,10 @@ template <class Storage> class ModelView {
         return direct();
     }
 
-    read_index::SlotState layer_slot(const Layer &layer, const core::PropertyRef &slot) const {
+    read_index::SlotState layer_slot(const Layer &layer, const core::PropertyRef &slot,
+                                     const LocalLookup *lookup = nullptr) const {
         const auto direct = [&] {
-            auto found = Layout::slot(layer.storage, slot);
+            auto found = lookup ? lookup->read(layer, slot) : Layout::slot(layer.storage, slot);
             return read_index::SlotState{found.found,     found.tombstone, std::move(found.value),
                                          found.placement, found.run_start, found.continued_binding,
                                          found.last_write};

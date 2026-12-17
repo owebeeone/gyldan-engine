@@ -385,6 +385,23 @@ second. These checks validate schema data; they do not apply defaults or
 required flags to instances. The property attachment-key/name relationship
 remains core's open decision.
 
+A transaction can reuse a property definition by concept UUID and property
+name while the captured schema remains current. It prepares a validator on
+the first value that needs it, after the type and empty-name checks. Every
+value still runs the validator. Reference checks use the pending view each
+time. Prospective schema edits, staged schemas and transactions that have
+accepted schema edits bypass this cache. A rejected edit cannot put its
+candidate definition into the cache.
+
+For the first write to a slot, the transaction retains the instance's
+local intern ID from the concept lookup and resolves a property name once
+in the same pool. These IDs belong only to the first layer of the captured
+view. Each parent resolves its own IDs. The normal read index, tombstones
+and causal winner rules still determine the previous value and its owner.
+Subsequent writes use the pending delta and keep the first original for
+commit preparation. Scalar assignments without a move request need no
+placement calculation.
+
 Each mutator validates and prepares private state before installation. A
 refused call leaves the transaction unchanged and emits no record. Atomic
 create-with-initial-values validates the concept, name and each supplied write;
