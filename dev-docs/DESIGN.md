@@ -393,14 +393,21 @@ time. Prospective schema edits, staged schemas and transactions that have
 accepted schema edits bypass this cache. A rejected edit cannot put its
 candidate definition into the cache.
 
-For the first write to a slot, the transaction retains the instance's
-local intern ID from the concept lookup and resolves a property name once
-in the same pool. These IDs belong only to the first layer of the captured
-view. Each parent resolves its own IDs. The normal read index, tombstones
-and causal winner rules still determine the previous value and its owner.
-Subsequent writes use the pending delta and keep the first original for
-commit preparation. Scalar assignments without a move request need no
-placement calculation.
+For the first write to a slot, validation and the previous-value lookup
+can reuse the captured layer's read index when its stamp matches the
+handle and change. A hit on both the instance and slot avoids resolving
+local intern IDs. If either needs storage, resolve the instance ID once
+for the first layer, including a missing ID. Property IDs also belong to
+that layer alone. Each parent resolves its own IDs. Tombstones and causal
+winner rules still determine the previous value and its owner.
+
+One transaction-local trie entry per slot pairs its first original with
+the last accepted operation number. Repeated assignments read the pending
+delta and share the immutable original. Materialization can require local
+ownership even when the final value matches the original. Install the
+candidate trie only after journal admission so a rejected overwrite leaves
+the earlier assignment effective. Scalar assignments without a move
+request need no placement calculation.
 
 Each mutator validates and prepares private state before installation. A
 refused call leaves the transaction unchanged and emits no record. Atomic

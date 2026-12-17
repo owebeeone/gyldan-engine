@@ -905,6 +905,35 @@ void writes_retain_first_original_and_prepare_never_reads_storage() {
                 "restoring a value lost the original local ownership");
         scalars.rollback();
     }
+    {
+        engine::read_index::ReadIndex index;
+        const auto change = core::ChangeNumber::first();
+        const CountedView indexed({{world.handle, change, CountingStorage::View(persisted, counts),
+                                    index.attest(world.handle, change)}},
+                                  world.identity);
+        require(indexed.concept_of(sibling) == concept_id, "stamped view lost the sibling");
+        {
+            auto attempt = journal.begin(world.handle, world.uuids.next());
+            engine::Transaction<CountingStorage, decltype(attempt)> cold_slot(
+                indexed, world.uuids.next(), std::move(attempt));
+            cold_slot.set({sibling, "payload", core::Key::none()}, number(8));
+            require(!cold_slot.prepare(change).change,
+                    "cached concept hid the original value on a slot cache miss");
+            cold_slot.rollback();
+        }
+        auto batch = journal.begin(world.handle, world.uuids.next());
+        engine::Transaction<CountingStorage, decltype(batch)> warmed(indexed, world.uuids.next(),
+                                                                     std::move(batch));
+        warmed.set({instance, "payload", core::Key::none()}, number(3));
+        const auto before = counts->accesses;
+        warmed.set({sibling, "payload", core::Key::none()}, number(9));
+        if constexpr (engine::read_index::read_index_build ==
+                      engine::read_index::Build::with_index) {
+            require(counts->accesses == before,
+                    "validation or original lookup reread the indexed sibling");
+        }
+        warmed.rollback();
+    }
     auto attempt = journal.begin(world.handle, world.uuids.next());
     engine::Transaction<CountingStorage, decltype(attempt)> tx(base, world.uuids.next(),
                                                                std::move(attempt));
@@ -991,6 +1020,18 @@ void writes_retain_first_original_and_prepare_never_reads_storage() {
             "accepted retry lost its retained original");
 
     refused.set(slots.front(), number(2)); // Warm this transaction's own schema cache.
+    *fail = true;
+    bool refused_overwrite = false;
+    try {
+        refused.set(slots.front(), number(3));
+    } catch (const std::bad_alloc &) {
+        refused_overwrite = true;
+    }
+    *fail = false;
+    const auto retained = refused.prepare(core::ChangeNumber::first());
+    require(refused_overwrite && retained.writes.size() == 1 &&
+                retained.writes.front().value == number(2) && retained.store_writes.size() == 1,
+            "a rejected overwrite displaced a previously accepted assignment");
     const core::PropertyRef type{definition, "property_type", core::Key::none()};
     refused.set(type, core::Value::string("string"));
     refused.set(slots.front(), core::Value::string("staged type"));

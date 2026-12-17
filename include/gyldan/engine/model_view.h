@@ -440,11 +440,28 @@ template <class Storage> class ModelView {
     using InternId = typename Layout::InternId;
     using LocalNames = std::map<std::string, std::optional<InternId>, std::less<>>;
 
+    // The stamped index can answer both the instance and the slot. Only
+    // consult the captured layer's intern pool if a storage read is needed.
+    class LocalInstance {
+        bool resolved_ = false;
+        std::optional<InternId> id_;
+
+      public:
+        std::optional<InternId> resolve(const Layer &layer, core::Uuid instance) {
+            if (!resolved_) {
+                id_ = Layout::find_uuid(layer.storage, instance);
+                resolved_ = true;
+            }
+            return id_;
+        }
+    };
+
     struct LocalLookup {
-        std::optional<InternId> instance;
+        LocalInstance &local;
         LocalNames &names;
 
         typename Layout::Slot read(const Layer &layer, const core::PropertyRef &slot) const {
+            const auto instance = local.resolve(layer, slot.instance);
             if (!instance) {
                 return {};
             }
@@ -1766,9 +1783,12 @@ template <class Storage> class ModelView {
         return index;
     }
 
-    read_index::InstanceState layer_instance(const Layer &layer, core::Uuid instance) const {
+    read_index::InstanceState layer_instance(const Layer &layer, core::Uuid instance,
+                                             LocalInstance *local = nullptr) const {
         const auto direct = [&] {
-            const auto found = Layout::instance(layer.storage, instance);
+            const auto id = local ? local->resolve(layer, instance)
+                                  : Layout::find_uuid(layer.storage, instance);
+            const auto found = id ? Layout::instance(layer.storage, *id) : std::nullopt;
             return read_index::InstanceState{found ? std::optional(found->concept_id)
                                                    : std::nullopt};
         };
