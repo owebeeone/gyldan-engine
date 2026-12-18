@@ -148,11 +148,44 @@ void public_mixed_history_is_bidirectional_and_owned() {
     }
     require(refused, "snapshot skipped closed-session guard");
 }
+
+void graph_history_preserves_inherited_creations_and_local_removals() {
+    engine::BasicDatabase<Factory> database(
+        core::Uuid::parse("12345678-0000-4000-8000-000000000002"), Factory{});
+    auto storage = database.open(base::CountingUuidSource{});
+    auto parent = storage->get_handle("main");
+    const auto book = populate(parent);
+    auto child = parent.create_handle(core::HandleMode::overlay);
+    child.start_transaction();
+    const auto empty = child.create_instance(book.concept_id, "");
+    const auto created = child.commit();
+    const auto inherited = child.fixed();
+    child.start_transaction();
+    child.remove(book.instance, "title", core::Key::none());
+    const auto removed = child.commit();
+
+    auto ids = std::make_shared<core::graph::Node>();
+    ids->items.push_back({book.instance, {}});
+    ids->items.push_back({empty, {}});
+    const core::graph::Selection full{{{"books", ids, core::graph::Detail::full}}, {}};
+    const auto before = core::graph::evaluate(inherited, full);
+    const auto after = core::graph::evaluate(child.fixed(), full);
+    using Coordinates = std::vector<core::LayerChange>;
+    const Coordinates parent_creation{{parent.uuid(), book.created}};
+    const Coordinates child_then_parent{{child.uuid(), removed}, {parent.uuid(), book.created}};
+    require(before.records.at(book.instance).changes == parent_creation,
+            "inherited record acquired a child change");
+    require(before.records.at(empty).changes == Coordinates{{child.uuid(), created}},
+            "creation without any property writes lost its change");
+    require(after.records.at(book.instance).changes == child_then_parent,
+            "a locally removed property did not report its last write");
+}
 } // namespace
 
 int main() {
     try {
         public_mixed_history_is_bidirectional_and_owned();
+        graph_history_preserves_inherited_creations_and_local_removals();
     } catch (const std::exception &error) {
         std::cerr << error.what() << '\n';
         return 1;

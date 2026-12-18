@@ -3736,12 +3736,29 @@ template <class Factory> class BasicDatabase {
                           const std::vector<core::Uuid> &path) const override {
                 const auto graph = current().version().ancestor(path);
                 const auto view = selected_view(graph);
-                const auto get = lookup();
+                const auto &layer = view.layers().front();
                 auto point = graph.layers().front();
                 std::map<core::Uuid, core::LayerChange> result;
                 std::set<core::Uuid> pending;
                 for (const auto &instance : instances) {
-                    if (database_history_detail::concept_identity(view, instance)) {
+                    if (!database_history_detail::concept_identity(view, instance)) {
+                        continue;
+                    }
+                    std::optional<core::ChangeNumber> latest_write;
+                    bool unstamped = false;
+                    // Local writes, including removals, have an indexed slot in this snapshot.
+                    Layout::for_slots(layer.storage, instance, std::nullopt,
+                                      [&](const auto &, const auto &slot) {
+                                          if (!slot.last_write) {
+                                              unstamped = true;
+                                          } else {
+                                              latest_write = std::max(latest_write, slot.last_write);
+                                          }
+                                      });
+                    if (latest_write && !unstamped) {
+                        result.emplace(instance, core::LayerChange{point.handle, *latest_write});
+                    } else if (unstamped || Layout::instance(layer.storage, instance)) {
+                        // Creation without a stamped slot still needs its publication selector.
                         pending.insert(instance);
                     }
                 }
@@ -3750,6 +3767,7 @@ template <class Factory> class BasicDatabase {
                         result.emplace(instance, point);
                     }
                 };
+                const auto get = lookup();
                 while (!pending.empty() && point.change != core::ChangeNumber::before_first()) {
                     const auto selectors = get(point)->history_metadata();
                     for (const auto &instance : selectors.creations) {

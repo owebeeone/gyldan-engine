@@ -121,7 +121,7 @@ void validate_value(const View &view, const Graph &graph, const PropertyDefiniti
         throw core::ValueError(core::ValueFault::wrong_key_kind);
     }
     const auto type = key.is_none() ? definition.type : schema::entry_type(definition);
-    if (type != core::PropertyType::unknown && value.type() != type) {
+    if (type != core::PropertyType::unknown && !schema::detail::matches_value_type(type, value)) {
         throw core::ValueError(core::ValueFault::wrong_value_kind);
     }
     if (value.is_reference() && !value.is_null_reference()) {

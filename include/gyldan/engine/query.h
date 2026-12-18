@@ -25,7 +25,7 @@ namespace query_detail {
 enum class OrderFamily { number, text, boolean, bytes };
 
 inline std::optional<OrderFamily> order_family(core::PropertyType type) {
-    switch (type) {
+    switch (core::storage_type(type)) {
     case core::PropertyType::number:
     case core::PropertyType::bigint: return OrderFamily::number;
     case core::PropertyType::string: return OrderFamily::text;
@@ -137,14 +137,15 @@ void validate_condition(const Reader &reader, core::Uuid concept_id,
                        (definition->shape && *definition->shape != "scalar")) {
                 throw core::ValueError(core::ValueFault::invalid_condition);
             }
-            if (type != core::PropertyType::unknown && type != test.values().front().type()) {
+            if (type != core::PropertyType::unknown &&
+                core::storage_type(type) != test.values().front().type()) {
                 throw core::ValueError(core::ValueFault::wrong_value_kind);
             }
             continue;
         }
         const auto check_value = [&](const core::Value &value) {
             if (definition->type != core::PropertyType::unknown &&
-                definition->type != value.type()) {
+                core::storage_type(definition->type) != value.type()) {
                 throw core::ValueError(core::ValueFault::wrong_value_kind);
             }
         };

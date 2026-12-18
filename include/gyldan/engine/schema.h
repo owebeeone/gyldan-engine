@@ -190,6 +190,20 @@ core::PropertyType declared_type(const Reader &view, Uuid definition, bool for_w
     }
 }
 
+inline bool matches_value_type(core::PropertyType type, const Value &value) {
+    if (core::storage_type(type) != value.type()) {
+        return false;
+    }
+    if (type == core::PropertyType::handle) {
+        try {
+            static_cast<void>(Uuid::parse(value.as_string()));
+        } catch (const base::InvalidArgument &) {
+            return false;
+        }
+    }
+    return true;
+}
+
 template <class Reader>
 PropertyDefinition definition(const Reader &view, Uuid id, std::string name,
                               bool for_write = false) {
@@ -202,7 +216,7 @@ PropertyDefinition definition(const Reader &view, Uuid id, std::string name,
         required = value->as_boolean() ? core::Required::required : core::Required::optional;
     }
     const auto default_value = view.try_get(id, "default", Key::none());
-    if (default_value && (type == core::PropertyType::unknown || default_value->type() != type)) {
+    if (default_value && !matches_value_type(type, *default_value)) {
         malformed(base::Damage::inconsistent, "property type and default");
     }
     std::optional<Uuid> target;
@@ -241,6 +255,7 @@ PropertyDefinition definition(const Reader &view, Uuid id, std::string name,
 inline validator::Domain validator_domain(core::PropertyType type) {
     switch (type) {
     case core::PropertyType::string:
+    case core::PropertyType::handle:
         return validator::Domain::text;
     case core::PropertyType::bytes:
         return validator::Domain::bytes;
@@ -315,7 +330,7 @@ using WriteDefinitions = std::map<read_index::DerivedSet::PropertyKey, WriteDefi
 
 inline void validate_definition_value(const PropertyDefinition &definition, const Value &value,
                                       std::optional<validator::Rule> *prepared = nullptr) {
-    if (definition.type != core::PropertyType::unknown && definition.type != value.type()) {
+    if (definition.type != core::PropertyType::unknown && !matches_value_type(definition.type, value)) {
         throw core::ValueError(core::ValueFault::wrong_value_kind);
     }
     if (!definition.validator) {
@@ -638,7 +653,7 @@ void validate_slot(const Reader &view, Uuid instance, std::string_view property,
         }
         const auto rule = detail::read_validator(view, instance, type);
         if (const auto current = view.try_get(instance, "default", Key::none())) {
-            if (type == core::PropertyType::unknown || current->type() != type) {
+            if (!detail::matches_value_type(type, *current)) {
                 throw core::ValueError(core::ValueFault::wrong_value_kind);
             }
             if (rule) {
@@ -648,7 +663,7 @@ void validate_slot(const Reader &view, Uuid instance, std::string_view property,
     }
     if (property == "default") {
         const auto type = detail::declared_type(view, instance, true);
-        if (type == core::PropertyType::unknown || value.type() != type) {
+        if (!detail::matches_value_type(type, value)) {
             throw core::ValueError(core::ValueFault::wrong_value_kind);
         }
         if (const auto rule = detail::read_validator(view, instance, type)) {
