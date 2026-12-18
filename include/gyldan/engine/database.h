@@ -3226,6 +3226,24 @@ template <class Factory> class BasicDatabase {
                 });
             }
 
+            core::Handle child_by_id(const core::Uuid &id) const override {
+                session_->check();
+                return session_->with_storage_admission([&] {
+                    std::shared_ptr<Unit> child;
+                    {
+                        std::lock_guard lock(session_->database->metadata);
+                        session_->database->refresh_unlocked(unit_);
+                        // Validate ownership before attempting to admit any storage by UUID.
+                        const auto &ids = unit_->child_ids;
+                        if (std::ranges::find(ids, id) == ids.end()) {
+                            throw core::KeyError(core::KeyFault::unknown_instance);
+                        }
+                        child = session_->database->ensure_unlocked(id);
+                    }
+                    return session_->handle(child, {}, migration_runner());
+                });
+            }
+
             std::vector<core::Handle> children() const override {
                 session_->check();
                 return session_->with_storage_admission([&] {

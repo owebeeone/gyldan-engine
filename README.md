@@ -12,6 +12,11 @@ second whole-database map implementation. See the
 [provider capabilities](dev-docs/PROVIDER_CAPABILITIES.md) for the factory,
 journal, adoption and streaming-replay boundaries.
 
+When a direct child's UUID is known, `parent.child_by_id(id)` checks the
+parent's current child registry and admits just the selected child and
+its required ancestry. The result has the same session, migration runner
+and access rules as a child returned by `children()`.
+
 For a ready heap assembly, use [gyldan-memory](../gyldan-memory/README.md).
 Engine itself has no Files, Catalog, native Journal or Mapped dependency.
 Native durability and recovery qualification belong to Shared and its providers.

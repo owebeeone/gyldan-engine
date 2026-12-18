@@ -2586,6 +2586,12 @@ void parent_adoption_and_required_unit_loading_do_not_touch_siblings() {
                     second_definition &&
                 factory.state->opens == opened,
             "ordinary parent commit/rollback changed definitions or opened a sibling");
+    const auto selected = root.child_by_id(first.uuid());
+    require(selected.uuid() == first.uuid() && factory.state->opens == opened + 1,
+            "direct lookup admitted more than the requested child");
+    require(root.child_by_id(first.uuid()).uuid() == selected.uuid() &&
+                factory.state->opens == opened + 1,
+            "repeated lookup reopened a retained child");
     adopted.ensure_required_unit(first.uuid());
     require(factory.state->opens == opened + 1, "selected child loading opened its sibling");
     bool failed = false;
