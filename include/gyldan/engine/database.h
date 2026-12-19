@@ -3250,6 +3250,9 @@ template <class Factory> class BasicDatabase {
                         if (std::ranges::find(ids, id) == ids.end()) {
                             throw core::KeyError(core::KeyFault::unknown_instance);
                         }
+                        if constexpr (requires(Factory &factory) { factory.check_handle_access(id); }) {
+                            session_->database->factory.check_handle_access(id);
+                        }
                         child = session_->database->ensure_unlocked(id);
                     }
                     return session_->handle(child, {}, migration_runner());
@@ -3264,6 +3267,11 @@ template <class Factory> class BasicDatabase {
                         std::lock_guard lock(session_->database->metadata);
                         session_->database->refresh_unlocked(unit_);
                         for (const auto id : unit_->child_ids) {
+                            if constexpr (requires(Factory &factory) { factory.retired(id); }) {
+                                if (session_->database->factory.retired(id)) {
+                                    continue;
+                                }
+                            }
                             if (session_->database->draining.contains(id)) {
                                 continue;
                             }
