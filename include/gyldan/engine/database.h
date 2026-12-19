@@ -110,6 +110,7 @@ template <class Factory> class BasicDatabase {
         std::weak_ptr<Unit> parent;
         std::vector<std::shared_ptr<Unit>> children;
         std::vector<core::Uuid> child_ids;
+        std::vector<std::function<void()>> drop_failure_views;
         std::shared_ptr<const Publication> latest;
         std::vector<std::shared_ptr<const Publication>> history;
         bool closed = false;
@@ -1103,6 +1104,14 @@ template <class Factory> class BasicDatabase {
             }
             auto result = std::make_shared<Endpoint>();
             result->migration_runner = inherited_runner;
+            if constexpr (requires { database->factory.drain(unit->id); }) {
+                unit->drop_failure_views.emplace_back([weak = std::weak_ptr<Endpoint>(result)] {
+                    if (const auto endpoint = weak.lock()) {
+                        endpoint->failure_backup.reset();
+                        endpoint->base_failure_backup.reset();
+                    }
+                });
+            }
             endpoints.emplace(unit->id, result);
             return result;
         }
@@ -1909,8 +1918,19 @@ template <class Factory> class BasicDatabase {
             };
             std::shared_ptr<Descendants> descendants_ = std::make_shared<Descendants>();
 
-            View current() const {
+            void admit_handle() const {
                 session_->check();
+                if constexpr (requires { session_->database->factory.check_handle_access(unit_->id); }) {
+                    session_->database->factory.check_handle_access(unit_->id);
+                }
+            }
+
+            View current() const {
+                if (fixed_ || !endpoint_->transaction) {
+                    admit_handle();
+                } else {
+                    session_->check();
+                }
                 return fixed_ ? *fixed_ : session_->read(unit_, *endpoint_);
             }
 
@@ -2400,13 +2420,17 @@ template <class Factory> class BasicDatabase {
             }
 
             std::shared_ptr<MigrationRead> effective_capture() const {
-                return captured_migration_read_ ? captured_migration_read_
-                                                : migration_read(current(), true);
+                if (captured_migration_read_) {
+                    admit_handle();
+                    return captured_migration_read_;
+                }
+                return migration_read(current(), true);
             }
 
             template <class Function>
             decltype(auto) read_record(core::Uuid record, Function &&function) const {
                 if (captured_migration_read_) {
+                    admit_handle();
                     const std::lock_guard held(captured_migration_read_->mutex);
                     (void)materialize(*captured_migration_read_, record);
                     return std::forward<Function>(function)(captured_migration_read_->projected);
@@ -2525,7 +2549,7 @@ template <class Factory> class BasicDatabase {
             }
 
             void require_idle_migration_endpoint_unlocked() const {
-                session_->check();
+                admit_handle();
                 if (!fixed_ && (endpoint_->transaction || endpoint_->rollback_error)) {
                     throw core::StateError(core::StateFault::transaction_open);
                 }
@@ -3007,6 +3031,7 @@ template <class Factory> class BasicDatabase {
             }
 
             template <class Function> decltype(auto) lifecycle(Function &&function) {
+                admit_handle();
                 writable();
                 session_->prepare_failure_views();
                 return handle_lifecycle_failure(std::forward<Function>(function));
@@ -3108,7 +3133,7 @@ template <class Factory> class BasicDatabase {
             }
 
             std::string label() const override {
-                session_->check();
+                admit_handle();
                 return unit_->label;
             }
 
@@ -3122,7 +3147,7 @@ template <class Factory> class BasicDatabase {
             }
 
             core::ClosureState closure() const override {
-                session_->check();
+                admit_handle();
                 std::lock_guard lock(session_->database->metadata);
                 session_->database->refresh_unlocked(unit_);
                 return unit_->closed ? core::ClosureState::closed : core::ClosureState::open;
@@ -3134,6 +3159,7 @@ template <class Factory> class BasicDatabase {
 
             core::Handle at(core::ChangeNumber change) const override {
                 session_->check_new_handle();
+                admit_handle();
                 if (fixed_ && change > fixed_->layers().front().change) {
                     throw core::KeyError(core::KeyFault::unknown_change);
                 }
@@ -3149,6 +3175,7 @@ template <class Factory> class BasicDatabase {
 
             core::Handle at(const core::Version &view) const override {
                 session_->check_new_handle();
+                admit_handle();
                 if (fixed_ || endpoint_->transaction) {
                     const auto frontier =
                         fixed_ ? *fixed_ : endpoint_->transaction->logical->base_view();
@@ -3173,6 +3200,7 @@ template <class Factory> class BasicDatabase {
 
             core::Handle snapshot(core::SnapshotState state) const override {
                 session_->check_new_handle();
+                admit_handle();
                 return session_->handle(unit_, snapshot_view(state), migration_runner());
             }
 
@@ -3239,7 +3267,7 @@ template <class Factory> class BasicDatabase {
             }
 
             core::Handle child_by_id(const core::Uuid &id) const override {
-                session_->check();
+                admit_handle();
                 return session_->with_storage_admission([&] {
                     std::shared_ptr<Unit> child;
                     {
@@ -3260,7 +3288,7 @@ template <class Factory> class BasicDatabase {
             }
 
             std::vector<core::Handle> children() const override {
-                session_->check();
+                admit_handle();
                 return session_->with_storage_admission([&] {
                     std::vector<std::shared_ptr<Unit>> children;
                     {
@@ -3287,6 +3315,7 @@ template <class Factory> class BasicDatabase {
             }
 
             void close() override {
+                admit_handle();
                 check_write_access();
                 handle_lifecycle_failure([&] { session_->close_unit(unit_, endpoint_); });
             }
@@ -3318,6 +3347,7 @@ template <class Factory> class BasicDatabase {
             }
 
             void start_transaction() override {
+                admit_handle();
                 writable();
                 session_->with_storage_admission([&] { session_->start(unit_, endpoint_); });
             }
@@ -4356,6 +4386,13 @@ template <class Factory> class BasicDatabase {
                     return;
                 }
             }
+            [[maybe_unused]] auto lifecycle = [&] {
+                if constexpr (requires { database->factory.reserve_close(unit->id); }) {
+                    return database->factory.reserve_close(unit->id);
+                } else {
+                    return nullptr;
+                }
+            }();
             auto writer = begin_writer(unit);
             {
                 std::lock_guard lock(database->metadata);
@@ -5715,6 +5752,9 @@ template <class Factory> class BasicDatabase {
             state_->factory.drain(id);
             state_->draining.insert(id);
             if (retired) {
+                for (const auto &drop : retired->drop_failure_views) {
+                    drop();
+                }
                 if (auto parent = retired->parent.lock()) {
                     std::erase(parent->children, retired);
                 }
