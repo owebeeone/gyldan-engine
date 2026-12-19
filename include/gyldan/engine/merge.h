@@ -2,6 +2,7 @@
 // UUID generation, journal delivery or publication occurs in this module.
 #pragma once
 #include <algorithm>
+#include <map>
 #include <optional>
 #include <set>
 #include <span>
@@ -100,15 +101,25 @@ template <class Child, class Parent> void endpoints(const Child &child, const Pa
 // live and are unchanged. It is also useful to the caller's pending builder.
 template <class Parent> class ProspectiveReader {
   public:
-    ProspectiveReader(const Parent &parent, const MergePlan &plan) : parent_(parent), plan_(plan) {}
+    ProspectiveReader(const Parent &parent, const MergePlan &plan) : parent_(parent), plan_(plan) {
+        for (const auto &item : plan.creates) {
+            types_.try_emplace(item.instance, item.concept_id);
+        }
+    }
+
+    void use_definitions(schema::detail::WriteDefinitions &cache) {
+        definitions_ = &cache;
+    }
+
+    schema::detail::WriteDefinitions *write_definitions() const {
+        return definitions_;
+    }
 
     core::Uuid concept_of(core::Uuid instance) const {
-        const auto found = std::ranges::find_if(
-            plan_.creates, [&](const auto &item) { return item.instance == instance; });
-        if (found != plan_.creates.end()) {
-            return found->concept_id;
+        if (const auto it = types_.find(instance); it != types_.end()) {
+            return it->second;
         }
-        return parent_.concept_of(instance);
+        return types_.emplace(instance, parent_.concept_of(instance)).first->second;
     }
 
     std::optional<core::Value> try_get(core::Uuid instance, std::string_view property,
@@ -151,21 +162,50 @@ template <class Parent> class ProspectiveReader {
   private:
     const Parent &parent_;
     const MergePlan &plan_;
+    mutable std::map<core::Uuid, core::Uuid> types_;
+    schema::detail::WriteDefinitions *definitions_ = nullptr;
 };
 
 namespace detail {
 enum class Validation { merge, ordinary_replay };
 
+// A replay receiver supplies the cache only for ordinary transactions. The
+// previous capture must match in full, including every inherited coordinate.
+struct ReplaySchema {
+    schema::detail::WriteDefinitions definitions;
+    bool verified = false;
+};
+
 template <class Parent>
-void validate_plan(const MergePlan &plan, const Parent &parent, Validation purpose) {
-    for (std::size_t i = 0; i != plan.writes.size(); ++i) {
-        for (std::size_t j = 0; j != i; ++j) {
-            if (detail::same_slot(plan.writes[i].slot, plan.writes[j].slot)) {
-                throw base::Damaged(base::Damage::not_canonical, "duplicate merge slot");
-            }
+void validate_plan(const MergePlan &plan, const Parent &parent, Validation purpose,
+                   ReplaySchema *replay = nullptr) {
+    const auto less = [](const auto *a, const auto *b) { return slot_less(*a, *b); };
+    std::set<const core::PropertyRef *, decltype(less)> slots;
+    for (const auto &write : plan.writes) {
+        if (!slots.insert(&write.slot).second) {
+            throw base::Damaged(base::Damage::not_canonical, "duplicate merge slot");
         }
     }
-    auto concepts = parent.visible_concepts();
+    ProspectiveReader candidate(parent, plan);
+    const auto metadata = [](core::Uuid kind) {
+        return kind == core::builtins::concept_id || kind == core::builtins::property_id;
+    };
+    const bool stable = replay &&
+        std::ranges::none_of(plan.creates, [&](const auto &item) { return metadata(item.concept_id); }) &&
+        std::ranges::none_of(plan.writes, [&](const auto &item) {
+            return metadata(candidate.concept_of(item.slot.instance));
+        });
+    const bool reuse = stable && replay->verified;
+    if (replay) {
+        replay->verified = false;
+        if (!reuse) {
+            replay->definitions.clear();
+        }
+    }
+    if (stable) {
+        candidate.use_definitions(replay->definitions);
+    }
+    auto concepts = reuse ? std::vector<core::Uuid>{} : parent.visible_concepts();
     // Distinguish damaged reached destination schema from an incompatible
     // combination introduced by this selection. This visits schema metadata,
     // never the old ordinary instances/values that migrations would inspect.
@@ -186,16 +226,14 @@ void validate_plan(const MergePlan &plan, const Parent &parent, Validation purpo
             existing_names.push_back(name->as_string());
         }
     }
-    const ProspectiveReader candidate(parent, plan);
-    std::vector<core::Uuid> introduced;
+    std::set<core::Uuid> introduced;
     auto naming = purpose == Validation::merge ? schema::ConceptNames::unique
                                                : schema::ConceptNames::inherited_duplicates;
     for (const auto &creation : plan.creates) {
         if (detail::contains(parent, creation.instance) ||
-            std::ranges::find(introduced, creation.instance) != introduced.end()) {
+            !introduced.insert(creation.instance).second) {
             throw base::Damaged(base::Damage::inconsistent, "duplicate merge creation");
         }
-        introduced.push_back(creation.instance);
         if (creation.concept_id == core::builtins::concept_id) {
             concepts.push_back(creation.instance);
             naming = schema::ConceptNames::unique;
@@ -218,7 +256,9 @@ void validate_plan(const MergePlan &plan, const Parent &parent, Validation purpo
             })) {
             naming = schema::ConceptNames::unique;
         }
-        schema::validate_schema(candidate, concepts, naming);
+        if (!reuse) {
+            schema::validate_schema(candidate, concepts, naming);
+        }
         for (const auto &write : plan.writes) {
             core::require_property_name(write.slot.property);
             if (write.value) {
@@ -227,6 +267,9 @@ void validate_plan(const MergePlan &plan, const Parent &parent, Validation purpo
             } else {
                 schema::validate_removal(candidate, write.slot);
             }
+        }
+        if (replay) {
+            replay->verified = stable;
         }
     } catch (const base::Damaged &) {
         // Destination metadata was already verified. A logical mismatch in
@@ -241,8 +284,9 @@ template <class Parent> void validate(const MergePlan &plan, const Parent &paren
 }
 
 template <class Parent>
-void validate_replayed_transaction(const MergePlan &plan, const Parent &parent) {
-    detail::validate_plan(plan, parent, detail::Validation::ordinary_replay);
+void validate_replayed_transaction(const MergePlan &plan, const Parent &parent,
+                                   detail::ReplaySchema *cache = nullptr) {
+    detail::validate_plan(plan, parent, detail::Validation::ordinary_replay, cache);
 }
 
 namespace detail {

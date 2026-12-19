@@ -902,7 +902,8 @@ template <class Storage, class Attempt> class Transaction {
     }
 
     static void apply(typename Storage::Writer &writer, const Prepared &prepared,
-                      const View *publication_base = nullptr, bool replay = false) {
+                      const View *publication_base = nullptr, bool replay = false,
+                      const std::map<typename View::Collection, bool> &replay_shapes = {}) {
         struct Claim {
             core::Key key;
             std::optional<core::MapPlacement> pair;
@@ -954,7 +955,13 @@ template <class Storage, class Attempt> class Transaction {
                         throw base::Damaged(base::Damage::inconsistent, "replayed map placement identity");
                     }
                 };
-                const auto binding = publication_base->collection_definition(instance, property);
+                const auto is_map = [&] {
+                    if (const auto known = replay_shapes.find(address); known != replay_shapes.end()) {
+                        return known->second;
+                    }
+                    const auto binding = publication_base->collection_definition(instance, property);
+                    return binding && binding->shape == "map";
+                }();
                 for (const auto &key : publication_base->keys(instance, property)) {
                     const auto raw = publication_base->resolve_slot(instance, property, key).placement;
                     if (!raw) {
@@ -964,7 +971,7 @@ template <class Storage, class Attempt> class Transaction {
                     if (raw->authored) {
                         verify(key, raw->authored->token, raw->authored);
                     }
-                    if (binding && binding->shape == "map") {
+                    if (is_map) {
                         const auto effective = publication_base->map_placement({instance, property, key});
                         verify(key, effective.token, effective);
                     }

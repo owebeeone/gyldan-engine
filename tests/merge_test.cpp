@@ -229,6 +229,32 @@ std::vector<PropertyRef> selection(Uuid instance, std::string name) {
     return {{instance, std::move(name), Key::none()}};
 }
 
+void replay_reuses_only_definitions_and_revalidates_each_value() {
+    auto parent = parent_world();
+    engine::merge::detail::ReplaySchema cache;
+    engine::MergePlan plan;
+    plan.writes.push_back({{id(4), "number", Key::none()}, integer(11)});
+    engine::merge::validate_replayed_transaction(plan, parent, &cache);
+    require(cache.verified && cache.definitions.size() == 1, "missing replay definition");
+    parent.apply(plan);
+    plan.writes.front().value = Value::string("bad");
+    refuses<core::ValueError>(core::ValueFault::wrong_value_kind, [&] {
+        engine::merge::validate_replayed_transaction(plan, parent, &cache);
+    });
+
+    engine::MergePlan edit;
+    edit.writes.push_back({{id(2), "property_type", Key::none()},
+                           Value::string(std::string(core::type_name(core::PropertyType::string)))});
+    engine::merge::validate_replayed_transaction(edit, parent, &cache);
+    require(!cache.verified && cache.definitions.empty(), "metadata edit retained definitions");
+    parent.apply(edit);
+    engine::merge::validate_replayed_transaction(plan, parent, &cache);
+    plan.writes.front().value = integer(12);
+    refuses<core::ValueError>(core::ValueFault::wrong_value_kind, [&] {
+        engine::merge::validate_replayed_transaction(plan, parent, &cache);
+    });
+}
+
 void selected_child_wins_only_selected_slots_and_preserves_child() {
     auto parent = parent_world();
     auto child = World::child_of(parent);
@@ -483,6 +509,7 @@ void byte_string_merge_compares_payloads_and_preserves_empty_values() {
 
 int main() {
     try {
+        replay_reuses_only_definitions_and_revalidates_each_value();
         selected_child_wins_only_selected_slots_and_preserves_child();
         tombstones_compare_effective_values_and_second_merge_is_empty();
         duplicate_selection_and_absent_slot_do_not_create_extra_owners();

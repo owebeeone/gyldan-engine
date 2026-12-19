@@ -4895,6 +4895,10 @@ template <class Factory> class BasicDatabase {
         std::shared_ptr<State> state_;
         MarkEncoding marks_;
         ChildReplayPolicy children_;
+        // Reuse only the last successfully published ordinary schema. A different
+        // parent capture, metadata edit or interrupted publication forces a miss.
+        std::shared_ptr<const Publication> verified_schema_;
+        merge::detail::ReplaySchema replay_schema_;
 
         static void inconsistent() {
             throw base::Damaged(base::Damage::inconsistent, "replayed model state");
@@ -4934,9 +4938,15 @@ template <class Factory> class BasicDatabase {
       private:
         static void validate_replayed_migrations(const Candidate &candidate) {
             const auto &before = *candidate.base;
+            // Consecutive slots of one instance share the same immutable origin.
+            std::optional<core::Uuid> previous;
+            std::optional<std::pair<core::Uuid, core::Uuid>> existing;
             const auto reserved_slot = [&](const SlotDelta &write) {
                 const auto &slot = write.slot;
-                const auto existing = before.instance_origin(slot.instance);
+                if (previous != slot.instance) {
+                    existing = before.instance_origin(slot.instance);
+                    previous = slot.instance;
+                }
                 return (existing && migration::is_metadata_concept(existing->first)) ||
                        migration::is_vocabulary_record(slot.instance) ||
                        (existing && existing->first == core::builtins::concept_id &&
@@ -5386,7 +5396,11 @@ template <class Factory> class BasicDatabase {
             if (!lifecycle) {
                 try {
                     if (candidate.header.kind == ReplayKind::transaction) {
-                        merge::validate_replayed_transaction(plan, *candidate.base);
+                        if (!verified_schema_ || verified_schema_->capture != candidate.header.base) {
+                            replay_schema_ = {};
+                        }
+                        verified_schema_.reset();
+                        merge::validate_replayed_transaction(plan, *candidate.base, &replay_schema_);
                         validate_replayed_migrations(candidate);
                     } else {
                         merge::validate(plan, *candidate.base);
@@ -5496,6 +5510,9 @@ template <class Factory> class BasicDatabase {
                 }
                 resolved.activations.push_back(std::move(activation));
             }
+            std::map<typename View::Collection, bool> maps;
+            const bool stable_schema =
+                candidate.header.kind == ReplayKind::transaction && replay_schema_.verified;
             const auto map_schema_field = [](const auto &write) {
                 const auto &name = write.slot.property;
                 return name == "shape" || name == "value_type" || name == "target_concept" ||
@@ -5528,16 +5545,41 @@ template <class Factory> class BasicDatabase {
                         }
                     }
                 }
-                for (const auto &write : resolved.writes) {
-                    if (write.value && write.placement) {
-                        const auto binding = final.collection_definition(write.slot.instance, write.slot.property);
-                        if (binding && binding->shape == "map") {
-                            (void)final.map_placement(write.slot);
+                // The shape belongs to the collection, not the individual key.
+                // For ordinary writes against unchanged metadata, validation
+                // already resolved the exact definition on this capture.
+                const auto is_map = [&](const core::PropertyRef &slot) {
+                    if (stable_schema) {
+                        const auto type = final.concept_of(slot.instance);
+                        const auto &definitions = replay_schema_.definitions;
+                        const auto found = definitions.find({type, slot.property});
+                        if (found != definitions.end()) {
+                            return found->second.definition->shape == "map";
                         }
+                    }
+                    const auto binding = final.collection_definition(slot.instance, slot.property);
+                    return binding && binding->shape == "map";
+                };
+                for (const auto &write : resolved.writes) {
+                    if (!write.value || !write.placement) {
+                        continue;
+                    }
+                    const auto &slot = write.slot;
+                    const auto [item, inserted] = maps.try_emplace({slot.instance, slot.property});
+                    if (inserted) {
+                        item->second = is_map(slot);
+                    }
+                    if (item->second) {
+                        (void)final.map_placement(slot);
                     }
                 }
             }
-            Apply::apply(*candidate.writer, resolved, candidate.base ? &*candidate.base : nullptr, true);
+            // A schema edit may give the baseline a different shape from the final view.
+            if (!stable_schema) {
+                maps.clear();
+            }
+            Apply::apply(*candidate.writer, resolved, candidate.base ? &*candidate.base : nullptr,
+                         true, maps);
             if (publication->attempt) {
                 Layout::publication(*candidate.writer, *publication->attempt, publication->prior);
             }
@@ -5590,6 +5632,11 @@ template <class Factory> class BasicDatabase {
             }
             state_->outcomes.at({journal_owner->id, candidate.header.transaction}) =
                 core::TransactionOutcome::committed(candidate.header.change);
+            if (candidate.header.kind == ReplayKind::transaction && replay_schema_.verified) {
+                verified_schema_ = publication;
+            } else {
+                verified_schema_.reset();
+            }
             candidate.published = true;
         }
 

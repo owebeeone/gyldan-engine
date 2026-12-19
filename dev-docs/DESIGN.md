@@ -465,6 +465,13 @@ hints from building retain resolved identities, schema and base coordinates;
 they are validated before use. Bad hints fall back to normal resolution.
 Hints affect work only, never allocation order or persistent bytes.
 
+During replay, consecutive ordinary transactions can share validated
+property definitions when the new base matches the last published capture,
+including its inherited coordinates. The receiver invalidates this cache
+on a changed capture, a concept or property edit, or a failed ordinary
+publication. It checks every incoming slot, value and reference even on a
+cache hit. Instance types are local to the prospective transaction.
+
 Proposed deterministic application order:
 
 1. Start the underlying generations transaction and matching object-table
