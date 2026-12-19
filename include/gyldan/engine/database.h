@@ -129,6 +129,7 @@ template <class Factory> class BasicDatabase {
         mutable std::mutex sources;
         std::set<core::Uuid> drawn;
         std::map<core::Uuid, std::shared_ptr<Unit>> units;
+        std::set<core::Uuid> draining;
         std::map<std::pair<core::Uuid, core::Uuid>, core::TransactionOutcome> outcomes;
         std::shared_ptr<Unit> root;
         std::string root_name;
@@ -276,6 +277,9 @@ template <class Factory> class BasicDatabase {
             auto graph = capture::live_graph(
                 unit->id,
                 [&](core::Uuid id) -> capture::LivePublication {
+                    if (draining.contains(id)) {
+                        throw core::StateError(core::StateFault::closed_handle);
+                    }
                     const auto &current = units.at(id);
                     if (refresh == Refresh::current) {
                         const_cast<State *>(this)->refresh_local_unlocked(current);
@@ -1145,6 +1149,11 @@ template <class Factory> class BasicDatabase {
         void prepare_failure_views() {
             std::lock_guard lock(database->metadata);
             for (const auto &[id, endpoint] : endpoints) {
+                if (database->draining.contains(id)) {
+                    endpoint->failure_backup.reset();
+                    endpoint->base_failure_backup.reset();
+                    continue;
+                }
                 endpoint->failure_backup = read_unlocked(database->units.at(id), *endpoint);
                 endpoint->base_failure_backup = endpoint->transaction
                                                     ? endpoint->transaction->logical->base_view()
@@ -1163,6 +1172,9 @@ template <class Factory> class BasicDatabase {
                 // Prepare complete logical retained views before candidate storage
                 // is abandoned; their pending tries do not point at new allocations.
                 for (const auto &[id, endpoint] : endpoints) {
+                    if (database->draining.contains(id)) {
+                        continue;
+                    }
                     if (refresh == State::Refresh::last_admitted || !endpoint->failure_backup ||
                         !endpoint->base_failure_backup) {
                         endpoint->failure_backup =
@@ -3252,6 +3264,9 @@ template <class Factory> class BasicDatabase {
                         std::lock_guard lock(session_->database->metadata);
                         session_->database->refresh_unlocked(unit_);
                         for (const auto id : unit_->child_ids) {
+                            if (session_->database->draining.contains(id)) {
+                                continue;
+                            }
                             children.push_back(session_->database->ensure_unlocked(id));
                         }
                     }
@@ -4111,6 +4126,31 @@ template <class Factory> class BasicDatabase {
             return handle(unit);
         }
 
+        // Ask a lifecycle-aware provider for the short structural reservation
+        // before taking writers. Include frozen graph nodes as well as the
+        // smaller set of live layers needing writer exclusion.
+        using RegisterIntent = std::function<void(core::Uuid, const core::Record &)>;
+        RegisterIntent reserve_structure(core::Uuid publisher,
+                                         const std::vector<std::shared_ptr<Unit>> &sources) {
+            if constexpr (requires { database->factory.structural_enabled(); }) {
+                if (database->factory.structural_enabled()) {
+                    std::set<core::Uuid> dependencies;
+                    {
+                        std::lock_guard lock(database->metadata);
+                        for (const auto &source : sources) {
+                            const auto graph =
+                                View(database->capture_unlocked(source), database->identity).version();
+                            for (size_t index = 0; index < graph.graph().nodes.size(); ++index) {
+                                dependencies.insert(graph.layer(index).handle);
+                            }
+                        }
+                    }
+                    return database->factory.reserve_structure(publisher, dependencies);
+                }
+            }
+            return {};
+        }
+
         core::Handle
         child(const std::vector<std::pair<std::shared_ptr<Unit>, core::HandleMode>> &parents,
               std::shared_ptr<core::MigrationRunner> runner, base::TreeLayout layout) {
@@ -4141,6 +4181,16 @@ template <class Factory> class BasicDatabase {
                 }
             }
             const std::vector<core::Uuid> units(reservation.begin(), reservation.end());
+            RegisterIntent registration;
+            if constexpr (requires { database->factory.structural_enabled(); }) {
+                if (database->factory.structural_enabled()) {
+                    std::vector<std::shared_ptr<Unit>> sources;
+                    for (const auto &link : parents) {
+                        sources.push_back(link.first);
+                    }
+                    registration = reserve_structure(parent->id, sources);
+                }
+            }
             auto admission = [&] {
                 if constexpr (requires { database->factory.begin_birth(parent->id, units); }) {
                     return database->factory.begin_birth(parent->id, units);
@@ -4212,13 +4262,17 @@ template <class Factory> class BasicDatabase {
                 if (!conflicts.empty()) {
                     throw StructuralConflictError(conflicts.front());
                 }
+                const auto child_record = core::Records::child(id, born.links);
+                if (registration) {
+                    registration(attempt_id, child_record);
+                }
                 auto unit =
                     std::make_shared<Unit>(id, make_storage(*database, born, layout), label);
                 unit->parent = parent;
                 unit->links = born.links;
                 auto writer = unit->storage.begin();
                 auto recording = journal.begin(parent->id, attempt_id);
-                recording.add(core::Records::child(id, born.links));
+                recording.add(child_record);
                 const auto body = core::Commits::make(std::nullopt, base.front().change, {}, {});
                 auto publication =
                     std::make_shared<Publication>(Publication{unit->storage.latest(),
@@ -4469,6 +4523,12 @@ template <class Factory> class BasicDatabase {
             }
             // Both authorities are held in UUID order. The source authority is
             // private and always abandoned; it never publishes or journals.
+            RegisterIntent registration;
+            if constexpr (requires { database->factory.structural_enabled(); }) {
+                if (database->factory.structural_enabled()) {
+                    registration = reserve_structure(parent->id, {child, parent});
+                }
+            }
             PrivateWriter source_authority, destination_authority;
             if (child->id < parent->id) {
                 source_authority.writer = begin_writer(child);
@@ -4658,9 +4718,12 @@ template <class Factory> class BasicDatabase {
             return attempt.run([&] {
                 const auto attempt_id = attempt.attempt;
                 auto &durable = attempt.result;
-                auto recording = journal.begin(parent->id, attempt_id);
                 std::vector<core::Record> records{core::Records::merge(
                     child->id, parent->id, source.version(), destination.version())};
+                if (registration) {
+                    registration(attempt_id, records.front());
+                }
+                auto recording = journal.begin(parent->id, attempt_id);
                 std::vector<core::ReplayDecision> decisions;
                 std::vector<core::Uuid> creations;
                 auto operation = core::OperationNumber::first();
@@ -5624,6 +5687,32 @@ template <class Factory> class BasicDatabase {
     BasicDatabase(core::Uuid logical_uuid, Factory factory)
         : state_(std::make_shared<State>(logical_uuid, std::move(factory))) {
         State::connect_read_index(state_);
+    }
+
+    // Provider-only eviction after lifecycle fencing. Keep child_ids and
+    // archived birth order intact. New lookups must go through the fenced
+    // factory, while existing views retain the exact resources they captured.
+    void drain_unit(core::Uuid id) requires requires(Factory &factory) { factory.drain(id); } {
+        std::shared_ptr<Unit> retired;
+        {
+            std::lock_guard held(state_->metadata);
+            const auto found = state_->units.find(id);
+            if (found != state_->units.end()) {
+                retired = found->second;
+                if (retired == state_->root || retired->writer_open || retired->recovery_attempt ||
+                    !retired->children.empty()) {
+                    throw core::WriterBusy(id);
+                }
+            }
+            state_->factory.drain(id);
+            state_->draining.insert(id);
+            if (retired) {
+                if (auto parent = retired->parent.lock()) {
+                    std::erase(parent->children, retired);
+                }
+                state_->units.erase(found);
+            }
+        }
     }
 
     // The open database's read index: its switch and counters, for tests,
