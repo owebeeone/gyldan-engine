@@ -993,9 +993,8 @@ template <class Storage, class Attempt> class Transaction {
                 ? publication_base->continued_link_binding(value.slot, value.value) : std::nullopt;
         };
         bool batched = false;
-        if constexpr (requires(typename Storage::Writer &target,
-                               std::vector<typename Storage::Writer::FreshRow> rows) {
-                          target.put_fresh(std::move(rows));
+        if constexpr (requires(typename Storage::Writer &target) {
+                          target.put_fresh(std::vector<typename Storage::Writer::FreshRow>{});
                       }) {
             constexpr std::size_t minimum_fresh_batch = 32;
             if (!replay && prepared.writes.size() >= minimum_fresh_batch &&

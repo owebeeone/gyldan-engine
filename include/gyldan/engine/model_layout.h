@@ -454,10 +454,9 @@ template <class Storage> struct ModelLayout {
                 order = order.next();
             }
         };
-        if constexpr (requires(Writer &target, std::span<const typename Storage::KeyView> keys,
-                               std::vector<typename Writer::FreshRow> rows) {
+        if constexpr (requires(Writer &target, std::span<const typename Storage::KeyView> keys) {
                           target.intern_batch(keys);
-                          target.put_fresh(std::move(rows));
+                          target.put_fresh(std::vector<typename Writer::FreshRow>{});
                       }) {
             // Intern all instance and concept UUIDs in exact authored order through one
             // replayable batch, then submit Index::instance + both creation indexes together.
@@ -506,8 +505,8 @@ template <class Storage> struct ModelLayout {
                 order = order.next();
             }
             writer.put_fresh(std::move(rows));
-        } else if constexpr (requires(Writer &target, std::vector<typename Writer::FreshRow> rows) {
-                                 target.put_fresh(std::move(rows));
+        } else if constexpr (requires(Writer &target) {
+                                 target.put_fresh(std::vector<typename Writer::FreshRow>{});
                              }) {
             // Keep primary rows and identity allocation in authored order. The
             // writer sorts the creation indexes for one private, replayable batch.
