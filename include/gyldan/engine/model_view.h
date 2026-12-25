@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <map>
 #include <memory>
+#include <iterator>
 #include <mutex>
 #include <optional>
 #include <ranges>
@@ -742,7 +743,7 @@ template <class Storage> class ModelView {
             }
             for (const auto parent : schema::detail::parents(*this, concept_id)) {
                 const core::PropertyRef edge{concept_id, "extends", core::Key::text(parent.text())};
-                const auto start = result.sources.size();
+                const auto start = std::ssize(result.sources);
                 add(edge, resolve_slot(edge.instance, edge.property, edge.key, true));
                 if (self(self, parent)) {
                     return true;
@@ -847,7 +848,7 @@ template <class Storage> class ModelView {
                 layers.push_back(*found);
             }
         } else {
-            layers.assign(layers_.begin() + start, layers_.end());
+            layers.assign(layers_.begin() + static_cast<std::ptrdiff_t>(start), layers_.end());
             if (pending_position_ >= start) {
                 pending_position = pending_position_ - start;
             }
@@ -980,7 +981,7 @@ template <class Storage> class ModelView {
 
         // The reconstructed view must precede the lower conversion within the
         // already-established upper scope, including an initially empty map.
-        const auto prefix_end = layers_.begin() + lower_index;
+        const auto prefix_end = layers_.begin() + static_cast<std::ptrdiff_t>(lower_index);
         const auto within_cut = [&](std::span<const core::LayerChange> points) {
             return std::ranges::none_of(points, [&](const auto &point) {
                 const auto old = std::ranges::find(cut, point.handle, &core::LayerChange::handle);
@@ -1000,7 +1001,7 @@ template <class Storage> class ModelView {
                                                  point.handle, &Layer::handle);
             if (layer != prefix_end) {
                 upper_source = true;
-                const auto pending = pending_ && layer == layers_.begin() + pending_position_ &&
+                const auto pending = pending_ && std::cmp_equal(layer - layers_.begin(), pending_position_) &&
                     point.change == (pending_change_ ? *pending_change_ : layer->change.next());
                 if (pending ||
                     !within_cut(numbered_root(*layer, point.change).second.ancestors())) {
