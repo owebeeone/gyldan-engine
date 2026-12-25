@@ -13,6 +13,8 @@
 #include <set>
 #include <string>
 #include <thread>
+#include <array>
+#include <span>
 #include <utility>
 #include <vector>
 #include <gyldan/base/uuid_source.h>
@@ -1359,15 +1361,31 @@ template <class Factory> class BasicDatabase {
             }
         }
 
-        std::shared_ptr<const void> reserve_publication_units(std::span<const core::Uuid> units) {
+        template <class Provider> struct HoldsOf {
+            using type = std::vector<std::unique_ptr<PrivateWriter>>;
+        };
+
+        template <class Provider>
+            requires requires(Provider &provider, std::span<const core::Uuid> units) {
+                provider.reserve_migration_units(units);
+            }
+        struct HoldsOf<Provider> {
+            using type = decltype(std::declval<Provider &>().reserve_migration_units(
+                std::declval<std::span<const core::Uuid>>()));
+        };
+
+        using PublicationHolds = typename HoldsOf<Factory>::type;
+
+        std::shared_ptr<PublicationHolds>
+        reserve_publication_units(std::span<const core::Uuid> units) {
             if (units.empty()) {
                 return {};
             }
             if constexpr (requires { database->factory.reserve_migration_units(units); }) {
-                auto holds = database->factory.reserve_migration_units(units);
-                return std::make_shared<decltype(holds)>(std::move(holds));
+                return std::make_shared<PublicationHolds>(
+                    database->factory.reserve_migration_units(units));
             } else {
-                auto holds = std::make_shared<std::vector<std::unique_ptr<PrivateWriter>>>();
+                auto holds = std::make_shared<PublicationHolds>();
                 holds->reserve(units.size());
                 for (const auto id : units) {
                     auto hold = std::make_unique<PrivateWriter>();
@@ -1923,6 +1941,13 @@ template <class Factory> class BasicDatabase {
                 if constexpr (requires { session_->database->factory.check_handle_access(unit_->id); }) {
                     session_->database->factory.check_handle_access(unit_->id);
                 }
+            }
+
+            // Losing lifecycle storage while admitting a write retires the
+            // session's other writers. A read only reports the refusal.
+            void admit_writer() const {
+                session_->check(true);
+                session_->with_storage_admission([&] { admit_handle(); });
             }
 
             View current() const {
@@ -2742,7 +2767,7 @@ template <class Factory> class BasicDatabase {
                 }
             }
 
-            std::shared_ptr<const void> guard_direct_migration_tail(
+            std::shared_ptr<PublicationHolds> guard_direct_migration_tail(
                 const View &committed, const View &pending, std::span<const core::Uuid> held = {},
                 std::vector<migration::PinnedView<View>> *frontier = nullptr,
                 bool check_bindings = true, const Txn *transaction = nullptr) const {
@@ -3031,7 +3056,7 @@ template <class Factory> class BasicDatabase {
             }
 
             template <class Function> decltype(auto) lifecycle(Function &&function) {
-                admit_handle();
+                admit_writer();
                 writable();
                 session_->prepare_failure_views();
                 return handle_lifecycle_failure(std::forward<Function>(function));
@@ -3315,7 +3340,7 @@ template <class Factory> class BasicDatabase {
             }
 
             void close() override {
-                admit_handle();
+                admit_writer();
                 check_write_access();
                 handle_lifecycle_failure([&] { session_->close_unit(unit_, endpoint_); });
             }
@@ -3347,7 +3372,7 @@ template <class Factory> class BasicDatabase {
             }
 
             void start_transaction() override {
-                admit_handle();
+                admit_writer();
                 writable();
                 session_->with_storage_admission([&] { session_->start(unit_, endpoint_); });
             }
@@ -4167,7 +4192,12 @@ template <class Factory> class BasicDatabase {
         // Ask a lifecycle-aware provider for the short structural reservation
         // before taking writers. Include frozen graph nodes as well as the
         // smaller set of live layers needing writer exclusion.
-        using RegisterIntent = std::function<void(core::Uuid, const core::Record &)>;
+        // Registration receives the relatives' writers this operation already
+        // holds, so the provider never contends with its own authority.
+        using HeldWriters = std::span<const PublicationHolds *const>;
+        using RegisterIntent =
+            std::function<void(core::Uuid, const core::Record &, HeldWriters)>;
+
         RegisterIntent reserve_structure(core::Uuid publisher,
                                          const std::vector<std::shared_ptr<Unit>> &sources) {
             if constexpr (requires { database->factory.structural_enabled(); }) {
@@ -4302,7 +4332,8 @@ template <class Factory> class BasicDatabase {
                 }
                 const auto child_record = core::Records::child(id, born.links);
                 if (registration) {
-                    registration(attempt_id, child_record);
+                    const std::array<const PublicationHolds *, 1> held_writers{&admission.second};
+                    registration(attempt_id, child_record, held_writers);
                 }
                 auto unit =
                     std::make_shared<Unit>(id, make_storage(*database, born, layout), label);
@@ -4597,7 +4628,7 @@ template <class Factory> class BasicDatabase {
             std::vector<StoreDelta> stores;
             std::vector<std::pair<core::Uuid, core::MigrationRecordPatch>> merge_receipts;
             std::vector<core::Uuid> held{child->id, parent->id};
-            std::shared_ptr<const void> ancestor_writers;
+            std::shared_ptr<PublicationHolds> ancestor_writers;
             std::shared_ptr<core::MigrationRunner> source_runner, parent_runner;
             const bool migration_vocabulary = source.instance_origin(migration::migration_concept) ||
                                               destination.instance_origin(migration::migration_concept);
@@ -4724,7 +4755,7 @@ template <class Factory> class BasicDatabase {
             for (const auto &write : plan.writes) {
                 slots.push_back({write.slot, write.value, write.placement});
             }
-            std::shared_ptr<const void> schema_writers;
+            std::shared_ptr<PublicationHolds> schema_writers;
             std::vector<migration::PinnedView<View>> frontier;
             if (std::ranges::any_of(plan.creates, [](const auto &item) {
                     return item.concept_id == core::builtins::concept_id ||
@@ -4766,7 +4797,9 @@ template <class Factory> class BasicDatabase {
                 std::vector<core::Record> records{core::Records::merge(
                     child->id, parent->id, source.version(), destination.version())};
                 if (registration) {
-                    registration(attempt_id, records.front());
+                    const std::array<const PublicationHolds *, 2> held_writers{
+                        ancestor_writers.get(), schema_writers.get()};
+                    registration(attempt_id, records.front(), held_writers);
                 }
                 auto recording = journal.begin(parent->id, attempt_id);
                 std::vector<core::ReplayDecision> decisions;
