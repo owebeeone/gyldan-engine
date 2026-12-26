@@ -2,6 +2,7 @@
 // publication path as live application; no journal writer or UUID source runs.
 #pragma once
 
+#include <algorithm>
 #include <map>
 #include <cstddef>
 #include <concepts>
@@ -50,6 +51,37 @@ void apply_change(Receiver &receiver, const BasicChangeRecords<Traits> &change,
                   const ValidatedChange<Traits> &validated);
 template <class Receiver, class Traits>
 void apply_change(Receiver &receiver, const ValidatedChange<Traits> &validated);
+
+// Every publication that a recorded change names, without duplicates.
+template <class Mark>
+std::vector<core::LayerChange> replay_dependencies(const BasicReplayHeader<Mark> &header) {
+    std::vector<core::LayerChange> result;
+    const auto add = [&](const core::Version &version) {
+        for (const auto coordinate : version.layers()) {
+            if (std::ranges::find(result, coordinate) == result.end()) {
+                result.push_back(coordinate);
+            }
+        }
+    };
+    if (header.base) {
+        add(*header.base);
+    }
+    // Parent-only reconstruction consumes resolved merge facts. Its
+    // source coordinates are provenance, not physical data inputs.
+    for (const auto &link : header.links) {
+        add(link.capture);
+    }
+    if (header.source) {
+        add(*header.source);
+    }
+    if (header.kind == ReplayKind::close) {
+        const core::LayerChange last{header.handle, header.after_change};
+        if (std::ranges::find(result, last) == result.end()) {
+            result.push_back(last);
+        }
+    }
+    return result;
+}
 
 namespace replay_detail {
 [[noreturn]] inline void inconsistent() {

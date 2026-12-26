@@ -597,6 +597,12 @@ template <class Factory> class BasicDatabase {
                     }
                     for (const auto child :
                          UnitMetadata<Storage>::children_metadata(storage).children) {
+                        if constexpr (requires { factory.retired(child); }) {
+                            // A deleted child has no descendants and no data.
+                            if (factory.retired(child)) {
+                                continue;
+                            }
+                        }
                         auto registered = UnitMetadata<Storage>::child_definition(storage, child);
                         if (!registered || registered->owner() != id) {
                             throw core::StateError(core::StateFault::migration_scan_incomplete);
@@ -5116,33 +5122,7 @@ template <class Factory> class BasicDatabase {
         template <class Mark>
         std::vector<core::LayerChange>
         required_dependencies(const BasicReplayHeader<Mark> &header) const {
-            std::vector<core::LayerChange> result;
-            const auto add = [&](core::LayerChange coordinate) {
-                if (std::ranges::find(result, coordinate) == result.end()) {
-                    result.push_back(coordinate);
-                }
-            };
-            if (header.base) {
-                for (const auto coordinate : header.base->layers()) {
-                    add(coordinate);
-                }
-            }
-            // Parent-only reconstruction consumes resolved merge facts. Its
-            // source coordinates are provenance, not physical data inputs.
-            for (const auto &link : header.links) {
-                for (const auto point : link.capture.layers()) {
-                    add(point);
-                }
-            }
-            if (header.source) {
-                for (const auto coordinate : header.source->layers()) {
-                    add(coordinate);
-                }
-            }
-            if (header.kind == ReplayKind::close) {
-                add({header.handle, header.after_change});
-            }
-            return result;
+            return replay_dependencies(header);
         }
 
         // Streaming input preflight can authorize a dependency produced by an
