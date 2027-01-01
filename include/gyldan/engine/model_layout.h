@@ -577,7 +577,10 @@ template <class Storage> struct ModelLayout {
                                    bool prior_slot_known_absent) {
         auto cell = value_cell(writer, value);
         if (placement || change) {
-            auto run = value ? change : std::nullopt;
+            std::optional<core::ChangeNumber> run;
+            if (value && change) {
+                run.emplace(*change);
+            }
             if (!prior_slot_known_absent) {
                 const auto prior = slot(writer, instance_id, property, key);
                 if (value && prior.value == value) {
