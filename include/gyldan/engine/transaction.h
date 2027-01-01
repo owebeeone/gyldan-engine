@@ -42,7 +42,6 @@ template <class Storage, class Attempt> class Transaction {
         bool store;
         core::OperationNumber number;
         bool old_epoch = false;
-        bool initial_scalar = false;
     };
 
     struct Original {
@@ -62,6 +61,7 @@ template <class Storage, class Attempt> class Transaction {
     struct Assignment {
         std::shared_ptr<const Original> original;
         core::OperationNumber last;
+        bool initial_scalar = false;
     };
 
     using Assignments = PendingTrie<Assignment>;
@@ -70,7 +70,6 @@ template <class Storage, class Attempt> class Transaction {
     core::Uuid attempt_;
     Attempt journal_;
     std::shared_ptr<const PendingDelta> pending_ = std::make_shared<const PendingDelta>();
-    PendingTrie<StoreDelta> stores_;
     Assignments assignments_;
     // These caches contain only the captured committed baseline. Every reader
     // checks its prospective pending delta first; staged schema never enters
@@ -81,7 +80,11 @@ template <class Storage, class Attempt> class Transaction {
     mutable PendingTrie<Original> schema_values_;
     mutable PendingTrie<std::vector<core::Key>> schema_keys_;
     mutable std::optional<std::vector<core::Uuid>> visible_concepts_;
-    std::vector<Operation> operations_;
+    // The journal owns accepted records. Ordinary rewrites only replace the
+    // assignment ordinal. Migration seals alone need earlier epoch payloads.
+    std::size_t operation_count_ = 0;
+    std::vector<core::OperationNumber> creation_numbers_;
+    std::vector<Operation> old_epoch_;
     std::uint64_t logical_operations_ = 0;
     std::uint64_t materializations_ = 0;
     bool open_ = true;
@@ -275,28 +278,19 @@ template <class Storage, class Attempt> class Transaction {
         }
     };
 
-    static base::Bytes store_key(std::string_view name, const core::Key &entry) {
-        key_encoding::KeyWriter key;
-        key.text(name);
-        KeyCodec<>::append(key, entry);
-        return key.take();
-    }
-
     static base::Bytes operation_key(const core::PropertyRef &slot, bool store) {
         auto key =
-            store ? store_key(slot.property, slot.key) : model_detail::pending_slot_key(slot);
+            store ? model_detail::pending_store_key(slot.property, slot.key)
+                  : model_detail::pending_slot_key(slot);
         key.insert(key.begin(), static_cast<std::uint8_t>(store));
         return key;
     }
 
     static Assignments remember_assignment(Assignments entries, const core::PropertyRef &slot,
                                            bool store, core::OperationNumber number,
-                                           Original previous, bool *first_assignment = nullptr) {
+                                           Original previous, bool initial_scalar = false) {
         const auto key = operation_key(slot, store);
         const auto *prior = entries.find(key);
-        if (first_assignment) {
-            *first_assignment = !prior;
-        }
         if (prior) {
             if (!previous.preserve_ownership || prior->original->preserve_ownership) {
                 return entries.with(key, Assignment{prior->original, number});
@@ -305,15 +299,16 @@ template <class Storage, class Attempt> class Transaction {
             previous.preserve_ownership = true;
         }
         return entries.with(
-            key, Assignment{std::make_shared<const Original>(std::move(previous)), number});
+            key, Assignment{std::make_shared<const Original>(std::move(previous)), number,
+                            !prior && initial_scalar});
     }
 
     core::OperationNumber next_operation() const {
-        if (operations_.size() == std::numeric_limits<std::uint64_t>::max()) {
+        if (operation_count_ == std::numeric_limits<std::uint64_t>::max()) {
             throw core::StateError(core::StateFault::number_exhausted);
         }
         return core::NumericCodec::from_external<core::OperationNumber>(
-            static_cast<std::uint64_t>(operations_.size()) + 1);
+            static_cast<std::uint64_t>(operation_count_) + 1);
     }
 
     core::Uuid revision() const {
@@ -386,14 +381,13 @@ template <class Storage, class Attempt> class Transaction {
     }
 
   public:
-    std::size_t operation_count() const noexcept { return operations_.size(); }
+    std::size_t operation_count() const noexcept { return operation_count_; }
 
     std::shared_ptr<const PendingDelta> old_epoch_effects(std::size_t boundary,
         const std::shared_ptr<const PendingDelta> &admitted) const {
         auto result = *admitted;
-        for (std::size_t index = boundary; index < operations_.size(); ++index) {
-            const auto &operation = operations_[index];
-            if (!operation.old_epoch) {
+        for (const auto &operation : old_epoch_) {
+            if (core::NumericCodec::to_external(operation.number) <= boundary) {
                 continue;
             }
             const auto &wire = operation.record.wire();
@@ -408,27 +402,38 @@ template <class Storage, class Attempt> class Transaction {
     }
 
   private:
-    void accept(std::shared_ptr<const PendingDelta> delta, PendingTrie<StoreDelta> stores,
+    template <class T>
+    static void reserve_suffix(std::vector<T> &log, std::size_t extra) {
+        if (extra > log.max_size() - log.size()) {
+            throw std::bad_alloc();
+        }
+        const auto required = log.size() + extra;
+        if (required > log.capacity()) {
+            const auto increment = std::max(log.capacity(), std::size_t{8});
+            const auto grown = increment > log.max_size() - log.capacity()
+                                   ? log.max_size()
+                                   : log.capacity() + increment;
+            log.reserve(std::max(required, grown));
+        }
+    }
+
+    void accept(std::shared_ptr<const PendingDelta> delta,
                 Assignments assignments, std::vector<Operation> batch,
                 bool materialization = false) {
         static_assert(std::is_nothrow_move_constructible_v<Operation>);
         std::vector<core::Record> records;
         records.reserve(batch.size());
+        std::size_t creations = 0, epochs = 0;
         for (const auto &operation : batch) {
             records.push_back(operation.record);
+            creations += operation.created.has_value();
+            epochs += operation.old_epoch;
         }
-        if (batch.size() > operations_.max_size() - operations_.size()) {
+        if (batch.size() > std::numeric_limits<std::size_t>::max() - operation_count_) {
             throw std::bad_alloc();
         }
-        const auto required = operations_.size() + batch.size();
-        if (required > operations_.capacity()) {
-            const auto capacity = operations_.capacity();
-            const auto increment = std::max(capacity, std::size_t{8});
-            const auto grown = increment > operations_.max_size() - capacity
-                                   ? operations_.max_size()
-                                   : capacity + increment;
-            operations_.reserve(std::max(required, grown));
-        }
+        reserve_suffix(creation_numbers_, creations);
+        reserve_suffix(old_epoch_, epochs);
         bool dirties_schema = schema_dirty_;
         if (!dirties_schema) {
             const SchemaReader after(*this, delta);
@@ -456,10 +461,16 @@ template <class Storage, class Attempt> class Transaction {
         } else {
             logical_operations_ += static_cast<std::uint64_t>(batch.size());
         }
-        operations_.insert(operations_.end(), std::make_move_iterator(batch.begin()),
-                           std::make_move_iterator(batch.end()));
+        operation_count_ += batch.size();
+        for (auto &operation : batch) {
+            if (operation.created) {
+                creation_numbers_.push_back(operation.number);
+            }
+            if (operation.old_epoch) {
+                old_epoch_.push_back(std::move(operation));
+            }
+        }
         assignments_ = std::move(assignments);
-        stores_ = std::move(stores);
         pending_ = std::move(delta);
         schema_dirty_ = dirties_schema;
     }
@@ -534,7 +545,6 @@ template <class Storage, class Attempt> class Transaction {
         const auto before = view();
         auto delta = *pending_;
         auto assignments = assignments_;
-        auto stores = stores_;
         std::vector<Operation> records;
         std::optional<core::OperationNumber> number;
         const auto advance = [&] {
@@ -611,13 +621,12 @@ template <class Storage, class Attempt> class Transaction {
             const auto assigned = advance();
             assignments = remember_assignment(std::move(assignments), slot, true, assigned,
                                               {try_get_store(write.property, write.key)});
-            stores = stores.with(store_key(write.property, write.key), write);
             candidate = std::make_shared<const PendingDelta>(
                 candidate->with_store(write.property, write.key, write.value));
             records.push_back({core::Records::set_store(write.property, write.key, write.value),
                                slot, std::nullopt, true, assigned});
         }
-        accept(std::move(candidate), std::move(stores), std::move(assignments), std::move(records),
+        accept(std::move(candidate), std::move(assignments), std::move(records),
                materialization);
     }
 
@@ -640,7 +649,7 @@ template <class Storage, class Attempt> class Transaction {
             std::make_shared<const PendingDelta>(pending_->with_slot(slot, value, position));
         validate_candidate(SchemaReader(*this, candidate), slot.instance, slot.property);
         const auto record = core::Records::set(slot, value, position);
-        accept(std::move(candidate), stores_, std::move(assignments),
+        accept(std::move(candidate), std::move(assignments),
                {{record, std::move(slot), std::nullopt, false, number, old_epoch}});
     }
 
@@ -659,7 +668,7 @@ template <class Storage, class Attempt> class Transaction {
         schema::validate_removal(prospective, slot);
         validate_candidate(prospective, slot.instance, slot.property);
         const auto record = core::Records::remove(slot);
-        accept(std::move(candidate), stores_, std::move(assignments),
+        accept(std::move(candidate), std::move(assignments),
                {{record, std::move(slot), std::nullopt, false, number, old_epoch}});
     }
 
@@ -708,11 +717,10 @@ template <class Storage, class Attempt> class Transaction {
             schema::validate_slot(selected, instance, value.property, value.key, value.value);
             number = number.next();
             core::PropertyRef slot{instance, value.property, value.key};
-            bool first_assignment = false;
+            const bool initial_scalar =
+                ordinary_record && slot.key.is_none() && !value.value.is_reference();
             assignments = remember_assignment(std::move(assignments), slot, false, number, {},
-                                              &first_assignment);
-            const bool initial_scalar = first_assignment && ordinary_record && slot.key.is_none() &&
-                                        !value.value.is_reference();
+                                              initial_scalar);
             const auto position =
                 slot.key.is_none()
                     ? std::nullopt
@@ -720,7 +728,7 @@ template <class Storage, class Attempt> class Transaction {
                                        selected, slot);
             delta = delta.with_slot(slot, value.value, position);
             records.push_back({core::Records::set(slot, value.value, position), std::move(slot),
-                               std::nullopt, false, number, false, initial_scalar});
+                               std::nullopt, false, number});
         }
         auto candidate = std::make_shared<const PendingDelta>(std::move(delta));
         if (concept_id == core::builtins::concept_id) {
@@ -746,7 +754,7 @@ template <class Storage, class Attempt> class Transaction {
             records.push_back({core::Records::set(attachment, reference, position),
                                std::move(attachment), std::nullopt, false, number});
         }
-        accept(std::move(candidate), stores_, std::move(assignments), std::move(records));
+        accept(std::move(candidate), std::move(assignments), std::move(records));
     }
 
   public:
@@ -768,7 +776,7 @@ template <class Storage, class Attempt> class Transaction {
     std::optional<core::Value> try_get_store(std::string_view property,
                                              const core::Key &key) const {
         core::require_property_name(property);
-        if (const auto value = stores_.find(store_key(property, key))) {
+        if (const auto value = pending_->stores.find(model_detail::pending_store_key(property, key))) {
             return value->value;
         }
         return Layout::store_slot(base_.layers().front().storage, property, key).value;
@@ -788,12 +796,10 @@ template <class Storage, class Attempt> class Transaction {
         const core::PropertyRef slot{core::Uuid{}, std::string(property), key};
         const auto number = next_operation();
         auto assignments = remember_assignment(assignments_, slot, true, number, {previous});
-        auto stores =
-            stores_.with(store_key(property, key), StoreDelta{std::string(property), key, value});
         auto candidate = std::make_shared<const PendingDelta>(
             pending_->with_store(std::string(property), key, value));
         const auto record = core::Records::set_store(property, key, value);
-        accept(std::move(candidate), std::move(stores), std::move(assignments),
+        accept(std::move(candidate), std::move(assignments),
                {{record, slot, std::nullopt, true, number}});
     }
 
@@ -834,59 +840,84 @@ template <class Storage, class Attempt> class Transaction {
             allow_fresh_scalar_writes && !staged_schema_ && materializations_ == 0;
         Prepared result;
         result.creations = pending_->creation_order();
-        std::vector<core::ReplayDecision> decisions;
         const SchemaReader selected(*this, pending_, clean_schema());
-        // An explicit rewrite of an equal local value participates in the
-        // causal order when this transaction publishes another change.
-        std::vector<std::pair<std::size_t, SlotDelta>> equal_writes;
-        bool schema_edited = false;
-        for (const auto &operation : operations_) {
-            bool effective = operation.created.has_value();
-            if (operation.slot) {
-                const auto key = operation_key(*operation.slot, operation.store);
-                const auto *assignment = assignments_.find(key);
-                if (!assignment) {
-                    throw base::Damaged(base::Damage::inconsistent, "missing pending original");
-                }
-                if (assignment->last == operation.number) {
-                    const auto &original = assignment->original;
-                    if (operation.store) {
-                        const auto *final =
-                            stores_.find(store_key(operation.slot->property, operation.slot->key));
-                        effective = final && original->value != final->value;
-                        if (effective) {
-                            result.store_writes.push_back(*final);
-                        }
-                    } else {
-                        // A restored schema slot can still have governed other writes.
-                        schema_edited = schema_edited ||
-                                        schema::changes_write_validation(selected, *operation.slot);
-                        const auto *final =
-                            pending_->slots.find(model_detail::pending_slot_key(*operation.slot));
-                        effective = final && publishes_slot(*final, *original, selected);
-                        if (!effective && final && final->value && original->locally_owned) {
-                            equal_writes.emplace_back(decisions.size(), *final);
-                        }
-                        if (effective) {
-                            // Only the last assignment reaches this point. An initializer
-                            // qualifies when it was also the first assignment to the slot.
-                            if (collect_fresh_writes && operation.initial_scalar) {
-                                result.fresh_scalar_writes.push_back(result.writes.size());
-                            }
-                            result.writes.push_back(*final);
-                        }
-                    }
-                }
+        // Retain immutable roots during resolution. Visit only final slots,
+        // in the same ordinal order as the accepted record stream.
+        struct Final {
+            const Assignment *assignment;
+            const SlotDelta *slot;
+            const StoreDelta *store;
+        };
+        const auto pending = pending_;
+        const auto assignments = assignments_;
+        std::vector<Final> finals;
+        const auto lookup = [&](const core::PropertyRef &slot, bool store) {
+            const auto *found = assignments.find(operation_key(slot, store));
+            if (!found) {
+                throw base::Damaged(base::Damage::inconsistent, "missing pending original");
             }
-            decisions.push_back({operation.number, effective ? core::ReplayEffect::effective
-                                                             : core::ReplayEffect::dropped});
+            return found;
+        };
+        pending->slots.for_each([&](const SlotDelta &slot) {
+            finals.push_back({lookup(slot.slot, false), &slot, nullptr});
+        });
+        pending->stores.for_each([&](const StoreDelta &store) {
+            finals.push_back({lookup({core::Uuid{}, store.property, store.key}, true),
+                              nullptr, &store});
+        });
+        std::sort(finals.begin(), finals.end(), [](const Final &a, const Final &b) {
+            return a.assignment->last < b.assignment->last;
+        });
+        std::vector<const SlotDelta *> equal_writes;
+        bool schema_edited = false;
+        for (auto &item : finals) {
+            const auto &original = *item.assignment->original;
+            if (item.store) {
+                if (original.value != item.store->value) {
+                    result.store_writes.push_back(*item.store);
+                } else {
+                    item.assignment = nullptr;
+                }
+                continue;
+            }
+            const auto &final = *item.slot;
+            schema_edited = schema_edited ||
+                            schema::changes_write_validation(selected, final.slot);
+            if (publishes_slot(final, original, selected)) {
+                if (collect_fresh_writes && item.assignment->initial_scalar) {
+                    result.fresh_scalar_writes.push_back(result.writes.size());
+                }
+                result.writes.push_back(final);
+            } else if (final.value && original.locally_owned) {
+                equal_writes.push_back(&final);
+            } else {
+                item.assignment = nullptr;
+            }
         }
         if (result.creations.empty() && result.writes.empty() && result.store_writes.empty()) {
             return result;
         }
-        for (const auto &[decision, write] : equal_writes) {
-            decisions[decision].effect = core::ReplayEffect::effective;
-            result.writes.push_back(write);
+        // Equal local rewrites follow other writes when a change wins.
+        for (const auto *write : equal_writes) {
+            result.writes.push_back(*write);
+        }
+        std::vector<core::ReplayDecision> decisions;
+        decisions.reserve(operation_count_);
+        for (std::size_t index = 0; index < operation_count_; ++index) {
+            decisions.push_back({core::NumericCodec::from_external<core::OperationNumber>(index + 1),
+                                 core::ReplayEffect::dropped});
+        }
+        const auto effective = [&](core::OperationNumber number) {
+            decisions.at(core::NumericCodec::to_external(number) - 1).effect =
+                core::ReplayEffect::effective;
+        };
+        for (const auto number : creation_numbers_) {
+            effective(number);
+        }
+        for (const auto &item : finals) {
+            if (item.assignment) {
+                effective(item.assignment->last);
+            }
         }
         if (schema_edited && !result.writes.empty()) {
             validate_pending_schema(selected, result.writes);

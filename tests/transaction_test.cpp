@@ -1075,6 +1075,39 @@ void writes_retain_first_original_and_prepare_never_reads_storage() {
     require(counts->accesses == after_schema, "schema preparation reread committed storage");
 }
 
+void repeated_store_rewrites_keep_final_ordinals(std::size_t repeats) {
+    World world;
+    auto fail = std::make_shared<bool>(false);
+    engine::Transaction<Storage, Admission> tx(world.view(), world.uuids.next(), Admission{fail});
+    const auto key = core::Key::none();
+    tx.set_store("a", key, number(0));
+    const auto snapshot = tx.view();
+    for (std::size_t i = 0; i < repeats; ++i) {
+        tx.set_store("a", key, core::Value::string(std::string(65536, 'x') + std::to_string(i)));
+    }
+    tx.set_store("z", key, number(2));
+    *fail = true;
+    try {
+        tx.set_store("z", key, number(3));
+        throw std::logic_error("refused store published");
+    } catch (const std::bad_alloc &) {
+    }
+    *fail = false;
+    tx.set_store("a", key, number(4));
+    require(snapshot.try_get_store("a", key) == number(0) &&
+                tx.operation_count() == repeats + 3 && tx.try_get_store("z", key) == number(2),
+            "refusal or overwrite damaged a captured root");
+    const auto prepared = tx.prepare(core::ChangeNumber::before_first());
+    require(prepared.store_writes.size() == 2 && prepared.store_writes[0].property == "z" &&
+                prepared.store_writes[1].property == "a" && prepared.body.has_value(),
+            "store effects followed key order instead of final ordinal");
+    const auto &decisions = prepared.body->wire().decisions;
+    require(decisions.size() == repeats + 3, "lost overwritten journal ordinals");
+    for (std::size_t i = 0; i < decisions.size(); ++i) {
+        require(decisions[i].effective == (i >= repeats + 1), "incorrect final store effect");
+    }
+}
+
 void journal_admission_failure_preserves_call_state() {
     World world;
     auto fail = std::make_shared<bool>(false);
@@ -1486,8 +1519,14 @@ void derived_schema_validation_reuses_read_index_and_invalidates_on_schema_edit(
 }
 } // namespace
 
-int main() {
+int main(int argc, char **argv) {
     try {
+        if (argc == 2 && std::string_view(argv[1]) == "large-rewrites") {
+            repeated_store_rewrites_keep_final_ordinals(4096);
+            std::cout << "verified 4096 large rewrites\n";
+            return 0;
+        }
+        repeated_store_rewrites_keep_final_ordinals(24);
         accepted_calls_and_resolved_effects();
         batched_creations_preserve_numbers_and_both_creation_indexes();
         creation_batches_refuse_duplicates_and_leave_exhaustion_to_single_creates();
