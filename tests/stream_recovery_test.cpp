@@ -1,0 +1,384 @@
+#include <gyldan/engine/stream_recovery.h>
+#include <iostream>
+#include <stdexcept>
+
+namespace {
+using namespace gyldan;
+namespace es = engine::stream;
+namespace cs = core::stream;
+using namespace gyldan::core;
+
+void check(bool valid) {
+    if (!valid) {
+        throw std::runtime_error("stream recovery fixture mismatch");
+    }
+}
+
+Uuid id(std::uint8_t suffix) {
+    Uuid::Bytes bytes{};
+    bytes.back() = suffix;
+    return Uuid::from_bytes(bytes);
+}
+
+OperationNumber op(std::uint64_t number) {
+    return NumericCodec::from_external<OperationNumber>(number);
+}
+
+template <class T> struct Rows final : cs::Sequence<T> {
+    std::vector<T> data;
+
+    struct Reader final : cs::Cursor<T> {
+        std::vector<T> items;
+        std::size_t at = 0;
+
+        explicit Reader(std::vector<T> input) : items(std::move(input)) {}
+
+        std::optional<T> next() override {
+            if (at == items.size()) {
+                return {};
+            }
+            return items.at(at++);
+        }
+    };
+
+    std::unique_ptr<cs::Cursor<T>> open() const override {
+        return std::make_unique<Reader>(data);
+    }
+};
+
+struct ChangeFixture final : cs::Change {
+    Record first = Records::begin(id(1), Version::compose({id(1), ChangeNumber::before_first()}));
+    cs::Commit terminal{id(1), id(2), ChangeNumber::before_first(), ChangeNumber::first(), {}};
+    Rows<cs::Operation> rows;
+    Rows<cs::Metadata> items;
+
+    const Record &opening() const override {
+        return first;
+    }
+
+    const cs::Commit &commit() const override {
+        return terminal;
+    }
+
+    const cs::Sequence<cs::Operation> &operations() const override {
+        return rows;
+    }
+
+    const cs::Sequence<cs::Metadata> &metadata() const override {
+        return items;
+    }
+
+    void add(Record record, ReplayEffect effect = ReplayEffect::effective) {
+        const auto number = op(++terminal.totals.operations);
+        rows.data.push_back({number, std::move(record)});
+        items.data.push_back(ReplayDecision{number, effect});
+    }
+
+    void rank(Uuid instance) {
+        items.data.push_back(cs::Creation{++terminal.totals.creations, instance});
+    }
+};
+
+using CellKey = std::pair<es::Table, base::Bytes>;
+
+struct Root final : es::Snapshot {
+    std::map<CellKey, base::Bytes> cells;
+    Rows<cs::Operation> log;
+    es::Position mark{RevisionNumber::initial(), 0};
+
+    es::Position position() const noexcept override {
+        return mark;
+    }
+
+    const cs::Sequence<cs::Operation> &operations() const override {
+        return log;
+    }
+
+    std::optional<base::Bytes> find(es::Table table, base::ByteView key) const override {
+        const auto found = cells.find({table, {key.begin(), key.end()}});
+        if (found == cells.end()) {
+            return {};
+        }
+        return found->second;
+    }
+
+    std::unique_ptr<cs::Cursor<es::Cell>> scan(es::Table table,
+                                               base::ByteView prefix) const override {
+        Rows<es::Cell> result;
+        for (const auto &[where, value] : cells) {
+            const auto &[kind, key] = where;
+            if (kind == table && key.size() >= prefix.size() &&
+                std::equal(prefix.begin(), prefix.end(), key.begin())) {
+                result.data.push_back({key, value});
+            }
+        }
+        return result.open();
+    }
+};
+
+struct Workspace final : es::Workspace {
+    std::shared_ptr<const Root> root = std::make_shared<Root>();
+    bool fail_append = false;
+
+    struct Batch final : es::Batch {
+        Workspace &workspace;
+        std::shared_ptr<Root> next = std::make_shared<Root>();
+
+        explicit Batch(Workspace &owner) : workspace(owner) {}
+
+        std::optional<base::Bytes> find(es::Table table, base::ByteView key) const override {
+            return next->find(table, key);
+        }
+
+        std::unique_ptr<cs::Cursor<es::Cell>> scan(es::Table table,
+                                                   base::ByteView prefix) const override {
+            return next->scan(table, prefix);
+        }
+
+        void put(es::Table table, base::ByteView key, base::ByteView value) override {
+            next->cells[{table, {key.begin(), key.end()}}] =
+                base::Bytes(value.begin(), value.end());
+        }
+
+        void erase(es::Table table, base::ByteView key) override {
+            next->cells.erase(CellKey{table, {key.begin(), key.end()}});
+        }
+
+        void append(const cs::Operation &row) override {
+            if (workspace.fail_append && !next->log.data.empty()) {
+                throw std::bad_alloc();
+            }
+            next->log.data.push_back(row);
+        }
+
+        const cs::Sequence<cs::Operation> &seal(es::Position mark) override {
+            check(mark.operations == next->log.data.size());
+            next->mark = mark;
+            return next->log;
+        }
+
+        void install() noexcept override {
+            workspace.root = std::move(next);
+        }
+    };
+
+    std::unique_ptr<es::Batch> begin() override {
+        return std::make_unique<Batch>(*this);
+    }
+
+    std::shared_ptr<const es::Snapshot> snapshot() const override {
+        return root;
+    }
+};
+
+auto changes() {
+    auto input = std::make_shared<ChangeFixture>();
+    const PropertyRef address{id(3), "name", Key::none()};
+    input->add(Records::create(id(3), id(8)));
+    input->add(Records::set(address, Value::string("first")), ReplayEffect::dropped);
+    input->add(Records::create(id(4), id(8)));
+    input->add(Records::set_store("name", Key::none(), Value::string("store")));
+    input->add(Records::set(address, Value::string(std::string(70000, 'x'))));
+    input->rank(id(4));
+    input->rank(id(3));
+    return input;
+}
+
+void verify_order_and_pins() {
+    std::unique_ptr<const es::Resolved> plan;
+    std::weak_ptr<const es::Snapshot> prior;
+    unsigned checked = 0;
+    {
+        Workspace workspace;
+        auto input = changes();
+        es::WorkspaceReplayResolver resolver(input, [&](const es::Resolved &candidate) {
+            check(candidate.commit().journal_owner == id(1));
+            check(candidate.effects().open()->next()->number == op(3));
+            ++checked;
+        });
+        plan = resolver.validate(*input, workspace);
+        prior = workspace.snapshot();
+    }
+    check(!prior.expired() && checked == 1 && plan->snapshot().position().operations == 5);
+    auto all = plan->operations().open();
+    auto metadata = plan->metadata().open();
+    auto effects = plan->effects().open();
+    auto again = plan->effects().open();
+    const auto expected = changes();
+    for (const std::uint64_t n : {3U, 1U, 4U, 5U}) {
+        const auto row = effects->next();
+        check(row && row->number == op(n) &&
+              row->record.encoded() == expected->rows.data.at(n - 1).record.encoded());
+    }
+    check(!effects->next());
+    plan.reset();
+    check(again->next()->number == op(3));
+    check(all->next()->number == op(1) && all->next()->number == op(2));
+    check(std::get<ReplayDecision>(*metadata->next()).operation == op(1));
+}
+
+template <class Mutate> void reject(Mutate mutate) {
+    Workspace workspace;
+    auto input = changes();
+    mutate(*input);
+    const auto old = workspace.root;
+    es::WorkspaceReplayResolver resolver(input, [](const es::Resolved &) { check(false); });
+    try {
+        (void)resolver.validate(*input, workspace);
+    } catch (const base::Damaged &) {
+        check(workspace.root == old);
+        return;
+    }
+    check(false);
+}
+
+void failures() {
+    reject([](auto &c) { c.terminal.journal_owner = id(7); });
+    reject([](auto &c) { c.terminal.change = ChangeNumber::first().next(); });
+    reject([](auto &c) { c.terminal.totals.operations = 4; });
+    reject([](auto &c) { c.first = Records::close(id(1)); });
+    reject([](auto &c) { c.rows.data[1].record = Records::close(id(1)); });
+    reject([](auto &c) { c.rows.data[2].record = c.rows.data.front().record; });
+    reject([](auto &c) { c.rows.data[2].number = op(2); });
+    reject([](auto &c) { c.items.data[1] = ReplayDecision{op(2), ReplayEffect::effective}; });
+    reject([](auto &c) { c.items.data[0] = ReplayDecision{op(1), ReplayEffect::dropped}; });
+    reject([](auto &c) { c.items.data[1] = ReplayDecision{op(1), ReplayEffect::dropped}; });
+    reject([](auto &c) { c.items.data[6] = cs::Creation{2, id(4)}; });
+    reject([](auto &c) { c.items.data[6] = cs::Creation{1, id(3)}; });
+    reject([](auto &c) { c.items.data.pop_back(); });
+    reject([](auto &c) { c.terminal.totals.sources = 1; });
+    reject([](auto &c) { c.items.data.push_back(cs::Creation{3, id(5)}); });
+    reject([](auto &c) {
+        c.rows.data[4].record = Records::remove({id(3), "name", Key::none()});
+        c.items.data[1] = ReplayDecision{op(2), ReplayEffect::effective};
+        c.items.data[4] = ReplayDecision{op(5), ReplayEffect::dropped};
+    });
+    reject([](auto &c) {
+        c.rows.data[4].record = Records::set_store("name", Key::none(), Value::string("again"));
+        c.items.data[4] = ReplayDecision{op(5), ReplayEffect::dropped};
+    });
+    Workspace workspace;
+    const auto input = changes();
+    workspace.fail_append = true;
+    const auto old = workspace.root;
+
+    struct Unavailable {};
+
+    es::WorkspaceReplayResolver resolver(input, [](const es::Resolved &) { throw Unavailable{}; });
+    try {
+        (void)resolver.validate(*input, workspace);
+        check(false);
+    } catch (const std::bad_alloc &) {
+        check(workspace.root == old);
+    }
+    workspace.fail_append = false;
+    try {
+        (void)resolver.validate(*input, workspace);
+        check(false);
+    } catch (const Unavailable &) {
+        // A private workspace can be discarded. No resolution escaped.
+    }
+    Workspace limited;
+    DecodeLimits limits;
+    limits.record_bytes = base::ByteCount::kibibytes(64);
+    es::WorkspaceReplayResolver restricted(input, [](const auto &) { check(false); }, limits);
+    try {
+        (void)restricted.validate(*input, limited);
+        check(false);
+    } catch (const DecodeBudgetExceeded &) {
+        check(limited.root->position().operations == 0);
+    }
+}
+
+void lifecycle() {
+    const auto base = Version::compose({id(1), ChangeNumber::before_first()});
+    for (const auto &opening : {Records::root(id(1), "main"), Records::close(id(1)),
+                                Records::child(id(4), {{id(1), HandleMode::overlay, base}})}) {
+        auto input = std::make_shared<ChangeFixture>();
+        input->first = opening;
+        input->terminal.change.reset();
+        Workspace workspace;
+        es::WorkspaceReplayResolver resolver(input, [&](const es::Resolved &plan) {
+            check(plan.opening().encoded() == opening.encoded() && !plan.effects().open()->next());
+        });
+        check(!resolver.validate(*input, workspace)->commit().change);
+    }
+}
+
+void activate(ChangeFixture &input, Uuid instance) {
+    const LayerChange owner{id(1), ChangeNumber::first()};
+    const auto base = Version::compose({id(1), ChangeNumber::before_first()});
+    auto &totals = input.terminal.totals;
+    ++totals.activations;
+    totals.sources += 2;
+    totals.entries += 2;
+    auto &rows = input.items.data;
+    rows.push_back(cs::Activation{owner, id(1), base, instance, id(8), id(9), "lookup", 2, 2});
+    rows.push_back(BindingSource{{id(8), "properties", Key::text("lookup")}, owner});
+    rows.push_back(BindingSource{{id(9), "shape", Key::none()}, owner});
+    rows.push_back(MapActivationEntry{Key::text("a"), {1, id(1)}, {{1, id(1)}, {}}});
+    rows.push_back(MapActivationEntry{Key::text("b"), {2, id(1)}, {{2, id(1)}, {}}});
+}
+
+void activation_groups() {
+    auto input = changes();
+    input->first = Records::merge(id(5), id(1), Version::compose({id(5), ChangeNumber::first()}),
+                                  Version::compose({id(1), ChangeNumber::before_first()}));
+    activate(*input, id(3));
+    activate(*input, id(4));
+    Workspace workspace;
+    es::WorkspaceReplayResolver resolver(input, [](const es::Resolved &plan) {
+        check(plan.opening().wire().kind == RecordKind::Merge);
+    });
+    check(resolver.validate(*input, workspace)->commit().totals.activations == 2);
+    reject([](auto &c) {
+        activate(c, id(3));
+        activate(c, id(3));
+    });
+    reject([](auto &c) {
+        activate(c, id(3));
+        c.items.data[9] = c.items.data[8];
+    });
+    reject([](auto &c) {
+        activate(c, id(3));
+        std::get<MapActivationEntry>(c.items.data.back()).key = Key::text("a");
+    });
+    reject([](auto &c) {
+        activate(c, id(3));
+        std::get<MapActivationEntry>(c.items.data.back()).incarnation.rank = 1;
+    });
+    reject([](auto &c) {
+        activate(c, id(3));
+        c.items.data.pop_back();
+    });
+}
+
+void ordinal_boundaries() {
+    auto input = std::make_shared<ChangeFixture>();
+    for (unsigned n = 0; n < 260; ++n) {
+        input->add(Records::set_store("p", Key::text(std::to_string(259 - n)), Value::null()));
+    }
+    Workspace workspace;
+    es::WorkspaceReplayResolver resolver(input, [](const es::Resolved &plan) {
+        auto effects = plan.effects().open();
+        for (unsigned n = 1; n <= 260; ++n) {
+            check(effects->next()->number == op(n));
+        }
+        check(!effects->next());
+    });
+    (void)resolver.validate(*input, workspace);
+}
+} // namespace
+
+int main() {
+    try {
+        verify_order_and_pins();
+        failures();
+        lifecycle();
+        activation_groups();
+        ordinal_boundaries();
+    } catch (const std::exception &error) {
+        std::cerr << error.what() << '\n';
+        return 1;
+    }
+}

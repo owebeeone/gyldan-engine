@@ -1,5 +1,5 @@
 gyldan_test_default_check()
-set(engine_checks journal transaction_interfaces history schema pending_trie value_codec merge query replay model_view
+set(engine_checks journal transaction_interfaces stream_recovery history schema pending_trie value_codec merge query replay model_view
     transaction database database_history unit_metadata core_history migration migration_metadata
     migration_read read_index_entry)
 if(GYLDAN_ENGINE_READ_INDEX)
