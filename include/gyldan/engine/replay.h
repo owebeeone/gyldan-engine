@@ -261,9 +261,11 @@ template <class Traits> auto validate(const BasicChangeRecords<Traits> &change) 
     return Validated<Mark>{std::move(header), std::move(effects)};
 }
 
+using RecordLoader = std::function<core::Record(std::size_t)>;
+
 template <class Receiver, class Traits, class Mark>
 void apply(Receiver &receiver, const BasicChangeRecords<Traits> &change,
-           const Validated<Mark> &validated) {
+           const Validated<Mark> &validated, RecordLoader load = {}) {
     // prepare must clean up its own partial work if it throws before returning.
     auto candidate = receiver.prepare(validated.header);
     static_assert(noexcept(receiver.abort(candidate)), "replay candidate abort must not throw");
@@ -274,8 +276,13 @@ void apply(Receiver &receiver, const BasicChangeRecords<Traits> &change,
             receiver.apply(candidate, change.records.front(), std::nullopt);
         } else {
             for (const auto &effect : validated.effects) {
-                receiver.apply(candidate, change.records[effect.record],
-                               std::optional(effect.operation));
+                if (load) {
+                    const auto record = load(effect.record);
+                    receiver.apply(candidate, record, std::optional(effect.operation));
+                } else {
+                    receiver.apply(candidate, change.records[effect.record],
+                                   std::optional(effect.operation));
+                }
             }
         }
         receiver.publish(candidate);
@@ -316,7 +323,8 @@ template <class Traits> void ordinal_source(std::span<const BasicChangeRecords<T
 }
 } // namespace replay_detail
 
-// Effect-only replay owns the opening record and effective documents.
+// Effect-only replay owns its opening and either effective documents or
+// a pinned loader. Each apply gets its own copy of the loader cursor.
 // It never exposes this subset as the complete recorded transaction.
 // Observers and apply require a live plan. After moving a plan, use
 // the destination and only destroy or assign to the source.
@@ -326,20 +334,31 @@ template <class Traits> class ReplayEffects {
     Change retained_;
     replay_detail::Validated<Mark> plan_;
 
-    ReplayEffects(Change retained, replay_detail::Validated<Mark> plan)
-        : retained_(std::move(retained)), plan_(std::move(plan)) {}
+    replay_detail::RecordLoader load_;
+
+    ReplayEffects(Change retained, replay_detail::Validated<Mark> plan,
+                  replay_detail::RecordLoader load)
+        : retained_(std::move(retained)), plan_(std::move(plan)), load_(std::move(load)) {}
 
   public:
     const BasicReplayHeader<Mark> &header() const { return plan_.header; }
     const core::Record &opening() const { return retained_.records.front(); }
 
     template <class Receiver> void apply(Receiver &receiver) const {
-        replay_detail::apply(receiver, retained_, plan_);
+        replay_detail::apply(receiver, retained_, plan_, load_);
     }
+
+    // A backing provider must return exactly the accepted documents in
+    // keep order, or throw before yielding a changed document.
+    struct Backing {
+        std::function<void(const core::Record &)> keep;
+        replay_detail::RecordLoader load;
+    };
 
     template <class Source>
     static ReplayEffects read(core::Uuid owner, core::Uuid transaction, Mark before,
-                              core::CommitBody body, Source &&source) {
+                              core::CommitBody body, Source &&source,
+                              std::optional<Backing> backing = {}) {
         using namespace replay_detail;
         Change retained{owner, transaction, std::move(before), {}, std::move(body)};
         std::map<core::Uuid, Effect> creations;
@@ -356,7 +375,8 @@ template <class Traits> class ReplayEffects {
                 if (core::NumericCodec::to_external(number) != index) {
                     inconsistent();
                 }
-                const Effect effect{retained.records.size(), number};
+                const Effect effect{backing ? creations.size() + writes.size() : retained.records.size(),
+                                    number};
                 if (auto key = slot(record)) {
                     // Any later write, even a dropped one, invalidates an
                     // earlier effective decision for the same slot.
@@ -372,7 +392,11 @@ template <class Traits> class ReplayEffects {
                     creations.emplace(core::RecordFields::uuid(record.wire().create->instance),
                                       effect);
                 }
-                retained.records.push_back(record);
+                if (backing) {
+                    backing->keep(record);
+                } else {
+                    retained.records.push_back(record);
+                }
             });
         auto header = checked_header(retained);
         std::vector<Effect> ordered;
@@ -381,7 +405,8 @@ template <class Traits> class ReplayEffects {
             ordered.push_back(creations.at(id));
         }
         ordered.insert(ordered.end(), writes.begin(), writes.end());
-        return ReplayEffects(std::move(retained), {std::move(header), std::move(ordered)});
+        return ReplayEffects(std::move(retained), {std::move(header), std::move(ordered)},
+                             backing ? std::move(backing->load) : RecordLoader{});
     }
 };
 

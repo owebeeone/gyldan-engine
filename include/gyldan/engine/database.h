@@ -5395,18 +5395,20 @@ template <class Factory> class BasicDatabase {
                 return;
             }
             std::vector<core::Uuid> creation_ids;
-            MergePlan plan;
             for (const auto &creation : candidate.creations) {
                 creation_ids.push_back(creation.instance);
-                plan.creates.push_back({creation.instance, creation.concept_id});
-            }
-            for (const auto &write : candidate.writes) {
-                plan.writes.push_back({write.slot, write.value});
             }
             if (creation_ids != candidate.header.creations) {
                 inconsistent();
             }
             if (!lifecycle) {
+                // Validation only reads the prospective values. Keep their
+                // placement metadata and storage in the receiver until apply.
+                struct ReplayView {
+                    std::span<const InstanceDelta> creates;
+                    std::span<const SlotDelta> writes;
+                };
+                const ReplayView plan{candidate.creations, candidate.writes};
                 try {
                     if (candidate.header.kind == ReplayKind::transaction) {
                         if (!verified_schema_ || verified_schema_->capture != candidate.header.base) {
@@ -5489,8 +5491,9 @@ template <class Factory> class BasicDatabase {
             }
             using Apply = Transaction<Storage, typename NoJournal::Attempt>;
             typename Apply::Prepared resolved{candidate.header.change, candidate.header.commit,
-                                              candidate.creations, candidate.writes,
-                                              candidate.stores};
+                                              std::move(candidate.creations),
+                                              std::move(candidate.writes),
+                                              std::move(candidate.stores)};
             for (const auto &wire : candidate.header.commit.wire().map_activations) {
                 auto activation = core::RecordFields::activation(wire);
                 if (!candidate.base || activation.owner.handle != candidate.unit->id ||
@@ -5505,8 +5508,8 @@ template <class Factory> class BasicDatabase {
                     inconsistent();
                 }
                 if (activation.scope == activation.owner.handle) {
-                    const auto final = candidate.base->prospective_publication(change, candidate.creations,
-                                                                                candidate.writes, candidate.stores);
+                    const auto final = candidate.base->prospective_publication(change, resolved.creations,
+                                                                                resolved.writes, resolved.store_writes);
                     if (final.map_binding(activation.instance, activation.property) != std::optional(activation.binding)) {
                         inconsistent();
                     }
@@ -5534,8 +5537,8 @@ template <class Factory> class BasicDatabase {
             if (candidate.base && std::ranges::any_of(resolved.writes, [&](const auto &write) {
                     return write.placement.has_value() || map_schema_field(write);
                 })) {
-                const auto final = candidate.base->prospective_publication(change, candidate.creations,
-                    candidate.writes, candidate.stores).with_activations(resolved.activations);
+                const auto final = candidate.base->prospective_publication(change, resolved.creations,
+                    resolved.writes, resolved.store_writes).with_activations(resolved.activations);
                 const bool check_activation = std::ranges::any_of(resolved.writes, [&](const auto &write) {
                     if (!map_schema_field(write)) {
                         return false;

@@ -456,6 +456,45 @@ void recorded_decisions_and_creation_order_drive_exactly_one_apply_path() {
     require(streamed.finish()->units.at(root).creation_order == database->units.at(root).creation_order &&
                 observed->applied == observer->applied,
             "streamed replay diverged from complete-record replay");
+    auto indexed_observer = std::make_shared<Observer>();
+    Receiver indexed(indexed_observer);
+    stream(source[0]).apply(indexed);
+    stream(source[1]).apply(indexed);
+    const auto &change = source.back();
+    using Effects = engine::ReplayEffects<engine::CoreJournalTraits>;
+    auto rows = std::make_shared<std::vector<core::Record>>();
+    auto reads = std::make_shared<std::vector<std::size_t>>();
+    bool interrupt = true;
+    const auto indexed_plan = Effects::read(
+        change.handle, change.transaction, change.before, change.commit,
+        [&](auto next) {
+            for (const auto &record : change.records) {
+                next(record);
+            }
+        },
+        Effects::Backing{
+            [&](const auto &row) { rows->push_back(row); },
+            [rows, reads, &interrupt](std::size_t pos) {
+                reads->push_back(pos);
+                if (interrupt && pos == 0) {
+                    throw std::runtime_error("injected record read failure");
+                }
+                return rows->at(pos);
+            }});
+    require(rows->size() == 4 && reads->empty(), "indexed validation retained dropped records");
+    try {
+        indexed_plan.apply(indexed);
+    } catch (const std::runtime_error &error) {
+        interrupt = false;
+        require(std::string(error.what()) == "injected record read failure", "wrong load failure");
+    }
+    require(!interrupt && indexed_observer->aborts == 1 && indexed_observer->publications == 2 &&
+                indexed_observer->live_candidates == 0, "failed indexed read leaked a candidate");
+    reads->clear();
+    indexed_plan.apply(indexed);
+    require(*reads == std::vector<std::size_t>{1, 0, 2, 3} &&
+                indexed.finish()->units.at(root).creation_order == database->units.at(root).creation_order,
+            "indexed replay order or retry diverged");
     auto model_calls = observer->applied;
     std::erase_if(model_calls, [](const auto &call) { return call.attempt == id(999); });
     require(model_calls ==

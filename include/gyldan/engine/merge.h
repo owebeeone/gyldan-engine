@@ -99,9 +99,9 @@ template <class Child, class Parent> void endpoints(const Child &child, const Pa
 // A private prospective delta view: reads fall back to the captured parent.
 // It owns no mutable model snapshot and remains valid only while plan/parent
 // live and are unchanged. It is also useful to the caller's pending builder.
-template <class Parent> class ProspectiveReader {
+template <class Parent, class Plan = MergePlan> class ProspectiveReader {
   public:
-    ProspectiveReader(const Parent &parent, const MergePlan &plan) : parent_(parent), plan_(plan) {
+    ProspectiveReader(const Parent &parent, const Plan &plan) : parent_(parent), plan_(plan) {
         for (const auto &item : plan.creates) {
             types_.try_emplace(item.instance, item.concept_id);
         }
@@ -161,7 +161,7 @@ template <class Parent> class ProspectiveReader {
 
   private:
     const Parent &parent_;
-    const MergePlan &plan_;
+    const Plan &plan_;
     mutable std::map<core::Uuid, core::Uuid> types_;
     schema::detail::WriteDefinitions *definitions_ = nullptr;
 };
@@ -177,7 +177,7 @@ struct ReplaySchema {
 };
 
 template <class Parent>
-void validate_plan(const MergePlan &plan, const Parent &parent, Validation purpose,
+void validate_plan(const auto &plan, const Parent &parent, Validation purpose,
                    ReplaySchema *replay = nullptr) {
     const auto less = [](const auto *a, const auto *b) { return slot_less(*a, *b); };
     std::set<const core::PropertyRef *, decltype(less)> slots;
@@ -279,12 +279,12 @@ void validate_plan(const MergePlan &plan, const Parent &parent, Validation purpo
 }
 } // namespace detail
 
-template <class Parent> void validate(const MergePlan &plan, const Parent &parent) {
+template <class Parent> void validate(const auto &plan, const Parent &parent) {
     detail::validate_plan(plan, parent, detail::Validation::merge);
 }
 
 template <class Parent>
-void validate_replayed_transaction(const MergePlan &plan, const Parent &parent,
+void validate_replayed_transaction(const auto &plan, const Parent &parent,
                                    detail::ReplaySchema *cache = nullptr) {
     detail::validate_plan(plan, parent, detail::Validation::ordinary_replay, cache);
 }

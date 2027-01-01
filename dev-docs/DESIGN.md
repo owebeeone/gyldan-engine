@@ -9,7 +9,12 @@ proposed type names and local layouts below do not amend them.
 
 `ReplayEffects<Traits>::read` builds an owning application plan from
 Core's incremental unit check. It keeps the opening document, original
-commit, effective records and original operation numbers. A later write
+commit, original operation numbers and either the effective records
+or a provider for their exact contents. A backing provider keeps selected
+records in physical order and loads by that ordinal. Each application gets
+a private cursor. Failure to load a selected record aborts the unpublished
+candidate. Validation borrows candidate creations and writes through
+read-only spans. Physical application then takes those buffers by move. A later write
 to a slot already declared effective invalidates the change even if that
 later write is dropped. Creations follow commit order. Apply only after
 the assembly establishes durability and dependency eligibility. Callers
