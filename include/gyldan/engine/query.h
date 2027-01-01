@@ -524,13 +524,10 @@ core::InstanceCursor make_query_cursor(Reader reader, SchemaReader schema_reader
                                                               : core::SchemaAvailability::absent;
             found = classes.emplace(actual, availability).first;
         }
-        const auto migration_aware = [&] {
-            if constexpr (requires { context->matching.migration_aware(actual); }) {
-                return context->matching.migration_aware(actual);
-            } else {
-                return false;
-            }
-        }();
+        bool migration_aware = false;
+        if constexpr (requires(const Reader &source, core::Uuid id) { source.migration_aware(id); }) {
+            migration_aware = context->matching.migration_aware(actual);
+        }
         candidates.push_back({instance, actual, found->second, migration_aware});
     }
     auto metadata_guard =
