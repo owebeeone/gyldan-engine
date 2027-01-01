@@ -887,6 +887,15 @@ void streaming_plan_mismatches_are_refused_before_receiver_preparation() {
     OpaquePosition position{};
     position.bytes.back() = std::byte{211};
     const auto root_unit = root_made();
+    auto source = stream(root_unit);
+    const auto destination = std::move(source);
+    refuses<core::StateError>(core::StateFault::no_provider, [&] { (void)source.header(); });
+    refuses<core::StateError>(core::StateFault::no_provider, [&] { (void)source.opening(); });
+    refuses<core::StateError>(core::StateFault::no_provider, [&] { source.apply(receiver); });
+    require(observer->preparations == 0, "moved effects reached prepare");
+    destination.apply(receiver);
+    require(observer->publications == 1 && destination.header().transaction == root_unit.transaction,
+            "retained effects failed to publish");
     const OpaqueChange opaque{root_unit.handle, root_unit.transaction, position, root_unit.records,
                               root_unit.commit};
     const auto opaque_plan = engine::validate_change(opaque);

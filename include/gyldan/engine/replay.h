@@ -321,18 +321,29 @@ template <class Traits> void ordinal_source(std::span<const BasicChangeRecords<T
 template <class Traits> class ReplayEffects {
     using Mark = typename Traits::mark_type;
     using Change = BasicChangeRecords<Traits>;
-    Change retained_;
-    replay_detail::Validated<Mark> plan_;
+    struct Data {
+        Change retained;
+        replay_detail::Validated<Mark> plan;
+    };
+    std::shared_ptr<const Data> data_;
 
     ReplayEffects(Change retained, replay_detail::Validated<Mark> plan)
-        : retained_(std::move(retained)), plan_(std::move(plan)) {}
+        : data_(std::make_shared<const Data>(Data{std::move(retained), std::move(plan)})) {}
+
+    const Data &checked() const {
+        if (!data_) {
+            throw core::StateError(core::StateFault::no_provider);
+        }
+        return *data_;
+    }
 
   public:
-    const BasicReplayHeader<Mark> &header() const { return plan_.header; }
-    const core::Record &opening() const { return retained_.records.front(); }
+    const BasicReplayHeader<Mark> &header() const { return checked().plan.header; }
+    const core::Record &opening() const { return checked().retained.records.front(); }
 
     template <class Receiver> void apply(Receiver &receiver) const {
-        replay_detail::apply(receiver, retained_, plan_);
+        const auto &data = checked();
+        replay_detail::apply(receiver, data.retained, data.plan);
     }
 
     template <class Source>
