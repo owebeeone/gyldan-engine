@@ -124,13 +124,10 @@ template <class Mark> struct Validated {
     std::vector<Effect> effects;
 };
 
-template <class Traits> auto validate(const BasicChangeRecords<Traits> &change) {
+template <class Traits> auto checked_header(const BasicChangeRecords<Traits> &change) {
     using Mark = std::remove_cvref_t<decltype(change.before)>;
-    // Reuse the complete Core unit boundary. Record/Commit documents already
-    // own canonical, validated bytes; this only copies their shared ownership.
-    const core::RecordedUnit unit(change.transaction, change.records, change.commit);
-    const auto &first = unit.records().front().wire();
-    const auto &commit = unit.commit().wire();
+    const auto &first = change.records.front().wire();
+    const auto &commit = change.commit.wire();
     BasicReplayHeader<Mark> header{ReplayKind::root,
                                    change.handle,
                                    change.handle,
@@ -202,13 +199,25 @@ template <class Traits> auto validate(const BasicChangeRecords<Traits> &change) 
     header.handle = recorded_handle;
     if (header.kind == ReplayKind::root || header.kind == ReplayKind::child ||
         header.kind == ReplayKind::close) {
-        return Validated<Mark>{std::move(header), {}};
+        return header;
     }
     if (!header.base || header.base->layers().front().handle != change.handle ||
         header.base->layers().front().change != header.after_change) {
         inconsistent();
     }
 
+    return header;
+}
+
+template <class Traits> auto validate(const BasicChangeRecords<Traits> &change) {
+    using Mark = std::remove_cvref_t<decltype(change.before)>;
+    const core::RecordedUnit unit(change.transaction, change.records, change.commit);
+    const auto &commit = unit.commit().wire();
+    auto header = checked_header(change);
+    if (header.kind == ReplayKind::root || header.kind == ReplayKind::child ||
+        header.kind == ReplayKind::close) {
+        return Validated<Mark>{std::move(header), {}};
+    }
     std::map<Slot, std::size_t> last_write;
     std::map<core::Uuid, Effect> creates;
     std::vector<Effect> writes;
@@ -306,6 +315,75 @@ template <class Traits> void ordinal_source(std::span<const BasicChangeRecords<T
     }
 }
 } // namespace replay_detail
+
+// Effect-only replay owns the opening record and effective documents.
+// It never exposes this subset as the complete recorded transaction.
+template <class Traits> class ReplayEffects {
+    using Mark = typename Traits::mark_type;
+    using Change = BasicChangeRecords<Traits>;
+    Change retained_;
+    replay_detail::Validated<Mark> plan_;
+
+    ReplayEffects(Change retained, replay_detail::Validated<Mark> plan)
+        : retained_(std::move(retained)), plan_(std::move(plan)) {}
+
+  public:
+    const BasicReplayHeader<Mark> &header() const { return plan_.header; }
+    const core::Record &opening() const { return retained_.records.front(); }
+
+    template <class Receiver> void apply(Receiver &receiver) const {
+        replay_detail::apply(receiver, retained_, plan_);
+    }
+
+    template <class Source>
+    static ReplayEffects read(core::Uuid owner, core::Uuid transaction, Mark before,
+                              core::CommitBody body, Source &&source) {
+        using namespace replay_detail;
+        Change retained{owner, transaction, std::move(before), {}, std::move(body)};
+        std::map<core::Uuid, Effect> creations;
+        std::set<Slot> effective_slots;
+        std::vector<Effect> writes;
+        core::RecordedUnit::validate(retained.commit, std::forward<Source>(source),
+            [&](const core::Record &record, std::size_t index) {
+                if (!index) {
+                    retained.records.push_back(record);
+                    return;
+                }
+                const auto &decision = retained.commit.wire().decisions[index - 1];
+                const auto number = operation(decision.operation);
+                if (core::NumericCodec::to_external(number) != index) {
+                    inconsistent();
+                }
+                const Effect effect{retained.records.size(), number};
+                if (auto key = slot(record)) {
+                    // Any later write, even a dropped one, invalidates an
+                    // earlier effective decision for the same slot.
+                    if (effective_slots.contains(*key)) {
+                        inconsistent();
+                    }
+                    if (!decision.effective) {
+                        return;
+                    }
+                    effective_slots.insert(std::move(*key));
+                    writes.push_back(effect);
+                } else {
+                    creations.emplace(core::RecordFields::uuid(record.wire().create->instance),
+                                      effect);
+                }
+                retained.records.push_back(record);
+            });
+        auto header = checked_header(retained);
+        std::vector<Effect> ordered;
+        ordered.reserve(creations.size() + writes.size());
+        for (const auto id : header.creations) {
+            ordered.push_back(creations.at(id));
+        }
+        ordered.insert(ordered.end(), writes.begin(), writes.end());
+        return ReplayEffects(std::move(retained), {std::move(header), std::move(ordered)});
+    }
+};
+
+
 
 // One immutable, owning logical unit. Core documents share their pinned byte
 // ownership rather than copying their encoded payloads. This plan remains

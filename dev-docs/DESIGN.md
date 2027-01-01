@@ -5,6 +5,16 @@ Status: 17 November 2026. Reconciled against the current
 implementation or a report of passing runtime tests. Requirements govern;
 proposed type names and local layouts below do not amend them.
 
+## Replay from a record stream
+
+`ReplayEffects<Traits>::read` builds an owning application plan from
+Core's incremental unit check. It keeps the opening document, original
+commit, effective records and original operation numbers. A later write
+to a slot already declared effective invalidates the change even if that
+later write is dropped. Creations follow commit order. Apply only after
+the assembly establishes durability and dependency eligibility. Callers
+needing complete historical records continue to use `ValidatedChange`.
+
 ## Responsibility and scope
 
 Engine implements the model for both native database assemblies: read a

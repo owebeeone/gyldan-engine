@@ -414,6 +414,26 @@ class Receiver {
     std::shared_ptr<Observer> observer_;
 };
 
+auto stream(const ChangeRecords &change) {
+    return engine::ReplayEffects<engine::CoreJournalTraits>::read(
+        change.handle, change.transaction, change.before, change.commit, [&](auto next) {
+            for (const auto &record : change.records) {
+                next(core::decode_record(record.encoded()));
+            }
+        });
+}
+
+void streamed_effects_validate_dropped_rows() {
+    const auto write = Records::set_store("slot", Key::none(), integer(1));
+    auto change = transaction(root, id(1001), 2, Version::compose({root, number(1)}),
+                              {write, write}, {true, false});
+    refuses<base::Damaged>(base::Damage::inconsistent, [&] { (void)stream(change); });
+    change.records.back() = Records::close(root);
+    refuses<base::Damaged>(base::Damage::invalid_value, [&] { (void)stream(change); });
+    change.records.pop_back();
+    refuses<base::Damaged>(base::Damage::missing, [&] { (void)stream(change); });
+}
+
 void recorded_decisions_and_creation_order_drive_exactly_one_apply_path() {
     const auto x = id(700), y = id(600);
     std::vector<ChangeRecords> source{
@@ -428,6 +448,14 @@ void recorded_decisions_and_creation_order_drive_exactly_one_apply_path() {
                     {true, false, true, false, true, true}, {y, x})};
     auto observer = std::make_shared<Observer>();
     const auto database = engine::replay_changes(Receiver(observer), source);
+    auto observed = std::make_shared<Observer>();
+    Receiver streamed(observed);
+    for (const auto &change : source) {
+        stream(change).apply(streamed);
+    }
+    require(streamed.finish()->units.at(root).creation_order == database->units.at(root).creation_order &&
+                observed->applied == observer->applied,
+            "streamed replay diverged from complete-record replay");
     auto model_calls = observer->applied;
     std::erase_if(model_calls, [](const auto &call) { return call.attempt == id(999); });
     require(model_calls ==
@@ -909,6 +937,7 @@ void streamed_candidate_failure_aborts_without_consuming_the_recorded_change() {
 int main() {
     try {
         recorded_decisions_and_creation_order_drive_exactly_one_apply_path();
+        streamed_effects_validate_dropped_rows();
         children_and_merge_retain_full_recorded_ancestry_without_replanning();
         malformed_sources_are_rejected_before_any_candidate_is_prepared();
         private_prepare_apply_and_publish_failures_never_expose_partial_replay();
