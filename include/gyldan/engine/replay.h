@@ -318,32 +318,23 @@ template <class Traits> void ordinal_source(std::span<const BasicChangeRecords<T
 
 // Effect-only replay owns the opening record and effective documents.
 // It never exposes this subset as the complete recorded transaction.
+// Observers and apply require a live plan. After moving a plan, use
+// the destination and only destroy or assign to the source.
 template <class Traits> class ReplayEffects {
     using Mark = typename Traits::mark_type;
     using Change = BasicChangeRecords<Traits>;
-    struct Data {
-        Change retained;
-        replay_detail::Validated<Mark> plan;
-    };
-    std::shared_ptr<const Data> data_;
+    Change retained_;
+    replay_detail::Validated<Mark> plan_;
 
     ReplayEffects(Change retained, replay_detail::Validated<Mark> plan)
-        : data_(std::make_shared<const Data>(Data{std::move(retained), std::move(plan)})) {}
-
-    const Data &checked() const {
-        if (!data_) {
-            throw core::StateError(core::StateFault::no_provider);
-        }
-        return *data_;
-    }
+        : retained_(std::move(retained)), plan_(std::move(plan)) {}
 
   public:
-    const BasicReplayHeader<Mark> &header() const { return checked().plan.header; }
-    const core::Record &opening() const { return checked().retained.records.front(); }
+    const BasicReplayHeader<Mark> &header() const { return plan_.header; }
+    const core::Record &opening() const { return retained_.records.front(); }
 
     template <class Receiver> void apply(Receiver &receiver) const {
-        const auto &data = checked();
-        replay_detail::apply(receiver, data.retained, data.plan);
+        replay_detail::apply(receiver, retained_, plan_);
     }
 
     template <class Source>

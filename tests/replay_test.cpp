@@ -889,10 +889,6 @@ void streaming_plan_mismatches_are_refused_before_receiver_preparation() {
     const auto root_unit = root_made();
     auto source = stream(root_unit);
     const auto destination = std::move(source);
-    refuses<core::StateError>(core::StateFault::no_provider, [&] { (void)source.header(); });
-    refuses<core::StateError>(core::StateFault::no_provider, [&] { (void)source.opening(); });
-    refuses<core::StateError>(core::StateFault::no_provider, [&] { source.apply(receiver); });
-    require(observer->preparations == 0, "moved effects reached prepare");
     destination.apply(receiver);
     require(observer->publications == 1 && destination.header().transaction == root_unit.transaction,
             "retained effects failed to publish");

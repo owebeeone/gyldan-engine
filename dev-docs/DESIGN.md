@@ -14,6 +14,8 @@ to a slot already declared effective invalidates the change even if that
 later write is dropped. Creations follow commit order. Apply only after
 the assembly establishes durability and dependency eligibility. Callers
 needing complete historical records continue to use `ValidatedChange`.
+After moving a replay plan, call observers and apply on the destination.
+The source may only be destroyed or assigned a new plan.
 
 ## Responsibility and scope
 
