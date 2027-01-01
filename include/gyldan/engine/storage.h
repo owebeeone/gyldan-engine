@@ -5,6 +5,7 @@
 #include <functional>
 #include <limits>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <span>
 #include <string_view>
@@ -279,6 +280,48 @@ class UnitStorage {
         RootRef root_;
         AnchorRef anchor_;
 
+        // Each published view pins exactly one immutable slot directory.
+        // Its three indexes share that directory. Cache only encoded references,
+        // so every dereference still uses the checked storage view.
+        struct Slots {
+            struct Entry {
+                std::uint64_t key = 0;
+                Blob value{};
+            };
+            std::mutex mutex;
+            std::vector<Entry> entries;
+            std::size_t used = 0;
+        };
+        std::shared_ptr<Slots> slots_ = std::make_shared<Slots>();
+
+        using BaseReader = typename Binding::template Reader<typename Store::published>;
+        class Reader : public BaseReader {
+            Slots &slots_;
+
+          public:
+            Reader(const View &view, const typename Binding::State &state, bplus_tree::TreeId owner)
+                : BaseReader(view.view_, state, owner, view.context_->node_options()),
+                  slots_(*view.slots_) {}
+
+            Blob get(bplus_tree::SlotId id) const {
+                const auto key = base::NumberAccess::raw(id);
+                const std::lock_guard lock(slots_.mutex);
+                auto &entries = slots_.entries;
+                if (entries.size() < 16384 && slots_.used * 2 >= entries.size()) {
+                    entries.assign(entries.empty() ? 256 : entries.size() * 2, {});
+                    slots_.used = 0;
+                }
+                auto &entry = entries[key % entries.size()];
+                if (entry.key != key || key == 0) {
+                    const auto value = BaseReader::get(id);
+                    slots_.used += entry.key == 0;
+                    entry = {key, value};
+                }
+                return entry.value;
+            }
+        };
+
+
         View(std::shared_ptr<Context> context, typename Store::published view, RootRef root,
              AnchorRef anchor)
             : context_(std::move(context)), view_(std::move(view)), root_(root), anchor_(anchor) {}
@@ -339,8 +382,7 @@ class UnitStorage {
             }
             const auto &root = root_.read(view_);
             const auto state = root.directory.load(view_, context_->identity);
-            typename Binding::template Reader<typename Store::published> read(
-                view_, state, intern_forward_id, context_->node_options());
+            Reader read(*this, state, intern_forward_id);
             return InternForward::find(read, root.interns.load(read), key);
         }
 
@@ -350,8 +392,7 @@ class UnitStorage {
             }
             const auto &root = root_.read(view_);
             const auto state = root.directory.load(view_, context_->identity);
-            typename Binding::template Reader<typename Store::published> read(
-                view_, state, intern_reverse_id, context_->node_options());
+            Reader read(*this, state, intern_reverse_id);
             const auto found = InternReverse::find(read, root.intern_values.load(read), id);
             if (!found) {
                 throw store::InvalidReference(store::ReferenceFault::no_object);
@@ -365,8 +406,7 @@ class UnitStorage {
             }
             const auto &root = root_.read(view_);
             const auto state = root.directory.load(view_, context_->identity);
-            typename Binding::template Reader<typename Store::published> read(
-                view_, state, index_id, context_->node_options());
+            Reader read(*this, state, index_id);
             const auto found = Index::find(read, root.index.load(read), key);
             return found ? std::optional(bytes(view_, *found)) : std::nullopt;
         }
@@ -377,8 +417,7 @@ class UnitStorage {
             }
             const auto &root = root_.read(view_);
             const auto state = root.directory.load(view_, context_->identity);
-            typename Binding::template Reader<typename Store::published> read(
-                view_, state, index_id, context_->node_options());
+            Reader read(*this, state, index_id);
             auto cursor = Index::lower_bound(read, root.index.load(read), key);
             if (cursor.at_end()) {
                 return std::nullopt;
@@ -392,8 +431,7 @@ class UnitStorage {
             }
             const auto &root = root_.read(view_);
             const auto state = root.directory.load(view_, context_->identity);
-            typename Binding::template Reader<typename Store::published> read(
-                view_, state, index_id, context_->node_options());
+            Reader read(*this, state, index_id);
             auto cursor = Index::lower_bound(read, root.index.load(read), prefix);
             while (!cursor.at_end() && starts_with(cursor.key(), prefix)) {
                 std::invoke(visit, cursor.key(), bytes(view_, cursor.value()));
