@@ -34,8 +34,9 @@ struct View {
     virtual std::unique_ptr<Cursor<Cell>> scan(Table table, base::ByteView prefix) const = 0;
 };
 
-// Logical revision counts accepted calls. Operation numbers include every
-// staged operation, even one later superseded in another call.
+// Revision advances by the number of accepted ordinary operations, even
+// ones later superseded. Materialization contributes zero to revision.
+// Operation count advances by the full batch size in either case.
 struct Position {
     core::RevisionNumber revision;
     std::uint64_t operations;
@@ -80,6 +81,10 @@ template <class Mark> struct Attempt {
     // After any staging exception, distinguish a retryable clean refusal
     // from partial emission requiring abandonment of this attempt.
     virtual bool poisoned() const noexcept = 0;
+    // A proven noncommitting metadata append I/O failure poisons the
+    // attempt and throws JournalError(staging, refused/io) per CORE-149.
+    // Terminal commit I/O and uncertain outcomes return JournalResult
+    // per CORE-143, never a staging exception. No terminal retry.
     virtual JournalResult make_durable(const Commit &terminal,
                                        const Sequence<Metadata> &metadata) = 0;
     virtual void rollback() noexcept = 0;

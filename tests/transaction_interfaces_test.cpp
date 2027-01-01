@@ -50,12 +50,28 @@ struct Mark {
     unsigned position;
 };
 
+// Model the two independent counters at the controller boundary.
+es::Position accepted(es::Position prior, std::uint64_t count, bool materialization) {
+    const auto logical = core::NumericCodec::to_external(prior.revision);
+    return {core::NumericCodec::from_external<core::RevisionNumber>(
+                materialization ? logical : logical + count),
+            prior.operations + count};
+}
+
+void positions() {
+    const es::Position initial{core::RevisionNumber::initial(), 0};
+    const auto migrated = accepted(initial, 3, true);
+    check(migrated.revision == initial.revision && migrated.operations == 3);
+    const auto edited = accepted(migrated, 2, false);
+    check(core::NumericCodec::to_external(edited.revision) == 2 && edited.operations == 5);
+}
+
 struct ChangeFixture final : es::Resolved {
     struct SnapshotFixture final : es::Snapshot {
         const Rows<cs::Operation> &rows;
         explicit SnapshotFixture(const Rows<cs::Operation> &input) : rows(input) {}
         es::Position position() const noexcept override {
-            return {core::NumericCodec::from_external<core::RevisionNumber>(1), 2};
+            return accepted({core::RevisionNumber::initial(), 0}, 2, false);
         }
         const cs::Sequence<cs::Operation> &operations() const override { return rows; }
         std::optional<base::Bytes> find(es::Table, base::ByteView) const override { return {}; }
@@ -94,6 +110,9 @@ struct ChangeFixture final : es::Resolved {
 };
 
 struct AttemptFixture final : es::Attempt<Mark> {
+    enum class Fault { none, metadata, commit, uncertain };
+    Fault fault = Fault::none;
+    bool failed_stage = false;
     Mark mark;
     unsigned count = 0;
     explicit AttemptFixture(Mark prior) : mark(prior) {}
@@ -111,12 +130,22 @@ struct AttemptFixture final : es::Attempt<Mark> {
         auto cursor = metadata.open();
         check(std::get<core::ReplayDecision>(cursor->next().value()).effect ==
               core::ReplayEffect::dropped);
+        if (fault == Fault::metadata) {
+            failed_stage = true;
+            throw engine::JournalError(engine::JournalPhase::staging,
+                                       {engine::Durability::refused, engine::JournalFailure::io});
+        }
         check(std::get<core::ReplayDecision>(cursor->next().value()).effect ==
               core::ReplayEffect::effective);
         check(!cursor->next());
+        if (fault == Fault::commit || fault == Fault::uncertain) {
+            return {fault == Fault::commit ? engine::Durability::refused
+                                            : engine::Durability::unknown,
+                    engine::JournalFailure::io};
+        }
         return engine::JournalResult::confirmed();
     }
-    bool poisoned() const noexcept override { return false; }
+    bool poisoned() const noexcept override { return failed_stage; }
     void rollback() noexcept override {}
 };
 
@@ -143,7 +172,7 @@ void exchange() {
     const es::Resolved &change = *source;
     AttemptFixture sink({owner, 0});
     const auto position = change.snapshot().position();
-    check(core::NumericCodec::to_external(position.revision) == 1 && position.operations == 2);
+    check(core::NumericCodec::to_external(position.revision) == 2 && position.operations == 2);
     sink.stage(change.snapshot().operations());
     check(!sink.poisoned());
     auto later = change.operations().open();
@@ -151,23 +180,43 @@ void exchange() {
     check(later->next()->number == other->next()->number);
     check(later->next()->number == core::OperationNumber::first().next());
     check(!later->next());
+    using Fault = AttemptFixture::Fault;
+    for (auto fault : {Fault::metadata, Fault::commit, Fault::uncertain}) {
+        AttemptFixture failing({owner, 0});
+        failing.fault = fault;
+        failing.stage(change.operations());
+        PublicationFixture private_state;
+        bool staging = false;
+        try {
+            const auto result = failing.make_durable(change.commit(), change.metadata());
+            check(result.failure == engine::JournalFailure::io);
+            check(result.durability == (fault == Fault::commit ? engine::Durability::refused
+                                                               : engine::Durability::unknown));
+            finish(result, private_state);
+        } catch (const engine::JournalError &error) {
+            staging = true;
+            check(error.phase() == engine::JournalPhase::staging && error.known_noncommit() &&
+                  error.result().failure == engine::JournalFailure::io);
+        }
+        check(staging == (fault == Fault::metadata) && failing.poisoned() == staging);
+        check(!private_state.visible() && !private_state.installed);
+    }
     PublicationFixture ready;
-    finish({engine::Durability::unknown, engine::JournalFailure::io}, ready);
-    check(!ready.visible() && !ready.installed);
-    finish({engine::Durability::refused, engine::JournalFailure::ordinary}, ready);
-    check(!ready.visible() && !ready.installed);
     finish(sink.make_durable(change.commit(), change.metadata()), ready);
     check(ready.visible() && ready.installed);
     auto effects = change.effects().open();
     auto capture = Rows<es::Captured<Mark>>(
         {{sink.before(), {owner, 1}, source},
          {{owner, 1}, {owner, 2}, es::Control{owner, owner, {1}}}}).open();
+    const std::weak_ptr<ChangeFixture> lifetime = source;
     source.reset();
     auto row = capture->next().value();
     check(row.before.position == 0 && row.end.position == 1);
     check(std::get<std::shared_ptr<const cs::Change>>(row.content)->commit().attempt == attempt);
     check(std::holds_alternative<es::Control>(capture->next()->content) && !capture->next());
     row.content = es::Control{owner, owner, {1}};
+    capture.reset();
+    check(lifetime.expired());
     const auto effect = effects->next().value();
     check(effect.number == core::OperationNumber::first().next() && !effects->next());
     check(core::RecordFields::value(effect.record.wire().set_store->value) ==
@@ -177,6 +226,7 @@ void exchange() {
 
 int main() {
     try {
+        positions();
         exchange();
     } catch (const std::exception &error) {
         std::cerr << error.what() << '\n';
