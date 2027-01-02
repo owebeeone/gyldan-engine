@@ -1884,8 +1884,19 @@ struct RetainedFactory {
                 return view_.generation();
             }
 
+            inline static base::Bytes duplicate_block{};
+
             auto get(KeyView key) const {
-                return view_.get(key);
+                auto value = view_.get(key);
+                if (value && !duplicate_block.empty() &&
+                    std::ranges::equal(key, engine::model_detail::storage_bytes(duplicate_block))) {
+                    // Two equal-width selectors, both referring to the first instance.
+                    static thread_local std::vector<std::byte> block;
+                    block.assign(value->begin(), value->end());
+                    std::copy_n(block.begin(), 8, block.begin() + block.size() / 2);
+                    value = Bytes(block);
+                }
+                return value;
             }
 
             auto find_intern(KeyView key) const {
@@ -2094,6 +2105,41 @@ void committed_overlay_snapshot_catches_up_missing_ancestor_publications() {
             "overlay checkpoint used the newest ancestor instead of the captured one");
     require(!pinned.try_get(fixture.instance, "payload") && !pinned.try_get_store("leaf"),
             "refresh changed an existing committed snapshot");
+}
+
+void adopted_lists_reject_duplicate_selectors() {
+    using Database = engine::BasicDatabase<RetainedFactory>;
+    RetainedFactory factory;
+    Database original(database_id, factory);
+    auto storage = original.open(base::CountingUuidSource{});
+    auto root = storage->get_handle("main");
+    const auto fixture = populate(root);
+    root.start_transaction();
+    for (int i = 0; i < 2; ++i) {
+        const auto id = root.create_instance(fixture.concept_id, "");
+        root.set(id, "payload", core::Key::none(), integer(i));
+    }
+    const core::LayerChange change{root.uuid(), root.commit()};
+    Database adopted(database_id, factory);
+    adopted.adopt(factory.open(root.uuid()));
+    auto reopened = adopted.open(base::CountingUuidSource{});
+    const auto view = reopened->get_handle("main");
+    auto &fault = RetainedFactory::Storage::View::duplicate_block;
+    for (const auto kind : {8U, 9U}) {
+        key_encoding::KeyWriter key;
+        engine::model_detail::number(key, 8);
+        engine::model_detail::number(key, kind);
+        engine::model_detail::number(key, 0);
+        fault = key.take();
+        refuses<base::Damaged>(base::Damage::not_canonical, [&] {
+            if (kind == 8) {
+                static_cast<void>(view.created_instances(change));
+            } else {
+                static_cast<void>(view.changed_properties(change));
+            }
+        });
+        fault.clear();
+    }
 }
 
 void trusted_root_adoption_rebuilds_only_metadata_and_refreshes_published_roots() {
@@ -3287,6 +3333,7 @@ int main(int argc, char **argv) {
             return 0;
         }
         if (argc == 2 && std::string_view(argv[1]) == "metadata-occurrences") {
+            adopted_lists_reject_duplicate_selectors();
             wide_history_uses_immutable_blocks_live_and_after_replay();
             change_metadata_admits_any_captured_occurrence();
             return 0;
@@ -3316,6 +3363,7 @@ int main(int argc, char **argv) {
         property_definition_creation_and_attachment_are_atomic();
         multi_parent_birth_refuses_composed_inheritance_cycles_before_recording();
         replay_close_preserves_frozen_and_mixed_checkpoint_links();
+        adopted_lists_reject_duplicate_selectors();
         wide_history_uses_immutable_blocks_live_and_after_replay();
         change_metadata_admits_any_captured_occurrence();
         failed_bootstrap_retries_without_a_second_root_lifecycle();

@@ -397,10 +397,20 @@ template <class Storage> struct UnitMetadata {
 
     // Explicit lazy history hydration. Ordinary descriptor reads inspect no
     // creation/touch rows. No Values or journal/attempt positions live here.
-    template <class Read> static UnitHistoryMetadata history_metadata(Read &&reader) {
+    enum class Lists { both, creations, touched };
+
+    template <class Read>
+    static UnitHistoryMetadata history_metadata(Read &&reader, Lists lists = Lists::both) {
         UnitHistoryMetadata result;
-        visit_history(reader, [&](core::Uuid id) { result.creations.push_back(id); },
-                      [&](core::PropertyRef slot) { result.touched.push_back(std::move(slot)); });
+        visit_history(reader, [&](core::Uuid id) {
+            if (lists != Lists::touched) {
+                result.creations.push_back(id);
+            }
+        }, [&](core::PropertyRef slot) {
+            if (lists != Lists::creations) {
+                result.touched.push_back(std::move(slot));
+            }
+        });
         validate(result);
         return result;
     }

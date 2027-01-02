@@ -4003,18 +4003,22 @@ template <class Factory> class BasicDatabase {
 
             std::vector<core::PropertyRef>
             changed_properties(const core::LayerChange &change) const override {
-                std::vector<core::PropertyRef> result;
-                selected_publication(change)->visit_selectors(
-                    [](core::Uuid) {}, [&](const auto &slot) { result.push_back(slot); });
-                return result;
+                const auto point = selected_publication(change);
+                using Metadata = UnitMetadata<Storage>;
+                if (point->lazy_history) {
+                    return Metadata::history_metadata(point->storage, Metadata::Lists::touched).touched;
+                }
+                return point->touched;
             }
 
             std::vector<core::Uuid>
             created_instances(const core::LayerChange &change) const override {
-                std::vector<core::Uuid> result;
-                selected_publication(change)->visit_selectors(
-                    [&](core::Uuid id) { result.push_back(id); }, [](const auto &) {});
-                return result;
+                const auto point = selected_publication(change);
+                using Metadata = UnitMetadata<Storage>;
+                if (point->lazy_history) {
+                    return Metadata::history_metadata(point->storage, Metadata::Lists::creations).creations;
+                }
+                return point->creations;
             }
 
             std::shared_ptr<const Publication>
