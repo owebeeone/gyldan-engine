@@ -97,6 +97,61 @@ template <class Factory> class BasicDatabase {
         std::optional<core::Version> capture{};
         capture::Frontier observations{};
 
+        // Keep a small fast path for narrow publications. Full selector
+        // lists are already present in the immutable storage root.
+        void retain_selectors(std::span<const InstanceDelta> created,
+                              std::span<const SlotDelta> writes) {
+            constexpr std::size_t allowance = 4096;
+            lazy_history = true;
+            if (created.size() > allowance / sizeof(core::Uuid)) {
+                return;
+            }
+            auto room = allowance - created.size() * sizeof(core::Uuid);
+            if (writes.size() > room / sizeof(core::PropertyRef)) {
+                return;
+            }
+            room -= writes.size() * sizeof(core::PropertyRef);
+            for (const auto &write : writes) {
+                const auto &slot = write.slot;
+                if (slot.property.size() > room) {
+                    return;
+                }
+                room -= slot.property.size();
+                const auto &key = slot.key;
+                if (key.is_large_integer()) {
+                    return; // Measuring stored_magnitude would allocate a copy.
+                }
+                const auto payload = key.kind() == core::KeyKind::text ? key.as_text().size() : 0;
+                if (payload > room) {
+                    return;
+                }
+                room -= payload;
+            }
+            creations.reserve(created.size());
+            touched.reserve(writes.size());
+            for (const auto &row : created) {
+                creations.push_back(row.instance);
+            }
+            for (const auto &row : writes) {
+                touched.push_back(row.slot);
+            }
+            lazy_history = false;
+        }
+
+        template <class Creation, class Touch>
+        void visit_selectors(Creation creation, Touch touch) const {
+            if (lazy_history) {
+                UnitMetadata<Storage>::visit_history(storage, creation, touch);
+            } else {
+                for (const auto &id : creations) {
+                    creation(id);
+                }
+                for (const auto &slot : touched) {
+                    touch(slot);
+                }
+            }
+        }
+
         UnitHistoryMetadata history_metadata() const {
             return lazy_history ? UnitMetadata<Storage>::history_metadata(storage)
                                 : UnitHistoryMetadata{creations, touched};
@@ -171,28 +226,54 @@ template <class Factory> class BasicDatabase {
         // `after` through `through`, with the lineage and the rebuilding state
         // read in the same critical section.
         read_index::HistoryFetch index_history(const core::Uuid &handle, core::ChangeNumber after,
-                                               core::ChangeNumber through) const {
+                                               core::ChangeNumber through,
+                                               read_index::HistoryBudget budget) const {
             read_index::HistoryFetch result;
             std::vector<std::shared_ptr<const Publication>> points;
-            bool root_unit = false;
-            {
-                std::lock_guard lock(metadata);
-                if (rebuilding) {
-                    result.outcome = read_index::HistoryOutcome::rebuilding;
-                    return result;
-                }
-                result.lineage = read_index->lineage(handle);
-                const auto found = units.find(handle);
-                if (found == units.end()) {
-                    return result;
-                }
-                const auto &unit = found->second;
-                root_unit = unit->parent.expired();
-                for (const auto &point : unit->history) {
-                    if (after < point->change && point->change <= through) {
-                        points.push_back(point);
+            try {
+                {
+                    std::lock_guard lock(metadata);
+                    if (rebuilding) {
+                        result.outcome = read_index::HistoryOutcome::rebuilding;
+                        return result;
+                    }
+                    result.lineage = read_index->lineage(handle);
+                    const auto found = units.find(handle);
+                    if (found == units.end()) {
+                        return result;
+                    }
+                    const auto &unit = found->second;
+                    const bool root_unit = unit->parent.expired();
+                    for (const auto &point : unit->history) {
+                        if (after < point->change && point->change <= through) {
+                            if (point->lists == read_index::ChangeLists::incomplete ||
+                                (root_unit && point->change == core::ChangeNumber::first())) {
+                                return result;
+                            }
+                            budget.change();
+                            points.push_back(point);
+                        }
                     }
                 }
+                // Check the entire pinned range before copying lists or fetching
+                // created rows. Lazy descriptors lack a byte bound, so walk
+                // their blocks without accumulating selectors.
+                for (const auto &point : points) {
+                    if (point->lazy_history) {
+                        UnitMetadata<Storage>::visit_history(
+                            point->storage, [&](core::Uuid) { budget.creation(); },
+                            [&](const core::PropertyRef &slot) { budget.touch(slot); });
+                    } else {
+                        for (std::size_t i = 0; i < point->creations.size(); ++i) {
+                            budget.creation();
+                        }
+                        for (const auto &slot : point->touched) {
+                            budget.touch(slot);
+                        }
+                    }
+                }
+            } catch (const read_index::HistoryBudget::Exceeded &) {
+                return result;
             }
             // Lists and created rows are read from pinned publications, outside
             // the metadata mutex.
@@ -200,10 +281,6 @@ template <class Factory> class BasicDatabase {
                 auto lists = point->history_metadata();
                 read_index::AbsorbedChange change{point->change, std::move(lists.touched), {},
                                                   point->lists};
-                // Root bootstrap omits its lists by requirement (ENG-122).
-                if (root_unit && point->change == core::ChangeNumber::first()) {
-                    change.lists = read_index::ChangeLists::incomplete;
-                }
                 for (const auto &created : lists.creations) {
                     const auto row = Layout::instance(point->storage, created);
                     if (!row) {
@@ -222,9 +299,10 @@ template <class Factory> class BasicDatabase {
             state->read_index->history_source(
                 [weak = std::weak_ptr<State>(state)](const core::Uuid &handle,
                                                      core::ChangeNumber after,
-                                                     core::ChangeNumber through) {
+                                                     core::ChangeNumber through,
+                                                     read_index::HistoryBudget budget) {
                     const auto owner = weak.lock();
-                    return owner ? owner->index_history(handle, after, through)
+                    return owner ? owner->index_history(handle, after, through, budget)
                                  : read_index::HistoryFetch{};
                 });
         }
@@ -809,7 +887,9 @@ template <class Factory> class BasicDatabase {
     static void record_metadata(State &state, typename Storage::Writer &writer,
                                 const std::shared_ptr<Unit> &unit, Publication &publication,
                                 bool closed = false,
-                                std::optional<UnitDefinition> registered = {}) {
+                                std::optional<UnitDefinition> registered = {},
+                                std::span<const InstanceDelta> created = {},
+                                std::span<const SlotDelta> writes = {}) {
         const auto child_count = unit->child_ids.size() + (registered ? 1U : 0U);
         if (!publication.capture) {
             publication.capture = core::Version::compose({unit->id, publication.change});
@@ -832,7 +912,10 @@ template <class Factory> class BasicDatabase {
             }
             UnitMetadata<Storage>::write_frontier(writer, observed);
         }
-        if (registered) {
+        if (!created.empty() || !writes.empty()) {
+            UnitMetadata<Storage>::write_resolved(writer, descriptor, created, writes);
+            publication.retain_selectors(created, writes);
+        } else if (registered) {
             UnitMetadata<Storage>::write_adopting_child(
                 writer, descriptor, *registered, {publication.creations, publication.touched});
         } else {
@@ -1766,18 +1849,13 @@ template <class Factory> class BasicDatabase {
                 publication->prior = open.prior;
                 publication->base.assign(logical.base_view().layers().begin() + 1,
                                          logical.base_view().layers().end());
-                for (const auto &creation : prepared.creations) {
-                    publication->creations.push_back(creation.instance);
-                }
-                for (const auto &write : prepared.writes) {
-                    publication->touched.push_back(write.slot);
-                }
                 prepare_publication(unit, publication);
                 prepare_failure_views();
                 change = prepared.change;
                 Txn::apply(*open.writer, prepared, &logical.base_view());
                 Layout::publication(*open.writer, logical.attempt_id(), publication->prior);
-                record_metadata(*database, *open.writer, unit, *publication);
+                record_metadata(*database, *open.writer, unit, *publication, false, {},
+                                prepared.creations, prepared.writes);
                 auto published = open.writer->commit([&] {
                     try {
                         durable = logical.make_durable(prepared);
@@ -3082,21 +3160,17 @@ template <class Factory> class BasicDatabase {
 
             bool touches(const Publication &publication, core::Uuid instance,
                          const std::vector<core::PropertyRef> *slots = nullptr) const {
-                if (!slots && std::ranges::find(publication.creations, instance) !=
-                                  publication.creations.end()) {
-                    return true;
-                }
-                for (const auto &written : publication.touched) {
-                    if (!slots && written.instance == instance) {
-                        return true;
-                    }
-                    if (slots && std::ranges::any_of(*slots, [&](const auto &selected) {
-                            return model_detail::same_slot(written, selected);
-                        })) {
-                        return true;
-                    }
-                }
-                return false;
+                bool found = false;
+                publication.visit_selectors(
+                    [&](core::Uuid created) { found |= !slots && created == instance; },
+                    [&](const auto &written) {
+                        if (!found) {
+                            found = slots ? std::ranges::any_of(*slots, [&](const auto &selected) {
+                                return model_detail::same_slot(written, selected);
+                            }) : written.instance == instance;
+                        }
+                    });
+                return found;
             }
 
             std::vector<core::LayerChange>
@@ -3853,13 +3927,9 @@ template <class Factory> class BasicDatabase {
                 };
                 const auto get = lookup();
                 while (!pending.empty() && point.change != core::ChangeNumber::before_first()) {
-                    const auto selectors = get(point)->history_metadata();
-                    for (const auto &instance : selectors.creations) {
-                        remember(instance);
-                    }
-                    for (const auto &slot : selectors.touched) {
+                    get(point)->visit_selectors(remember, [&](const auto &slot) {
                         remember(slot.instance);
-                    }
+                    });
                     point.change = database_history_detail::previous(point.change);
                 }
                 return result;
@@ -3933,15 +4003,22 @@ template <class Factory> class BasicDatabase {
 
             std::vector<core::PropertyRef>
             changed_properties(const core::LayerChange &change) const override {
-                return change_metadata(change).touched;
+                std::vector<core::PropertyRef> result;
+                selected_publication(change)->visit_selectors(
+                    [](core::Uuid) {}, [&](const auto &slot) { result.push_back(slot); });
+                return result;
             }
 
             std::vector<core::Uuid>
             created_instances(const core::LayerChange &change) const override {
-                return change_metadata(change).creations;
+                std::vector<core::Uuid> result;
+                selected_publication(change)->visit_selectors(
+                    [&](core::Uuid id) { result.push_back(id); }, [](const auto &) {});
+                return result;
             }
 
-            UnitHistoryMetadata change_metadata(const core::LayerChange &change) const {
+            std::shared_ptr<const Publication>
+            selected_publication(const core::LayerChange &change) const {
                 const auto view = current();
                 const auto layer = std::ranges::find_if(view.layers(), [&](const auto &selected) {
                     return selected.handle == change.handle && selected.change >= change.change;
@@ -3949,7 +4026,7 @@ template <class Factory> class BasicDatabase {
                 if (layer == view.layers().end()) {
                     throw core::KeyError(core::KeyFault::unknown_change);
                 }
-                return lookup()(change)->history_metadata();
+                return lookup()(change);
             }
 
             core::ChangeNumber
@@ -4837,7 +4914,7 @@ template <class Factory> class BasicDatabase {
                     std::make_shared<Publication>(Publication{destination.layers().front().storage,
                                                               change,
                                                               {},
-                                                              creations,
+                                                              {},
                                                               {},
                                                               attempt_id,
                                                               recording.publication_bytes()});
@@ -4849,9 +4926,6 @@ template <class Factory> class BasicDatabase {
                 }
                 publication->base.assign(destination.layers().begin() + 1,
                                          destination.layers().end());
-                for (const auto &write : plan.writes) {
-                    publication->touched.push_back(write.slot);
-                }
                 prepare_publication(parent, publication);
                 try {
                     try {
@@ -4863,7 +4937,8 @@ template <class Factory> class BasicDatabase {
                     const typename Txn::Prepared resolved{change, body, instances, slots, stores, activations.headers};
                     Txn::apply(*writer, resolved, &destination);
                     Layout::publication(*writer, attempt_id, publication->prior);
-                    record_metadata(*database, *writer, parent, *publication);
+                    record_metadata(*database, *writer, parent, *publication, false, {},
+                                    resolved.creations, resolved.writes);
                     publication->storage = writer->commit(
                         [&] { observe(recording, body, parent->id, attempt_id, durable); });
                     install(parent, publication, PublicationKind::numbered);
@@ -5394,11 +5469,8 @@ template <class Factory> class BasicDatabase {
                 candidate.published = true;
                 return;
             }
-            std::vector<core::Uuid> creation_ids;
-            for (const auto &creation : candidate.creations) {
-                creation_ids.push_back(creation.instance);
-            }
-            if (creation_ids != candidate.header.creations) {
+            const auto &creation_ids = candidate.header.creations;
+            if (!std::ranges::equal(candidate.creations, creation_ids, {}, &InstanceDelta::instance)) {
                 inconsistent();
             }
             if (!lifecycle) {
@@ -5446,7 +5518,7 @@ template <class Factory> class BasicDatabase {
                 std::make_shared<Publication>(Publication{std::move(latest),
                                                           change,
                                                           std::move(base),
-                                                          creation_ids,
+                                                          {},
                                                           {},
                                                           candidate.header.transaction,
                                                           candidate.header.before});
@@ -5460,13 +5532,6 @@ template <class Factory> class BasicDatabase {
             if (candidate.header.source && !candidate.header.legacy_no_source_evidence) {
                 capture::observe(publication->observations,
                                  source_frontier(*candidate.header.source));
-            }
-            for (const auto &write : candidate.writes) {
-                publication->touched.push_back(write.slot);
-            }
-            if (candidate.unit->parent.expired() && change == core::ChangeNumber::first()) {
-                publication->creations.clear();
-                publication->touched.clear(); // ENG-122 bootstrap omission.
             }
             reserve_history(candidate.unit);
             if (candidate.parent) {
@@ -5599,8 +5664,15 @@ template <class Factory> class BasicDatabase {
             if (publication->attempt) {
                 Layout::publication(*candidate.writer, *publication->attempt, publication->prior);
             }
-            record_metadata(*state_, *candidate.writer, candidate.unit, *publication,
-                            candidate.header.kind == ReplayKind::close);
+            // ENG-122 omits bootstrap selectors from history projections.
+            if (candidate.unit->parent.expired() && change == core::ChangeNumber::first()) {
+                record_metadata(*state_, *candidate.writer, candidate.unit, *publication,
+                                candidate.header.kind == ReplayKind::close);
+            } else {
+                record_metadata(*state_, *candidate.writer, candidate.unit, *publication,
+                                candidate.header.kind == ReplayKind::close, {},
+                                resolved.creations, resolved.writes);
+            }
             std::shared_ptr<Publication> parent_publication;
             if (candidate.parent) {
                 const auto layers = candidate.base->layers();

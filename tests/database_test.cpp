@@ -17,6 +17,13 @@
 
 namespace gyldan::engine::detail {
 struct MigrationFixtureAccess {
+    template <class Engine>
+    static bool latest_history_is_lazy(const Engine &engine, core::ChangeNumber change) {
+        const auto &point = engine.state_->root->history.back();
+        return point->change == change && point->lazy_history &&
+               point->creations.capacity() == 0 && point->touched.capacity() == 0;
+    }
+
     template <class Engine, class Journal>
     static std::pair<core::Uuid, core::Uuid>
     store_conversion(Engine &engine, Journal journal, core::Uuid subject,
@@ -1573,6 +1580,51 @@ void replay_close_preserves_frozen_and_mixed_checkpoint_links() {
                 replay_frozen.get(fixture.instance, "payload") == integer(5) &&
                 replay_mixed.get(fixture.instance, "payload") == integer(3),
             "replayed close changed captured links, values or closure state");
+}
+
+void wide_history_uses_immutable_blocks_live_and_after_replay() {
+    using Database = engine::BasicDatabase<Factory>;
+    Database database(database_id, {});
+    engine::CaptureJournal journal;
+    auto storage = database.open(base::CountingUuidSource{}, journal);
+    auto root = storage->get_handle("main");
+    const auto fixture = populate(root);
+    std::vector<core::Uuid> created;
+    std::vector<core::PropertyRef> touched;
+    root.start_transaction();
+    for (unsigned i = 0; i != 520; ++i) {
+        created.push_back(root.create_instance(fixture.concept_id, ""));
+    }
+    for (const auto &instance : created) {
+        root.set(instance, "payload", core::Key::none(), integer(7));
+        touched.push_back({instance, "payload", core::Key::none()});
+    }
+    const core::LayerChange wide{root.uuid(), root.commit()};
+    const auto records = journal.snapshot();
+    const auto verify = [&](const Database &db, core::Handle &handle) {
+        const auto retained = handle.snapshot();
+        require(handle.last_change(created.back()) == wide &&
+                    handle.created_instances(wide) == created &&
+                    handle.changed_properties(wide) == touched,
+                "wide history lost ordered selectors");
+        require(engine::detail::MigrationFixtureAccess::latest_history_is_lazy(db, wide.change),
+                "wide publication retained selector buffers");
+        handle.start_transaction();
+        handle.set(created.back(), "payload", core::Key::none(), integer(8));
+        const core::LayerChange next{handle.uuid(), handle.commit()};
+        require(handle.last_change(created.back()) == next &&
+                    retained.last_change(created.back()) == wide &&
+                    retained.get(created.back(), "payload") == integer(7) &&
+                    retained.created_instances(wide) == created &&
+                    retained.changed_properties(wide) == touched,
+                "later writes retargeted a retained wide history snapshot");
+    };
+    verify(database, root);
+    auto replayed = engine::replay_changes(
+        typename Database::ReplayReceiver(Database(database_id, {})), records);
+    auto reopened = replayed.open(base::CountingUuidSource::continuing_after(created.back()));
+    auto after = reopened->get_handle("main");
+    verify(replayed, after);
 }
 
 void change_metadata_admits_any_captured_occurrence() {
@@ -3235,6 +3287,7 @@ int main(int argc, char **argv) {
             return 0;
         }
         if (argc == 2 && std::string_view(argv[1]) == "metadata-occurrences") {
+            wide_history_uses_immutable_blocks_live_and_after_replay();
             change_metadata_admits_any_captured_occurrence();
             return 0;
         }
@@ -3263,6 +3316,7 @@ int main(int argc, char **argv) {
         property_definition_creation_and_attachment_are_atomic();
         multi_parent_birth_refuses_composed_inheritance_cycles_before_recording();
         replay_close_preserves_frozen_and_mixed_checkpoint_links();
+        wide_history_uses_immutable_blocks_live_and_after_replay();
         change_metadata_admits_any_captured_occurrence();
         failed_bootstrap_retries_without_a_second_root_lifecycle();
         committed_overlay_snapshot_catches_up_missing_ancestor_publications();

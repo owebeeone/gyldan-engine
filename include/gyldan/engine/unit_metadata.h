@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <limits>
 #include <optional>
+#include <ranges>
 #include <set>
 #include <string>
 #include <tuple>
@@ -209,8 +210,32 @@ template <class Storage> struct UnitMetadata {
     // allocating or rewriting a list of the unit's children.
     static void write_preserving_children(Writer &writer, const UnitDescriptor &descriptor,
                                           const UnitHistoryMetadata &history = {}) {
-        validate(descriptor);
         validate(history);
+        preserve_registry(writer, descriptor, history);
+    }
+
+    // Only for resolved, unique final effects. Live preparation coalesces
+    // assignments, and replay checks decision coverage and final identities.
+    // Project borrowed rows directly into blocks, without another list or set.
+    template <class Creations, class Writes>
+    static void write_resolved(Writer &writer, const UnitDescriptor &descriptor,
+                               const Creations &instances, const Writes &writes) {
+        auto ids = instances | std::views::transform([](const auto &row) { return row.instance; });
+        auto slots = writes | std::views::transform([](const auto &row) -> const core::PropertyRef & {
+            return row.slot;
+        });
+        struct Rows {
+            decltype(ids) creations;
+            decltype(slots) touched;
+        };
+        preserve_registry(writer, descriptor, Rows{ids, slots});
+    }
+
+  private:
+    template <class History>
+    static void preserve_registry(Writer &writer, const UnitDescriptor &descriptor,
+                                  const History &history) {
+        validate(descriptor);
         std::uint64_t children = 0;
         const auto row = key();
         if (const auto found = writer.get(model_detail::storage_bytes(row))) {
@@ -232,6 +257,7 @@ template <class Storage> struct UnitMetadata {
         write_body(writer, descriptor, history, children, nullptr);
     }
 
+  public:
     // Append one actual creation definition in the parent's private
     // publication. Existing IDs/definitions are retained without hydration.
     static void write_adopting_child(Writer &writer, const UnitDescriptor &parent,
@@ -285,8 +311,9 @@ template <class Storage> struct UnitMetadata {
     }
 
   private:
+    template <class History>
     static void write_body(Writer &writer, const UnitDescriptor &descriptor,
-                           const UnitHistoryMetadata &history, std::uint64_t child_count,
+                           const History &history, std::uint64_t child_count,
                            const UnitChildrenMetadata *children) {
         base::Bytes bytes;
         bytes.push_back(0);
@@ -355,16 +382,27 @@ template <class Storage> struct UnitMetadata {
         return std::move(*descriptor);
     }
 
-    // Explicit lazy history hydration. Ordinary descriptor reads inspect no
-    // creation/touch rows. No Values or journal/attempt positions live here.
-    template <class Read> static UnitHistoryMetadata history_metadata(Read &&reader) {
+    // Published roots already have unique selectors. Decode one block at a
+    // time without building a second selector set for a point query.
+    template <class Read, class Creation, class Touch>
+    static void visit_history(Read &&reader, Creation &&creation, Touch &&touch) {
         const auto row = key();
         const auto found = reader.get(model_detail::storage_bytes(row));
         if (!found) {
             throw base::Damaged(base::Damage::missing, "Engine unit descriptor");
         }
         Decoder<std::remove_reference_t<Read>> decode(reader, model_detail::model_bytes(*found));
-        return decode.history();
+        decode.visit_history(creation, touch);
+    }
+
+    // Explicit lazy history hydration. Ordinary descriptor reads inspect no
+    // creation/touch rows. No Values or journal/attempt positions live here.
+    template <class Read> static UnitHistoryMetadata history_metadata(Read &&reader) {
+        UnitHistoryMetadata result;
+        visit_history(reader, [&](core::Uuid id) { result.creations.push_back(id); },
+                      [&](core::PropertyRef slot) { result.touched.push_back(std::move(slot)); });
+        validate(result);
+        return result;
     }
 
     template <class Read> static UnitChildrenMetadata children_metadata(Read &&reader) {
@@ -696,9 +734,9 @@ template <class Storage> struct UnitMetadata {
             return definition;
         }
 
-        UnitHistoryMetadata history() {
+        template <class Creation, class Touch>
+        void visit_history(Creation &creation, Touch &touch) {
             static_cast<void>(descriptor());
-            UnitHistoryMetadata result;
             const auto creation_blocks =
                 model_detail::word(history_block_counts_.first(8));
             const auto touch_blocks =
@@ -708,8 +746,7 @@ template <class Storage> struct UnitMetadata {
                              if (cell.size() < 8) {
                                  throw base::Damaged(base::Damage::cut_short);
                              }
-                             result.creations.push_back(
-                                 resolve_uuid(model_detail::word(cell.first(8))));
+                             creation(resolve_uuid(model_detail::word(cell.first(8))));
                              cell = cell.subspan(8);
                          });
             read_history(Entry::touch_block, touched_, touch_blocks,
@@ -729,11 +766,12 @@ template <class Storage> struct UnitMetadata {
                                  cell = cell.subspan(16 + reader.position().native());
                                  return decoded;
                              });
-                             result.touched.push_back(
-                                 {instance, std::move(property), std::move(key)});
+                             if (property.empty()) {
+                                 throw base::Damaged(base::Damage::invalid_value,
+                                                     "empty touched property");
+                             }
+                             touch(core::PropertyRef{instance, std::move(property), std::move(key)});
                          });
-            validate(result);
-            return result;
         }
 
       private:

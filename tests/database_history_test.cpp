@@ -503,7 +503,7 @@ void local_transaction_navigation_and_initial_baseline_are_not_item_events() {
     });
 }
 
-void adopted_publications_load_indexed_selectors_lazily_once_per_captured_cursor() {
+void adopted_publications_scan_indexed_selectors_without_hydration() {
     struct AdoptedPublication {
         Storage::View storage;
         ChangeNumber change;
@@ -558,11 +558,17 @@ void adopted_publications_load_indexed_selectors_lazily_once_per_captured_cursor
              Layout::write_store(writer, "noise", Key::none(), Value::string("unrelated"));
          },
          {});
+    engine::UnitHistoryMetadata selectors;
+    for (unsigned i = 0; i != 512; ++i) {
+        selectors.touched.push_back(
+            slot(unrelated_instance_id, "noise", Key::text(std::to_string(i))));
+    }
+    selectors.touched.push_back(slot(document, "title"));
     save(4,
          [](auto &writer) {
              Layout::write(writer, slot(document, "title"), Value::string("changed"));
          },
-         {{}, {slot(document, "title")}});
+         std::move(selectors));
     auto lookup = [points](LayerChange coordinate) {
         if (coordinate.handle != parent_unit_id) {
             throw core::KeyError(core::KeyFault::unknown_change);
@@ -581,9 +587,12 @@ void adopted_publications_load_indexed_selectors_lazily_once_per_captured_cursor
     require(sources(cursor) == std::vector{point(parent_unit_id, 4), point(parent_unit_id, 2)} &&
                 sources(copy) == std::vector{point(parent_unit_id, 4), point(parent_unit_id, 2)},
             "lazy indexed checkpoint metadata changed history membership/order");
+    auto property = engine::make_property_history(view, lookup, slot(document, "title"));
+    require(sources(property) == std::vector{point(parent_unit_id, 4), point(parent_unit_id, 2)},
+            "point history missed a selector beyond the first block");
     for (const auto &[change, publication] : *points) {
-        require(*publication->reads == (change == number(0) ? 0U : 1U),
-                "lazy selector cache reread metadata or cached broad model state");
+        static_cast<void>(change);
+        require(*publication->reads == 0, "point history hydrated complete selector lists");
     }
 }
 } // namespace
@@ -596,7 +605,7 @@ int main() {
         actual_tombstones_and_hidden_parent_writes_keep_exact_property_history();
         pins_pending_and_guards_are_connected_to_real_stored_history();
         local_transaction_navigation_and_initial_baseline_are_not_item_events();
-        adopted_publications_load_indexed_selectors_lazily_once_per_captured_cursor();
+        adopted_publications_scan_indexed_selectors_without_hydration();
     } catch (const std::exception &error) {
         std::cerr << error.what() << '\n';
         return 1;

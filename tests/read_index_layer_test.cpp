@@ -70,10 +70,12 @@ struct Fixture {
     std::function<void()> during_history;
     bool history_throws = false;
     int history_fetches = 0;
+    int copied_lists = 0;
     int value_fetches = 0;
 
     Fixture() {
-        index.history_source([this](const Uuid &asked, ChangeNumber after, ChangeNumber through) {
+        index.history_source([this](const Uuid &asked, ChangeNumber after, ChangeNumber through,
+                                    read_index::HistoryBudget budget) {
             ++history_fetches;
             if (history_throws) {
                 throw std::runtime_error("history is damaged");
@@ -81,8 +83,24 @@ struct Fixture {
             read_index::HistoryFetch fetched;
             fetched.outcome = outcome;
             fetched.lineage = index.lineage(asked);
+            try {
+                for (const auto &[number, item] : history) {
+                    if (after < change(number) && change(number) <= through) {
+                        budget.change();
+                        for (const auto &entry : item.touched) {
+                            budget.touch(entry);
+                        }
+                        for (std::size_t i = 0; i < item.created.size(); ++i) {
+                            budget.creation();
+                        }
+                    }
+                }
+            } catch (const read_index::HistoryBudget::Exceeded &) {
+                return read_index::HistoryFetch{};
+            }
             for (const auto &[number, item] : history) {
                 if (after < change(number) && change(number) <= through) {
+                    ++copied_lists;
                     fetched.changes.push_back(item);
                 }
             }
@@ -544,8 +562,28 @@ void marks_over_the_bound_restart_the_layer() {
     require(count(fixture.layer().restarts) == 0, "no restart yet");
     fixture.commit(7, {slot(3, "name")});
     require(held(fixture.read(7, item, "current")) == "current", "six marks restart the layer");
+    require(fixture.copied_lists == 1, "no second list copied above the mark bound");
     require(count(fixture.layer().restarts) == 1 && fixture.layer().range_low == change(7),
             "restarted at the requested change");
+}
+
+void oversized_history_restarts_before_copying() {
+    Fixture fixture;
+    read_index::Limits limits;
+    limits.history_bytes = base::ByteCount::kibibytes(8);
+    fixture.index.limits(limits);
+    const auto item = slot(1, "name");
+    require(held(fixture.read(5, item, "seed")) == "seed", "seed");
+    fixture.commit(6, {slot(2, "name")});
+    fixture.commit(7, {slot(3, std::string(8192, 'x'))});
+    require(held(fixture.read(7, item, "current")) == "current", "restart at requested change");
+    require(fixture.copied_lists == 0 && fixture.index.statistics().absorbed_changes.is_none(),
+            "the oversized range was rejected before copying or absorbing any of it");
+    require(count(fixture.layer().restarts) == 1 && fixture.layer().range_low == change(7),
+            "the previous range was discarded");
+    fixture.commit(8, {slot(4, "name")});
+    require(held(fixture.read(8, item, "wrong")) == "current" && fixture.copied_lists == 1,
+            "the new range has a fresh allowance");
 }
 
 void teardown_during_an_unlocked_fetch_clears_both_queues() {
@@ -688,6 +726,7 @@ int main() {
         {"a shared layer budget", all_value_kinds_share_the_layer_budget},
         {"scan resistance at 20,000 entries", a_large_scan_does_not_displace_the_hot_set},
         {"mark bound", marks_over_the_bound_restart_the_layer},
+        {"history bytes", oversized_history_restarts_before_copying},
         {"teardown during fetch", teardown_during_an_unlocked_fetch_clears_both_queues},
         {"derived set bound", derived_sets_are_forgotten_at_the_bound},
         {"schema positions", schema_positions_follow_classification_in_order},

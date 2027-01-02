@@ -3,10 +3,10 @@
 #pragma once
 #include <algorithm>
 #include <functional>
-#include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <set>
 #include <span>
 #include <string_view>
 #include <utility>
@@ -14,6 +14,7 @@
 #include <gyldan/engine/history.h>
 #include <gyldan/engine/capture/temporal.h>
 #include <gyldan/engine/model_view.h>
+#include <gyldan/engine/unit_metadata.h>
 
 namespace gyldan::engine {
 struct DatabaseHistorySelection {
@@ -173,9 +174,8 @@ template <class Storage> struct DatabaseHistoryTraits {
 // Publication supplies storage, change, base(vector<ModelView::Layer>),
 // creations(vector<Uuid>), touched(vector<PropertyRef>). Numbered checkpoints
 // are contiguous; initial zero is retained but emits no synthetic history.
-// Adopted roots may instead provide history_metadata()->{creations,touched};
-// optional lazy_history==false selects the live vectors directly. Lazy results
-// are cached as selectors only inside this capture, never as model Values.
+// Adopted roots set lazy_history and retain indexed selectors in storage.
+// Live publications use their existing vectors without copying them.
 // The callback must retain/pin the history owner; it may observe later appended
 // immutable publications since traversal never exceeds its captured frontier.
 template <class Storage, class Lookup> class DatabaseHistoryReader {
@@ -266,22 +266,15 @@ template <class Storage, class Lookup> class DatabaseHistoryReader {
             if (selection_.local_only && checkpoint.at.handle != frontier_.front().handle) {
                 return false;
             }
-            const auto publication = get(checkpoint.at);
-            return with_history(
-                checkpoint.at, publication, [&](const auto &creations, const auto &touched) {
+            return any_selector(
+                get(checkpoint.at),
+                [&](core::Uuid id) { return selection_.instance == id; },
+                [&](const core::PropertyRef &slot) {
                     if (selection_.instance) {
-                        if (std::ranges::find(creations, *selection_.instance) != creations.end()) {
-                            return true;
-                        }
-                        return std::ranges::any_of(touched, [&](const auto &slot) {
-                            return slot.instance == *selection_.instance;
-                        });
+                        return slot.instance == *selection_.instance;
                     }
-                    return std::ranges::any_of(touched, [&](const auto &slot) {
-                        return std::ranges::any_of(
-                            selection_.properties, [&](const auto &selected) {
-                                return model_detail::same_slot(slot, selected);
-                            });
+                    return std::ranges::any_of(selection_.properties, [&](const auto &selected) {
+                        return model_detail::same_slot(slot, selected);
                     });
                 });
         }
@@ -348,15 +341,7 @@ template <class Storage, class Lookup> class DatabaseHistoryReader {
             if (!changed) {
                 history_detail::inconsistent();
             }
-            return with_history(*changed, get(*changed), [&](const auto &, const auto &touched) {
-                for (const auto &slot : touched) {
-                    if (slot.instance == *selection_.instance &&
-                        before.read(slot) != after.read(slot)) {
-                        return false;
-                    }
-                }
-                return true;
-            });
+            return same_touched_values(before, after, *changed);
         }
 
         std::optional<Coordinate> next_local(const Coordinate &coordinate) const {
@@ -412,53 +397,32 @@ template <class Storage, class Lookup> class DatabaseHistoryReader {
             if (!new_kind) {
                 return true;
             }
-            return with_history(source, get(source), [&](const auto &, const auto &touched) {
-                return std::ranges::all_of(touched, [&](const auto &slot) {
-                    return slot.instance != *selection_.instance ||
-                           before.read(slot) == after.read(slot);
-                });
-            });
+            return same_touched_values(before, after, source);
         }
 
-        struct HistorySelectors {
-            std::vector<core::Uuid> creations;
-            std::vector<core::PropertyRef> touched;
-        };
+        bool same_touched_values(const Item &before, const Item &after, Coordinate source) const {
+            return !any_selector(
+                get(source), [](core::Uuid) { return false; },
+                [&](const core::PropertyRef &slot) {
+                    return slot.instance == *selection_.instance &&
+                           before.read(slot) != after.read(slot);
+                });
+        }
 
-        struct SelectorCache {
-            std::mutex mutex;
-            std::map<std::pair<core::Uuid, core::ChangeNumber>,
-                     std::shared_ptr<const HistorySelectors>>
-                entries;
-        };
-
-        template <class Publication, class Visit>
-        bool with_history(const Coordinate &coordinate, const Publication &publication,
-                          Visit &&visit) const {
-            if constexpr (requires { publication->history_metadata(); }) {
-                if constexpr (requires { publication->lazy_history; }) {
-                    if (!publication->lazy_history) {
-                        return std::invoke(visit, publication->creations, publication->touched);
-                    }
+        template <class Publication, class Creation, class Touch>
+        static bool any_selector(const Publication &publication, Creation creation, Touch touch) {
+            if constexpr (requires { publication->lazy_history; }) {
+                if (publication->lazy_history) {
+                    bool found = false;
+                    UnitMetadata<Storage>::visit_history(
+                        publication->storage,
+                        [&](core::Uuid id) { found = found || creation(id); },
+                        [&](const core::PropertyRef &slot) { found = found || touch(slot); });
+                    return found;
                 }
-                std::shared_ptr<const HistorySelectors> selectors;
-                {
-                    std::lock_guard lock(selector_cache_->mutex);
-                    const auto key = std::pair{coordinate.handle, coordinate.change};
-                    const auto found = selector_cache_->entries.find(key);
-                    if (found != selector_cache_->entries.end()) {
-                        selectors = found->second;
-                    } else {
-                        auto loaded = publication->history_metadata();
-                        selectors = std::make_shared<const HistorySelectors>(HistorySelectors{
-                            std::move(loaded.creations), std::move(loaded.touched)});
-                        selector_cache_->entries.emplace(key, selectors);
-                    }
-                }
-                return std::invoke(visit, selectors->creations, selectors->touched);
-            } else {
-                return std::invoke(visit, publication->creations, publication->touched);
             }
+            return std::ranges::any_of(publication->creations, creation) ||
+                   std::ranges::any_of(publication->touched, touch);
         }
 
         auto get(const Coordinate &coordinate) const {
@@ -481,7 +445,6 @@ template <class Storage, class Lookup> class DatabaseHistoryReader {
 
         std::shared_ptr<Order> order_ = std::make_shared<Order>();
         std::vector<Coordinate> frontier_;
-        std::shared_ptr<SelectorCache> selector_cache_ = std::make_shared<SelectorCache>();
     };
 
     DatabaseHistoryReader(View view, Lookup lookup,

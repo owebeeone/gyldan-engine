@@ -24,6 +24,7 @@
 #include <utility>
 #include <vector>
 #include <gyldan/base/bytes.h>
+#include <gyldan/base/byte_quantity.h>
 #include <gyldan/base/number.h>
 #include <gyldan/core/identities.h>
 #include <gyldan/core/key.h>
@@ -154,6 +155,59 @@ struct Limits {
     EntryLimit values = EntryLimit::standard_values();
     EntryLimit marks = EntryLimit::standard_marks();
     EntryLimit derived_sets = EntryLimit::standard_derived_sets();
+    base::ByteCount history_bytes = base::ByteCount::mebibytes(64);
+};
+
+// Conservative layer allowance for selectors, temporary histories, touch
+// marks and unclassified instances. This is an admission estimate, not an
+// allocator measurement. Charge even empty changes, and never count on two
+// selectors sharing the same listing or instance mark.
+class HistoryBudget {
+    std::uint64_t marks_;
+    std::uint64_t bytes_;
+
+    void reserve(std::uint64_t marks, std::uint64_t bytes) {
+        if (marks > marks_ || bytes > bytes_) {
+            throw Exceeded{};
+        }
+        marks_ -= marks;
+        bytes_ -= bytes;
+    }
+
+    // Cover copies for history, validation, lookup and retained key storage.
+    void payload(std::size_t length) {
+        constexpr auto copies = 4U;
+        if (length > bytes_ / copies) {
+            throw Exceeded{};
+        }
+        bytes_ -= length * copies;
+    }
+
+  public:
+    struct Exceeded {};
+
+    explicit HistoryBudget(const Limits &limits)
+        : marks_(base::NumberAccess::raw(limits.marks)),
+          bytes_(base::NumberAccess::raw(limits.history_bytes)) {}
+
+    void change() {
+        reserve(0, 512);
+    }
+
+    void creation() {
+        reserve(2, 1024);
+    }
+
+    void touch(const core::PropertyRef &slot) {
+        reserve(3, 2048);
+        payload(slot.property.size());
+        if (slot.key.kind() == core::KeyKind::text) {
+            payload(slot.key.as_text().size());
+        } else if (slot.key.is_large_integer()) {
+            // The bigint API exports magnitude by allocating a copy.
+            throw Exceeded{};
+        }
+    }
 };
 
 struct OrderedMapLayer {
@@ -307,7 +361,7 @@ struct HistoryFetch {
 
 // The changes of `handle` after `after` up to and including `through`.
 using HistorySource = std::function<HistoryFetch(const core::Uuid &handle, core::ChangeNumber after,
-                                                 core::ChangeNumber through)>;
+                                                 core::ChangeNumber through, HistoryBudget budget)>;
 
 namespace detail {
 struct Counters {
@@ -826,13 +880,14 @@ class LayerIndex {
                                    core::ChangeNumber change) {
         const auto started = generation_;
         const auto after = range_->high;
+        const auto allowance = history_budget_.value_or(HistoryBudget(shared_->limits));
         // No index lock is held while the database's metadata mutex is taken.
         lock.unlock();
         HistoryFetch fetched;
         bool failed = false;
         try {
             if (shared_->history) {
-                fetched = shared_->history(handle_, after, change);
+                fetched = shared_->history(handle_, after, change, allowance);
             }
         } catch (...) {
             failed = true;
@@ -858,20 +913,43 @@ class LayerIndex {
             restart(change);
             return std::nullopt;
         }
-        for (const auto &item : fetched.changes) {
-            if (item.change <= range_->high) {
-                continue;
+        // A concurrent catch-up may have advanced the range while unlocked.
+        // Validate the remaining suffix against the current allowance before
+        // recording its first mark. Never install a partial suffix.
+        auto budget = history_budget_.value_or(HistoryBudget(shared_->limits));
+        auto high = range_->high;
+        try {
+            for (const auto &item : fetched.changes) {
+                if (item.change <= range_->high) {
+                    continue;
+                }
+                if (item.change > change || item.change != high.next() ||
+                    item.lists == ChangeLists::incomplete) {
+                    throw HistoryBudget::Exceeded{};
+                }
+                budget.change();
+                for (const auto &slot : item.touched) {
+                    budget.touch(slot);
+                }
+                for (std::size_t i = 0; i < item.created.size(); ++i) {
+                    budget.creation();
+                }
+                high = item.change;
             }
-            if (item.change != range_->high.next() || item.lists == ChangeLists::incomplete) {
-                restart(change);
-                return std::nullopt;
+            if (high < change) {
+                throw HistoryBudget::Exceeded{};
             }
-            absorb(item);
-        }
-        if (range_->high < change || shared_->limits.marks.below(marks_)) {
-            // The marks cannot be shed without losing exactness, so a layer
-            // over its bound starts again at the requested change.
+            for (const auto &item : fetched.changes) {
+                if (item.change > range_->high) {
+                    absorb(item);
+                }
+            }
+            history_budget_ = budget;
+        } catch (const HistoryBudget::Exceeded &) {
             restart(change);
+        } catch (...) {
+            restart(change);
+            throw;
         }
         return std::nullopt;
     }
@@ -897,9 +975,7 @@ class LayerIndex {
     }
 
     template <class At> void mark(const At &at, core::ChangeNumber change) {
-        if (at.make(tables_).entry.touch(change) == Touch::recorded) {
-            ++marks_;
-        }
+        static_cast<void>(at.make(tables_).entry.touch(change));
     }
 
     // Drops the entries and marks. With a change, the range restarts there;
@@ -908,7 +984,7 @@ class LayerIndex {
         probation_.clear();
         protected_.clear();
         tables_.clear();
-        marks_ = 0;
+        history_budget_.reset();
         unclassified_.clear();
         schema_changes_.clear();
         generation_ = generation_.next();
@@ -927,7 +1003,7 @@ class LayerIndex {
     Tables tables_;
     ValueQueue probation_;
     ValueQueue protected_;
-    std::uint64_t marks_ = 0;
+    std::optional<HistoryBudget> history_budget_;
     std::vector<Unclassified> unclassified_;
     std::vector<core::ChangeNumber> schema_changes_;
     Tally hits_, fetches_, restarts_;
