@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <map>
+#include <memory>
 #include <cstddef>
 #include <concepts>
 #include <functional>
@@ -263,9 +264,20 @@ template <class Traits> auto validate(const BasicChangeRecords<Traits> &change) 
 
 using RecordLoader = std::function<core::Record(std::size_t)>;
 
+// A private directory for one captured unit. The assembly owns the pinned
+// record source and scratch. The Engine still decides which rows to keep.
+struct EffectDirectory {
+    using Visit = std::function<void(const core::Record &, core::OperationNumber)>;
+    virtual ~EffectDirectory() = default;
+    virtual bool claim(const Slot &slot, bool effective) = 0;
+    virtual void keep(const core::Record &record, core::OperationNumber operation) = 0;
+    virtual void visit(std::span<const core::Uuid> creations, const Visit &emit) const = 0;
+};
+
 template <class Receiver, class Traits, class Mark>
 void apply(Receiver &receiver, const BasicChangeRecords<Traits> &change,
-           const Validated<Mark> &validated, RecordLoader load = {}) {
+           const Validated<Mark> &validated, RecordLoader load = {},
+           const EffectDirectory *directory = nullptr) {
     // prepare must clean up its own partial work if it throws before returning.
     auto candidate = receiver.prepare(validated.header);
     static_assert(noexcept(receiver.abort(candidate)), "replay candidate abort must not throw");
@@ -274,6 +286,10 @@ void apply(Receiver &receiver, const BasicChangeRecords<Traits> &change,
             validated.header.kind == ReplayKind::child ||
             validated.header.kind == ReplayKind::close) {
             receiver.apply(candidate, change.records.front(), std::nullopt);
+        } else if (directory) {
+            directory->visit(validated.header.creations, [&](const auto &record, auto number) {
+                receiver.apply(candidate, record, std::optional(number));
+            });
         } else {
             for (const auto &effect : validated.effects) {
                 if (load) {
@@ -335,17 +351,20 @@ template <class Traits> class ReplayEffects {
     replay_detail::Validated<Mark> plan_;
 
     replay_detail::RecordLoader load_;
+    std::shared_ptr<const replay_detail::EffectDirectory> directory_;
 
     ReplayEffects(Change retained, replay_detail::Validated<Mark> plan,
-                  replay_detail::RecordLoader load)
-        : retained_(std::move(retained)), plan_(std::move(plan)), load_(std::move(load)) {}
+                  replay_detail::RecordLoader load,
+                  std::shared_ptr<const replay_detail::EffectDirectory> directory)
+        : retained_(std::move(retained)), plan_(std::move(plan)), load_(std::move(load)),
+          directory_(std::move(directory)) {}
 
   public:
     const BasicReplayHeader<Mark> &header() const { return plan_.header; }
     const core::Record &opening() const { return retained_.records.front(); }
 
     template <class Receiver> void apply(Receiver &receiver) const {
-        replay_detail::apply(receiver, retained_, plan_, load_);
+        replay_detail::apply(receiver, retained_, plan_, load_, directory_.get());
     }
 
     // A backing provider must return exactly the accepted documents in
@@ -358,7 +377,8 @@ template <class Traits> class ReplayEffects {
     template <class Source>
     static ReplayEffects read(core::Uuid owner, core::Uuid transaction, Mark before,
                               core::CommitBody body, Source &&source,
-                              std::optional<Backing> backing = {}) {
+                              std::optional<Backing> backing = {},
+                              std::shared_ptr<replay_detail::EffectDirectory> directory = {}) {
         using namespace replay_detail;
         Change retained{owner, transaction, std::move(before), {}, std::move(body)};
         std::map<core::Uuid, Effect> creations;
@@ -374,6 +394,18 @@ template <class Traits> class ReplayEffects {
                 const auto number = operation(decision.operation);
                 if (core::NumericCodec::to_external(number) != index) {
                     inconsistent();
+                }
+                if (directory) {
+                    if (auto key = slot(record)) {
+                        if (!directory->claim(*key, decision.effective)) {
+                            inconsistent();
+                        }
+                        if (!decision.effective) {
+                            return;
+                        }
+                    }
+                    directory->keep(record, number);
+                    return;
                 }
                 const Effect effect{backing ? creations.size() + writes.size() : retained.records.size(),
                                     number};
@@ -399,6 +431,10 @@ template <class Traits> class ReplayEffects {
                 }
             });
         auto header = checked_header(retained);
+        if (directory) {
+            return ReplayEffects(std::move(retained), {std::move(header), {}}, {},
+                                 std::move(directory));
+        }
         std::vector<Effect> ordered;
         ordered.reserve(creations.size() + writes.size());
         for (const auto id : header.creations) {
@@ -406,7 +442,7 @@ template <class Traits> class ReplayEffects {
         }
         ordered.insert(ordered.end(), writes.begin(), writes.end());
         return ReplayEffects(std::move(retained), {std::move(header), std::move(ordered)},
-                             backing ? std::move(backing->load) : RecordLoader{});
+                             backing ? std::move(backing->load) : RecordLoader{}, {});
     }
 };
 
