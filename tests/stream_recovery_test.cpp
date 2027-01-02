@@ -1,6 +1,8 @@
 #include <gyldan/engine/stream_recovery.h>
+#include <gyldan/engine/stream_live.h>
 #include <iostream>
 #include <stdexcept>
+#include <source_location>
 
 namespace {
 using namespace gyldan;
@@ -8,9 +10,9 @@ namespace es = engine::stream;
 namespace cs = core::stream;
 using namespace gyldan::core;
 
-void check(bool valid) {
+void check(bool valid, std::source_location caller = std::source_location::current()) {
     if (!valid) {
-        throw std::runtime_error("stream recovery fixture mismatch");
+        throw std::runtime_error("stream recovery fixture mismatch at line " + std::to_string(caller.line()));
     }
 }
 
@@ -86,6 +88,10 @@ struct Root final : es::Snapshot {
     Rows<cs::Operation> log;
     es::Position mark{RevisionNumber::initial(), 0};
 
+    Record operation(OperationNumber n) const override {
+        return log.data.at(NumericCodec::to_external(n) - 1).record;
+    }
+
     es::Position position() const noexcept override {
         return mark;
     }
@@ -122,9 +128,15 @@ struct Workspace final : es::Workspace {
 
     struct Batch final : es::Batch {
         Workspace &workspace;
+        Rows<cs::Operation> appended;
         std::shared_ptr<Root> next = std::make_shared<Root>();
 
-        explicit Batch(Workspace &owner) : workspace(owner) {}
+        explicit Batch(Workspace &owner)
+            : workspace(owner), next(std::make_shared<Root>(*owner.root)) {}
+
+        Record operation(OperationNumber n) const override {
+            return next->operation(n);
+        }
 
         std::optional<base::Bytes> find(es::Table table, base::ByteView key) const override {
             return next->find(table, key);
@@ -149,12 +161,13 @@ struct Workspace final : es::Workspace {
                 throw std::bad_alloc();
             }
             next->log.data.push_back(row);
+            appended.data.push_back(row);
         }
 
         const cs::Sequence<cs::Operation> &seal(es::Position mark) override {
             check(mark.operations == next->log.data.size());
             next->mark = mark;
-            return next->log;
+            return appended;
         }
 
         void install() noexcept override {
@@ -170,6 +183,107 @@ struct Workspace final : es::Workspace {
         return root;
     }
 };
+
+struct Journal final : es::Attempt<int> {
+    int start = 0;
+    unsigned count = 0;
+    bool stopped = false;
+    const int &before() const noexcept override { return start; }
+    void stage(const cs::Sequence<cs::Operation> &call) override {
+        auto reader = call.open();
+        while (reader->next()) {
+            ++count;
+        }
+    }
+    bool poisoned() const noexcept override { return stopped; }
+    engine::JournalResult make_durable(const cs::Commit &, const cs::Sequence<cs::Metadata> &) override {
+        return engine::JournalResult::confirmed();
+    }
+    void rollback() noexcept override { stopped = true; }
+};
+
+void mixed_live() {
+    using Provider = generations::GenerationStore<generations::HeapSegments>;
+    using Storage = engine::UnitStorage<Provider>;
+    using Layout = engine::ModelLayout<Storage>;
+    Storage storage(std::make_shared<Provider>());
+    const auto kind = id(21), definition = id(22), existing = id(23), added = id(24);
+    const PropertyRef prior{existing, "name", Key::none()}, fresh{added, "name", Key::none()};
+    auto writer = storage.begin();
+    for (const auto &instance : builtins::instances()) {
+        Layout::create(*writer, instance.identity, instance.concept_identity);
+    }
+    for (const auto &instance : builtins::instances()) {
+        for (const auto &property : instance.properties) {
+            Layout::write(*writer, {instance.identity, property.property, property.key}, property.value);
+        }
+    }
+    Layout::create(*writer, kind, builtins::concept_id);
+    Layout::create(*writer, definition, builtins::property_id);
+    Layout::create(*writer, existing, kind);
+    Layout::write(*writer, {kind, "name", Key::none()}, Value::string("Thing"));
+    Layout::write(*writer, {kind, "properties", Key::text("name")}, Value::reference(definition));
+    Layout::write(*writer, {definition, "name", Key::none()}, Value::string("name"));
+    Layout::write(*writer, {definition, "property_type", Key::none()}, Value::string("string"));
+    Layout::write(*writer, prior, Value::string("old"));
+    static_cast<void>(writer->commit());
+    const engine::ModelView<Storage> base({{id(1), ChangeNumber::before_first(), storage.latest()}},
+                                           DatabaseIdentity::create());
+    const auto opening = Records::begin(id(1), base.version());
+    Workspace journal_root;
+    Journal journal;
+    es::LiveTransaction live(journal_root, journal, id(1), id(2), opening, base);
+    live.stage_checked([&](auto put) {
+        put(Records::create(added, kind));
+        put(Records::set(fresh, Value::string("intermediate")));
+    });
+    auto pinned = live.view();
+    try {
+        live.stage_checked([&](auto put) {
+            put(Records::remove(fresh));
+            put(Records::set(fresh, Value::boolean(true)));
+        });
+        check(false);
+    } catch (const ValueError &) {
+        check(journal.count == 2 && live.view().try_get(added, "name") == Value::string("intermediate"));
+    }
+    live.stage_checked([&](auto put) {
+        put(Records::set(prior, Value::string("old")));
+        put(Records::remove(fresh));
+        put(Records::set_store("ref", Key::none(), Value::reference(added)));
+        put(Records::set(fresh, Value::string("final")));
+    });
+    check(live.view().try_get_store("ref") == Value::reference(added));
+    check(live.view().try_get(added, "name") == Value::string("final"));
+    std::shared_ptr<const es::Resolved> frozen = live.freeze();
+    check(frozen && journal.count == 6);
+    es::validate_fixed_effects(*frozen, base);
+    auto order = [](const auto &sequence) {
+        std::vector<std::uint64_t> numbers;
+        auto cursor = sequence.open();
+        while (auto row = cursor->next()) {
+            numbers.push_back(NumericCodec::to_external(row->number));
+        }
+        return numbers;
+    };
+    check(order(frozen->effects()) == std::vector<std::uint64_t>{1, 5, 6, 3});
+    check(order(frozen->physical_effects()) == std::vector<std::uint64_t>{1, 3, 5, 6});
+    Workspace scratch;
+    es::WorkspaceReplayResolver replay(frozen, [&](const es::Resolved &plan) {
+        es::validate_fixed_effects(plan, base);
+    });
+    auto recovered = replay.validate(*frozen, scratch);
+    check(order(frozen->physical_effects()) == order(recovered->physical_effects()));
+    check(pinned.try_get(added, "name") == Value::string("intermediate"));
+    Workspace unchanged;
+    Journal second;
+    es::LiveTransaction no_op(unchanged, second, id(1), id(3), opening, base);
+    no_op.stage_checked([&](auto put) {
+        put(Records::remove(prior));
+        put(Records::set(prior, Value::string("old")));
+    });
+    check(!no_op.freeze());
+}
 
 auto changes() {
     auto input = std::make_shared<ChangeFixture>();
@@ -372,6 +486,7 @@ void ordinal_boundaries() {
 
 int main() {
     try {
+        mixed_live();
         verify_order_and_pins();
         failures();
         lifecycle();

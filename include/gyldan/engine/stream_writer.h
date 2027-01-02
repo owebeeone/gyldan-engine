@@ -45,9 +45,9 @@ enum class Disposition : std::uint8_t { dropped, effective, equal_local };
 
 // Build the entire speculative root before journal staging. The producer
 // supplies one validated record at a time. A producer must propagate errors.
-template <class Mark, class Produce>
+template <class Mark, class Produce, class Validate>
 void stage_call(Workspace &workspace, Attempt<Mark> &attempt, bool materialization,
-                Produce &&produce) {
+                Produce &&produce, Validate &&validate) {
     auto position = workspace.snapshot()->position();
     auto batch = workspace.begin();
     auto logical = core::NumericCodec::to_external(position.revision);
@@ -55,6 +55,7 @@ void stage_call(Workspace &workspace, Attempt<Mark> &attempt, bool materializati
         if (position.operations == std::numeric_limits<std::uint64_t>::max()) {
             throw core::StateError(core::StateFault::number_exhausted);
         }
+        validate(std::as_const(*batch), document);
         auto [table, key] = writer_detail::target(document);
         if (table == Table::instances && batch->find(table, key)) {
             throw base::Damaged(base::Damage::inconsistent, "duplicate staged creation");
@@ -70,6 +71,13 @@ void stage_call(Workspace &workspace, Attempt<Mark> &attempt, bool materializati
     const auto &call = batch->seal(position);
     attempt.stage(call);
     batch->install();
+}
+
+template <class Mark, class Produce>
+void stage_call(Workspace &workspace, Attempt<Mark> &attempt, bool materialization,
+                Produce &&produce) {
+    stage_call(workspace, attempt, materialization, std::forward<Produce>(produce),
+               [](const View &, const core::Record &) {});
 }
 
 namespace writer_detail {
@@ -100,15 +108,18 @@ struct DecisionBlock {
 // three times to return creations, ordinary writes and equal local rewrites.
 class Effects final : public Sequence<Operation> {
     std::shared_ptr<const Snapshot> root_;
+    bool physical_;
     struct Reader final : Cursor<Operation> {
+        bool physical;
         std::shared_ptr<const Snapshot> root;
         std::unique_ptr<Cursor<Operation>> input;
         DecisionBlock decisions;
         unsigned phase = 0;
 
-        explicit Reader(std::shared_ptr<const Snapshot> source) : root(std::move(source)) {}
+        Reader(std::shared_ptr<const Snapshot> source, bool canonical)
+            : physical(canonical), root(std::move(source)) {}
         std::optional<Operation> next() override {
-            while (phase < 3) {
+            while (phase < (physical ? 2u : 3u)) {
                 if (!input) {
                     input = root->operations().open();
                 }
@@ -117,10 +128,12 @@ class Effects final : public Sequence<Operation> {
                     if (phase == 0 && creation) {
                         return op;
                     }
-                    if (phase != 0 && !creation &&
-                        decisions.get(*root, *op) == (phase == 1 ? Disposition::effective
-                                                           : Disposition::equal_local)) {
-                        return op;
+                    if (phase != 0 && !creation) {
+                        const auto decision = decisions.get(*root, *op);
+                        if ((decision == Disposition::effective && phase == 1) ||
+                            (decision == Disposition::equal_local && (physical || phase == 2))) {
+                            return op;
+                        }
                     }
                 }
                 input.reset();
@@ -130,9 +143,10 @@ class Effects final : public Sequence<Operation> {
         }
     };
   public:
-    explicit Effects(std::shared_ptr<const Snapshot> root) : root_(std::move(root)) {}
+    Effects(std::shared_ptr<const Snapshot> root, bool physical)
+        : root_(std::move(root)), physical_(physical) {}
     std::unique_ptr<Cursor<Operation>> open() const override {
-        return std::make_unique<Reader>(root_);
+        return std::make_unique<Reader>(root_, physical_);
     }
 };
 
@@ -179,16 +193,18 @@ class Frozen final : public Resolved {
     std::shared_ptr<const Snapshot> root_;
     Decisions metadata_;
     Effects effects_;
+    Effects physical_;
   public:
     Frozen(core::Record opening, Commit terminal, std::shared_ptr<const Snapshot> root)
         : opening_(std::move(opening)), commit_(terminal), root_(std::move(root)),
-          metadata_(root_), effects_(root_) {}
+          metadata_(root_), effects_(root_, false), physical_(root_, true) {}
     const core::Record &opening() const override { return opening_; }
     const Commit &commit() const override { return commit_; }
     const Snapshot &snapshot() const override { return *root_; }
     const Sequence<Operation> &operations() const override { return root_->operations(); }
     const Sequence<Metadata> &metadata() const override { return metadata_; }
     const Sequence<Operation> &effects() const override { return effects_; }
+    const Sequence<Operation> &physical_effects() const override { return physical_; }
 };
 } // namespace writer_detail
 

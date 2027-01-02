@@ -2,6 +2,7 @@
 // Implementations belong to the assembly. No production selection here.
 #pragma once
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <variant>
@@ -30,6 +31,9 @@ struct Cell {
 
 struct View {
     virtual ~View() = default;
+    // Direct lookup of a known accepted or speculative ordinal. The caller
+    // owns the returned record and budgets it like a cursor result.
+    virtual core::Record operation(core::OperationNumber number) const = 0;
     virtual std::optional<base::Bytes> find(Table table, base::ByteView key) const = 0;
     virtual std::unique_ptr<Cursor<Cell>> scan(Table table, base::ByteView prefix) const = 0;
 };
@@ -124,6 +128,9 @@ template <class Mark> struct Journal {
 struct Resolved : Change {
     virtual const Snapshot &snapshot() const = 0;
     virtual const Sequence<Operation> &effects() const = 0;
+    // Use a single physical order for installation and sealed reconstruction,
+    // even if live observers see equal local rewrites at the end.
+    virtual const Sequence<Operation> &physical_effects() const { return effects(); }
 };
 
 // Both providers bind their base model and journal authority at construction.
@@ -144,13 +151,46 @@ struct ReplayResolver {
 
 struct Publication {
     virtual ~Publication() = default;
-    // Prepare all installation state before committing. publish_storage
-    // requires confirmed durability. Failure here requires reconciliation.
-    virtual void publish_storage() = 0;
+    using BeforeVisible = std::function<void()>;
+
+    // Bind this synchronous hook to the storage writer's final commit
+    // boundary. Finish capacity preparation first. Invoke once, propagate
+    // exceptions without publication and never retry after entering it.
+    virtual void publish_storage(const BeforeVisible &before_visible) = 0;
+
+    // Live publication retains journal evidence even if storage subsequently
+    // throws. An empty result means no terminal outcome was returned.
+    const std::optional<JournalResult> &outcome() const noexcept { return outcome_; }
+
+    JournalResult commit(const std::function<JournalResult()> &make_durable) {
+        struct Stop {};
+        try {
+            publish_storage([&] {
+                outcome_ = make_durable();
+                if (outcome_->durability != Durability::confirmed) {
+                    throw Stop{};
+                }
+            });
+        } catch (const Stop &) {
+            return *outcome_;
+        }
+        install();
+        return *outcome_;
+    }
+
+    // Recovery already validated and synchronized its captured input.
+    void publish_recovered() {
+        publish_storage([] {});
+        install();
+    }
+
     // May be true after a throwing storage publication. Never undo a
     // visible publication or turn an uncertain commit into a rollback.
     virtual bool visible() const noexcept = 0;
     virtual void install() noexcept = 0;
+
+  private:
+    std::optional<JournalResult> outcome_;
 };
 
 template <class Mark> struct Receiver {

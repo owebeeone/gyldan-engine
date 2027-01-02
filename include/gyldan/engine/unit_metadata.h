@@ -343,11 +343,7 @@ template <class Storage> struct UnitMetadata {
                           });
         const auto touch_blocks =
             write_history(writer, Entry::touch_block, history.touched, [&](base::Bytes &cell, const core::PropertyRef &slot) {
-                              append_id(cell, Layout::intern_uuid(writer, slot.instance));
-                              append_id(cell, Layout::intern_name(writer, slot.property));
-                              key_encoding::KeyWriter entry;
-                              KeyCodec<>::append(entry, slot.key);
-                              base::append(cell, entry.bytes());
+                              encode_touch(writer, cell, slot);
                           });
         model_detail::append_word(bytes, creation_blocks);
         model_detail::append_word(bytes, touch_blocks);
@@ -522,36 +518,87 @@ template <class Storage> struct UnitMetadata {
         writer.put(model_detail::storage_bytes(row), model_detail::storage_bytes(cell));
     }
 
+    struct HistoryBlocks {
+        Entry kind;
+        std::uint64_t rows = 0;
+        std::uint64_t blocks = 0;
+        base::Bytes block{};
+
+        std::uint64_t size() const noexcept { return rows; }
+
+        void flush(Writer &writer) {
+            if (!block.empty()) {
+                put(writer, kind, blocks++, block);
+                block.clear();
+            }
+        }
+
+        void append(Writer &writer, const base::Bytes &cell) {
+            if (cell.size() > history_block_bytes - block.size()) {
+                flush(writer);
+            }
+            if (cell.size() > history_block_bytes) {
+                put(writer, kind, blocks++, cell);
+            } else {
+                base::append(block, cell);
+            }
+            ++rows;
+        }
+    };
+
+    template <class Encode>
+    static std::uint64_t write_history(Writer &, Entry, const HistoryBlocks &rows, Encode) {
+        return rows.blocks;
+    }
+
     template <class Rows, class Encode>
     static std::uint64_t write_history(Writer &writer, Entry kind, const Rows &rows,
                                        Encode encode) {
+        HistoryBlocks output{kind};
         base::Bytes cell;
-        base::Bytes block;
-        std::uint64_t position = 0;
-        const auto flush = [&] {
-            if (!block.empty()) {
-                put(writer, kind, position++, block);
-                block.clear();
-            }
-        };
         for (const auto &row : rows) {
             cell.clear();
             encode(cell, row);
-            if (cell.size() > history_block_bytes) {
-                flush();
-                // A large selector keeps the original cell size in a block of its own.
-                put(writer, kind, position++, cell);
-            } else {
-                if (cell.size() > history_block_bytes - block.size()) {
-                    flush();
-                }
-                base::append(block, cell);
-            }
+            output.append(writer, cell);
         }
-        flush();
-        return position;
+        output.flush(writer);
+        return output.blocks;
     }
 
+    static void encode_touch(Writer &writer, base::Bytes &cell, const core::PropertyRef &slot) {
+        append_id(cell, Layout::intern_uuid(writer, slot.instance));
+        append_id(cell, Layout::intern_name(writer, slot.property));
+        key_encoding::KeyWriter entry;
+        KeyCodec<>::append(entry, slot.key);
+        base::append(cell, entry.bytes());
+    }
+
+  public:
+    // Stream selectors alongside resolved model operations. Only the final
+    // descriptor makes the block counts part of the candidate publication.
+    template <class Project>
+    static void write_streamed(Writer &writer, const UnitDescriptor &descriptor,
+                               Project &&project) {
+        struct History {
+            HistoryBlocks creations{Entry::creation_block};
+            HistoryBlocks touched{Entry::touch_block};
+        } history;
+        base::Bytes cell;
+        project([&](core::Uuid id) {
+            cell.clear();
+            append_id(cell, Layout::intern_uuid(writer, id));
+            history.creations.append(writer, cell);
+        }, [&](const core::PropertyRef &slot) {
+            cell.clear();
+            encode_touch(writer, cell, slot);
+            history.touched.append(writer, cell);
+        });
+        history.creations.flush(writer);
+        history.touched.flush(writer);
+        preserve_registry(writer, descriptor, history);
+    }
+
+  private:
     static void append_id(base::Bytes &bytes, InternId identity) {
         model_detail::append_word(bytes, InternIdCodec::to_external(identity));
     }

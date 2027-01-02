@@ -73,6 +73,9 @@ struct ChangeFixture final : es::Resolved {
         es::Position position() const noexcept override {
             return accepted({core::RevisionNumber::initial(), 0}, 2, false);
         }
+        core::Record operation(core::OperationNumber number) const override {
+            return rows.items->at(core::NumericCodec::to_external(number) - 1).record;
+        }
         const cs::Sequence<cs::Operation> &operations() const override { return rows; }
         std::optional<base::Bytes> find(es::Table, base::ByteView) const override { return {}; }
         std::unique_ptr<cs::Cursor<es::Cell>> scan(es::Table, base::ByteView) const override {
@@ -152,16 +155,44 @@ struct AttemptFixture final : es::Attempt<Mark> {
 struct PublicationFixture final : es::Publication {
     bool published = false;
     bool installed = false;
-    void publish_storage() override { published = true; }
+    int fail = 0;
+    bool prepared = false;
+    struct Failure {};
+    void publish_storage(const BeforeVisible &hook) override {
+        if (fail == 1) {
+            throw Failure{};
+        }
+        prepared = true;
+        hook();
+        if (fail == 2) {
+            throw Failure{};
+        }
+        published = true;
+        if (fail == 3) {
+            throw Failure{};
+        }
+    }
     bool visible() const noexcept override { return published; }
     void install() noexcept override { installed = published; }
 };
 
-// Caller protocol fixture. The controller, not the codecs, owns this decision.
-void finish(const engine::JournalResult &result, es::Publication &ready) {
-    if (result.durability == engine::Durability::confirmed) {
-        ready.publish_storage();
-        ready.install();
+void storage_failures() {
+    for (int step : {1, 2, 3}) {
+        PublicationFixture ready;
+        ready.fail = step;
+        unsigned calls = 0;
+        try {
+            ready.commit([&] {
+                check(ready.prepared && !ready.visible());
+                ++calls;
+                return engine::JournalResult::confirmed();
+            });
+            check(false);
+        } catch (const PublicationFixture::Failure &) {
+            check(calls == (step == 1 ? 0u : 1u));
+            check(ready.outcome().has_value() == (step != 1));
+            check(ready.visible() == (step == 3) && !ready.installed);
+        }
     }
 }
 
@@ -188,11 +219,13 @@ void exchange() {
         PublicationFixture private_state;
         bool staging = false;
         try {
-            const auto result = failing.make_durable(change.commit(), change.metadata());
+            const auto result = private_state.commit([&] {
+                return failing.make_durable(change.commit(), change.metadata());
+            });
             check(result.failure == engine::JournalFailure::io);
             check(result.durability == (fault == Fault::commit ? engine::Durability::refused
                                                                : engine::Durability::unknown));
-            finish(result, private_state);
+            check(private_state.outcome()->durability == result.durability);
         } catch (const engine::JournalError &error) {
             staging = true;
             check(error.phase() == engine::JournalPhase::staging && error.known_noncommit() &&
@@ -202,7 +235,7 @@ void exchange() {
         check(!private_state.visible() && !private_state.installed);
     }
     PublicationFixture ready;
-    finish(sink.make_durable(change.commit(), change.metadata()), ready);
+    ready.commit([&] { return sink.make_durable(change.commit(), change.metadata()); });
     check(ready.visible() && ready.installed);
     auto effects = change.effects().open();
     auto capture = Rows<es::Captured<Mark>>(
@@ -227,6 +260,7 @@ void exchange() {
 int main() {
     try {
         positions();
+        storage_failures();
         exchange();
     } catch (const std::exception &error) {
         std::cerr << error.what() << '\n';

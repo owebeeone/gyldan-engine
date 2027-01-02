@@ -264,12 +264,14 @@ inline void index(Batch &batch, const Change &input, const core::DecodeLimits &l
         const auto row = take<core::stream::Creation>(*metadata);
         require(row.rank == i + 1);
         const auto pending = batch.find(Table::instances, row.instance.bytes());
-        require(pending.has_value());
+        require(pending && pending->size() > 8);
         base::Bytes order{0};
         append_number(order, row.rank);
         base::append(order, base::ByteView(*pending).first(8));
         batch.put(Table::effects, order, base::ByteView(*pending).subspan(8));
-        batch.erase(Table::instances, row.instance.bytes());
+        // Consume rank eligibility while retaining the same UUID-to-ordinal
+        // lookup as the live root for prospective model validation.
+        batch.put(Table::instances, row.instance.bytes(), base::ByteView(*pending).first(8));
     }
     groups(batch, commit, *metadata);
 }
