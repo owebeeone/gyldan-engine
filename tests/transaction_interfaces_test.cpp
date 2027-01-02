@@ -110,6 +110,7 @@ struct ChangeFixture final : es::Resolved {
     const cs::Sequence<cs::Operation> &effects() const override { return output; }
     const cs::Sequence<cs::Metadata> &metadata() const override { return decisions; }
     const es::Snapshot &snapshot() const override { return view; }
+    std::optional<core::Uuid> created_concept(core::Uuid) const override { return {}; }
 };
 
 struct AttemptFixture final : es::Attempt<Mark> {

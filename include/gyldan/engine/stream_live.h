@@ -21,31 +21,36 @@ template <class Base> class Reader {
     std::shared_ptr<const Base> base_;
     std::shared_ptr<const Snapshot> pin_;
     const View *root_;
-    bool final_ = false;
+    const Resolved *final_ = nullptr;
 
+    std::optional<core::Uuid> created_concept(core::Uuid id) const {
+        if (final_) {
+            return final_->created_concept(id);
+        }
+        if (auto row = writer_detail::latest(*root_, Table::instances, id.bytes())) {
+            return Fields::uuid(row->wire().create->concept_id);
+        }
+        return {};
+    }
+
+    // Validation of the final projection only needs new identities.
+    // Every scalar has a single decision and schema edits are excluded.
     std::optional<core::Record> latest(Table table, base::ByteView key) const {
-        // Validation of the final projection only needs new identities.
-        // Every scalar has a single decision and schema edits are excluded.
-        if (final_ && table != Table::instances) {
+        if (final_) {
             return {};
         }
-        const auto hit = root_->find(table, key);
-        if (!hit) {
-            return {};
-        }
-        std::uint64_t ordinal = 0;
-        for (auto byte : *hit) {
-            ordinal = (ordinal << 8) | byte;
-        }
-        return root_->operation(core::NumericCodec::from_external<core::OperationNumber>(ordinal));
+        return writer_detail::latest(*root_, table, key);
     }
 
   public:
     Reader(std::shared_ptr<const Base> base, std::shared_ptr<const Snapshot> pin)
         : base_(std::move(base)), pin_(std::move(pin)), root_(pin_.get()) {}
 
-    Reader(std::shared_ptr<const Base> base, const View &candidate, bool final = false)
-        : base_(std::move(base)), root_(&candidate), final_(final) {}
+    Reader(std::shared_ptr<const Base> base, const View &candidate)
+        : base_(std::move(base)), root_(&candidate) {}
+
+    Reader(std::shared_ptr<const Base> base, const Resolved &change)
+        : base_(std::move(base)), root_(nullptr), final_(&change) {}
 
     bool already_created(core::Uuid id) const {
         return (!final_ && root_->find(Table::instances, id.bytes())) ||
@@ -53,8 +58,8 @@ template <class Base> class Reader {
     }
 
     std::optional<core::Uuid> try_concept_of(core::Uuid id) const {
-        if (auto row = latest(Table::instances, id.bytes())) {
-            return Fields::uuid(row->wire().create->concept_id);
+        if (auto kind = created_concept(id)) {
+            return kind;
         }
         if (auto origin = base_->instance_origin(id)) {
             return origin->first;
@@ -79,7 +84,7 @@ template <class Base> class Reader {
             }
             return Fields::value(hit->wire().set->value);
         }
-        if (root_->find(Table::instances, id.bytes())) {
+        if (created_concept(id)) {
             return {};
         }
         return base_->try_get(id, name, key);
@@ -97,7 +102,7 @@ template <class Base> class Reader {
     // The scalar path cannot introduce or remove collection entries.
     std::vector<core::Key> keys(core::Uuid id, std::string_view name) const {
         core::require_property_name(name);
-        if (root_->find(Table::instances, id.bytes())) {
+        if (created_concept(id)) {
             return {};
         }
         return base_->keys(id, name);
@@ -165,7 +170,7 @@ void check_operation(const Reader<Base> &reader, const core::Record &record) {
 // All creations are addressable from this snapshot, including targets
 // later in replay order. No transaction-sized prospective model is needed.
 template <class Base> void validate_fixed_effects(const Resolved &change, const Base &base) {
-    const live_detail::Reader<Base> reader(std::make_shared<const Base>(base), change.snapshot(), true);
+    const live_detail::Reader<Base> reader(std::make_shared<const Base>(base), change);
     auto rows = change.physical_effects().open();
     try {
         while (const auto op = rows->next()) {

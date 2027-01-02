@@ -127,6 +127,8 @@ template <class Mark> struct Journal {
 // The opening carries lifecycle events without a synthetic operation.
 struct Resolved : Change {
     virtual const Snapshot &snapshot() const = 0;
+    // Only creations in this change. Receivers cannot interpret resolver cells.
+    virtual std::optional<core::Uuid> created_concept(core::Uuid instance) const = 0;
     virtual const Sequence<Operation> &effects() const = 0;
     // Use a single physical order for installation and sealed reconstruction,
     // even if live observers see equal local rewrites at the end.

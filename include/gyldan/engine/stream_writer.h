@@ -16,6 +16,18 @@ inline base::Bytes ordinal(std::uint64_t n) {
     return key;
 }
 
+inline std::optional<core::Record> latest(const View &root, Table table, base::ByteView key) {
+    const auto hit = root.find(table, key);
+    if (!hit) {
+        return {};
+    }
+    std::uint64_t number = 0;
+    for (const auto byte : *hit) {
+        number = (number << 8) | byte;
+    }
+    return root.operation(core::NumericCodec::from_external<core::OperationNumber>(number));
+}
+
 inline std::pair<Table, base::Bytes> target(const core::Record &document) {
     const auto &wire = document.wire();
     using Fields = core::RecordFields;
@@ -201,6 +213,12 @@ class Frozen final : public Resolved {
     const core::Record &opening() const override { return opening_; }
     const Commit &commit() const override { return commit_; }
     const Snapshot &snapshot() const override { return *root_; }
+    std::optional<core::Uuid> created_concept(core::Uuid instance) const override {
+        if (auto row = latest(*root_, Table::instances, instance.bytes())) {
+            return core::RecordFields::uuid(row->wire().create->concept_id);
+        }
+        return {};
+    }
     const Sequence<Operation> &operations() const override { return root_->operations(); }
     const Sequence<Metadata> &metadata() const override { return metadata_; }
     const Sequence<Operation> &effects() const override { return effects_; }

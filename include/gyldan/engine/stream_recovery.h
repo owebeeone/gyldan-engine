@@ -116,6 +116,15 @@ class Resolution final : public Resolved {
         return source_->metadata();
     }
 
+    std::optional<core::Uuid> created_concept(core::Uuid instance) const override {
+        if (auto kind = snapshot().find(Table::creations, instance.bytes())) {
+            core::Uuid::Bytes bytes{};
+            std::ranges::copy(*kind, bytes.begin());
+            return core::Uuid::from_bytes(bytes);
+        }
+        return {};
+    }
+
     const Sequence<Operation> &effects() const override {
         return effects_;
     }
@@ -232,11 +241,12 @@ inline void index(Batch &batch, const Change &input, const core::DecodeLimits &l
         record.require_decode_limits(limits);
         if (record.wire().kind == core::RecordKind::Create) {
             const auto instance = core::RecordFields::uuid(record.wire().create->instance);
-            require(keep && !batch.find(Table::instances, instance.bytes()));
+            require(keep && !batch.find(Table::creations, instance.bytes()));
             base::Bytes value;
             append_number(value, count);
+            base::append(value, core::RecordFields::uuid(record.wire().create->concept_id).bytes());
             base::append(value, record.encoded());
-            batch.put(Table::instances, instance.bytes(), value);
+            batch.put(Table::creations, instance.bytes(), value);
             ++created;
         } else {
             const auto slot = replay_detail::slot(record);
@@ -263,15 +273,16 @@ inline void index(Batch &batch, const Change &input, const core::DecodeLimits &l
     for (std::uint64_t i = 0; i < created; ++i) {
         const auto row = take<core::stream::Creation>(*metadata);
         require(row.rank == i + 1);
-        const auto pending = batch.find(Table::instances, row.instance.bytes());
-        require(pending && pending->size() > 8);
+        const auto pending = batch.find(Table::creations, row.instance.bytes());
+        // Unranked entries hold ordinal, concept and record. After consuming
+        // the rank only the concept UUID remains, excluding duplicate ranks.
+        constexpr auto width = core::Uuid::Bytes{}.size();
+        require(pending && pending->size() > 8 + width);
         base::Bytes order{0};
         append_number(order, row.rank);
         base::append(order, base::ByteView(*pending).first(8));
-        batch.put(Table::effects, order, base::ByteView(*pending).subspan(8));
-        // Consume rank eligibility while retaining the same UUID-to-ordinal
-        // lookup as the live root for prospective model validation.
-        batch.put(Table::instances, row.instance.bytes(), base::ByteView(*pending).first(8));
+        batch.put(Table::effects, order, base::ByteView(*pending).subspan(8 + width));
+        batch.put(Table::creations, row.instance.bytes(), base::ByteView(*pending).subspan(8, width));
     }
     groups(batch, commit, *metadata);
 }

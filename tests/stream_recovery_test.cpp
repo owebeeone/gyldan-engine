@@ -273,6 +273,10 @@ void mixed_live() {
         es::validate_fixed_effects(plan, base);
     });
     auto recovered = replay.validate(*frozen, scratch);
+    // Live stores operation ordinals, replay stores concept UUIDs in its own
+    // rank index. Both validated the scalar and the reference to this creation.
+    check(frozen->created_concept(added) == kind && recovered->created_concept(added) == kind);
+    check(!frozen->created_concept(existing) && !recovered->created_concept(existing));
     check(order(frozen->physical_effects()) == order(recovered->physical_effects()));
     check(pinned.try_get(added, "name") == Value::string("intermediate"));
     Workspace unchanged;
