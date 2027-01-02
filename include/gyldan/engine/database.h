@@ -5046,6 +5046,7 @@ template <class Factory> class BasicDatabase {
             std::vector<InstanceDelta> creations{};
             std::vector<SlotDelta> writes{};
             std::vector<StoreDelta> stores{};
+            std::shared_ptr<const replay_detail::EffectDirectory> plain_stores{};
             bool lifecycle = false;
             bool published = false;
             std::unique_ptr<typename Storage::Writer> parent_writer{};
@@ -5346,6 +5347,14 @@ template <class Factory> class BasicDatabase {
                 candidate.writer = candidate.unit->storage.begin();
             }
             return candidate;
+        }
+
+        // Only for validated ordinary changes with no model, activation or
+        // migration effects. Keep journal locations until the usual apply
+        // point so opening and schema checks still precede physical writes.
+        void defer_stores(Candidate &candidate,
+                          std::shared_ptr<const replay_detail::EffectDirectory> stores) {
+            candidate.plain_stores = std::move(stores);
         }
 
         void apply(Candidate &candidate, const core::Record &record,
@@ -5665,6 +5674,15 @@ template <class Factory> class BasicDatabase {
             }
             Apply::apply(*candidate.writer, resolved, candidate.base ? &*candidate.base : nullptr,
                          true, maps);
+            if (candidate.plain_stores) {
+                candidate.plain_stores->visit({}, [&](const core::Record &record, auto) {
+                    const auto &row = *record.wire().set_store;
+                    Layout::write_store(*candidate.writer, row.property,
+                                        core::RecordFields::key(row.key),
+                                        core::RecordFields::value(row.value));
+                });
+                candidate.plain_stores.reset();
+            }
             if (publication->attempt) {
                 Layout::publication(*candidate.writer, *publication->attempt, publication->prior);
             }

@@ -18,6 +18,7 @@
 #include <vector>
 #include <gyldan/core/recorded_unit.h>
 #include <gyldan/engine/journal.h>
+#include <gyldan/engine/migration_store.h>
 
 namespace gyldan::engine {
 enum class ReplayKind { root, child, close, transaction, merge };
@@ -269,15 +270,32 @@ using RecordLoader = std::function<core::Record(std::size_t)>;
 struct EffectDirectory {
     using Visit = std::function<void(const core::Record &, core::OperationNumber)>;
     virtual ~EffectDirectory() = default;
+
+    // Classify while validating the original stream, before preparing a
+    // model writer. A receipt, creation or property requires the full plan.
+    void retain(const core::Record &record, core::OperationNumber operation) {
+        const auto &wire = record.wire();
+        plain_stores_ = plain_stores_ && wire.kind == core::RecordKind::SetStore &&
+                        wire.set_store->property != migration::applied_store_property;
+        keep(record, operation);
+    }
+
+    bool plain_stores() const noexcept {
+        return plain_stores_;
+    }
+
     virtual bool claim(const Slot &slot, bool effective) = 0;
     virtual void keep(const core::Record &record, core::OperationNumber operation) = 0;
     virtual void visit(std::span<const core::Uuid> creations, const Visit &emit) const = 0;
+
+  private:
+    bool plain_stores_ = true;
 };
 
 template <class Receiver, class Traits, class Mark>
 void apply(Receiver &receiver, const BasicChangeRecords<Traits> &change,
            const Validated<Mark> &validated, RecordLoader load = {},
-           const EffectDirectory *directory = nullptr) {
+           std::shared_ptr<const EffectDirectory> directory = {}) {
     // prepare must clean up its own partial work if it throws before returning.
     auto candidate = receiver.prepare(validated.header);
     static_assert(noexcept(receiver.abort(candidate)), "replay candidate abort must not throw");
@@ -287,9 +305,19 @@ void apply(Receiver &receiver, const BasicChangeRecords<Traits> &change,
             validated.header.kind == ReplayKind::close) {
             receiver.apply(candidate, change.records.front(), std::nullopt);
         } else if (directory) {
-            directory->visit(validated.header.creations, [&](const auto &record, auto number) {
-                receiver.apply(candidate, record, std::optional(number));
-            });
+            bool deferred = false;
+            if constexpr (requires { receiver.defer_stores(candidate, directory); }) {
+                if (directory->plain_stores() && validated.header.kind == ReplayKind::transaction &&
+                    validated.header.commit.wire().map_activations.empty()) {
+                    receiver.defer_stores(candidate, directory);
+                    deferred = true;
+                }
+            }
+            if (!deferred) {
+                directory->visit(validated.header.creations, [&](const auto &record, auto number) {
+                    receiver.apply(candidate, record, std::optional(number));
+                });
+            }
         } else {
             for (const auto &effect : validated.effects) {
                 if (load) {
@@ -364,7 +392,7 @@ template <class Traits> class ReplayEffects {
     const core::Record &opening() const { return retained_.records.front(); }
 
     template <class Receiver> void apply(Receiver &receiver) const {
-        replay_detail::apply(receiver, retained_, plan_, load_, directory_.get());
+        replay_detail::apply(receiver, retained_, plan_, load_, directory_);
     }
 
     // A backing provider must return exactly the accepted documents in
@@ -404,7 +432,7 @@ template <class Traits> class ReplayEffects {
                             return;
                         }
                     }
-                    directory->keep(record, number);
+                    directory->retain(record, number);
                     return;
                 }
                 const Effect effect{backing ? creations.size() + writes.size() : retained.records.size(),

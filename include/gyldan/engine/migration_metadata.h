@@ -17,13 +17,13 @@
 #include <utility>
 #include <vector>
 #include <gyldan/engine/migration.h>
+#include <gyldan/engine/migration_store.h>
 #include <gyldan/json/json.h>
 
 namespace gyldan::engine::migration {
 inline constexpr auto migration_head_definition =
     Uuid::parse("cf749cb5-f5da-5fc5-9e5f-9b7ea76141cb");
 inline constexpr std::string_view migration_head_property = "migration_head";
-inline constexpr std::string_view applied_store_property = "migration_applied";
 inline constexpr std::size_t max_conversion_steps = 64;
 
 struct MetadataBatch {
