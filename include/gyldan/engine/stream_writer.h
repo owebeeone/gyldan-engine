@@ -73,14 +73,28 @@ void stage_call(Workspace &workspace, Attempt<Mark> &attempt, bool materializati
 }
 
 namespace writer_detail {
-inline Disposition decision(const Snapshot &snapshot, const Operation &op) {
-    const auto key = ordinal(core::NumericCodec::to_external(op.number));
-    const auto bytes = snapshot.find(Table::decisions, key);
-    if (!bytes || bytes->size() != 1) {
-        throw base::Damaged(base::Damage::inconsistent, "missing resolved decision");
+// Keep consecutive decisions in one scratch cell. Each repeatable cursor
+// caches one block, independent of the width of the change.
+inline constexpr std::size_t decision_count = 256;
+
+struct DecisionBlock {
+    base::Bytes values;
+    std::uint64_t first = 0;
+
+    Disposition get(const Snapshot &snapshot, const Operation &op) {
+        const auto number = core::NumericCodec::to_external(op.number);
+        const auto offset = (number - 1) % decision_count;
+        if (first != number - offset) {
+            auto bytes = snapshot.find(Table::decisions, ordinal(number - offset));
+            if (!bytes) {
+                throw base::Damaged(base::Damage::inconsistent, "missing resolved decision");
+            }
+            values = std::move(*bytes);
+            first = number - offset;
+        }
+        return static_cast<Disposition>(values.at(offset));
     }
-    return static_cast<Disposition>(bytes->front());
-}
+};
 
 // No in-memory operation directory. Reopen the immutable source at most
 // three times to return creations, ordinary writes and equal local rewrites.
@@ -89,6 +103,7 @@ class Effects final : public Sequence<Operation> {
     struct Reader final : Cursor<Operation> {
         std::shared_ptr<const Snapshot> root;
         std::unique_ptr<Cursor<Operation>> input;
+        DecisionBlock decisions;
         unsigned phase = 0;
 
         explicit Reader(std::shared_ptr<const Snapshot> source) : root(std::move(source)) {}
@@ -103,7 +118,7 @@ class Effects final : public Sequence<Operation> {
                         return op;
                     }
                     if (phase != 0 && !creation &&
-                        decision(*root, *op) == (phase == 1 ? Disposition::effective
+                        decisions.get(*root, *op) == (phase == 1 ? Disposition::effective
                                                            : Disposition::equal_local)) {
                         return op;
                     }
@@ -126,6 +141,7 @@ class Decisions final : public Sequence<Metadata> {
     struct Reader final : Cursor<Metadata> {
         std::shared_ptr<const Snapshot> root;
         std::unique_ptr<Cursor<Operation>> input;
+        DecisionBlock decisions;
         std::uint64_t rank = 0;
         bool creations = false;
         explicit Reader(std::shared_ptr<const Snapshot> source)
@@ -134,7 +150,7 @@ class Decisions final : public Sequence<Metadata> {
             if (!creations) {
                 if (const auto op = input->next()) {
                     return core::ReplayDecision{op->number,
-                        decision(*root, *op) == Disposition::dropped ? core::ReplayEffect::dropped
+                        decisions.get(*root, *op) == Disposition::dropped ? core::ReplayEffect::dropped
                                                                     : core::ReplayEffect::effective};
                 }
                 input.reset();
@@ -196,6 +212,9 @@ class OrdinaryResolver final : public LiveResolver {
         auto input = accepted.operations().open();
         std::uint64_t creations = 0;
         bool changed = false;
+        base::Bytes block;
+        block.reserve(writer_detail::decision_count);
+        std::uint64_t first = 1;
         while (const auto op = input->next()) {
             const auto [table, key] = writer_detail::target(op->record);
             const auto number = writer_detail::ordinal(core::NumericCodec::to_external(op->number));
@@ -209,10 +228,18 @@ class OrdinaryResolver final : public LiveResolver {
                 }
             }
             changed |= selected == Disposition::effective;
-            batch->put(Table::decisions, number, base::Bytes{static_cast<std::uint8_t>(selected)});
+            block.push_back(static_cast<std::uint8_t>(selected));
+            if (block.size() == writer_detail::decision_count) {
+                batch->put(Table::decisions, writer_detail::ordinal(first), block);
+                first += block.size();
+                block.clear();
+            }
         }
         if (!changed) {
             return {};
+        }
+        if (!block.empty()) {
+            batch->put(Table::decisions, writer_detail::ordinal(first), block);
         }
         const Commit terminal{owner, attempt, after_, after_.next(),
                               {position.operations, creations, 0, 0, 0}};

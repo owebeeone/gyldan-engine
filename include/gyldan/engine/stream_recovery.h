@@ -16,8 +16,7 @@ inline void require(bool valid) {
     }
 }
 
-// Unsigned byte order groups creations before writes. The last eight
-// bytes always carry the original operation number, even for creations.
+// Creation keys sort by rank and end with the original operation number.
 inline void append_number(base::Bytes &bytes, std::uint64_t value) {
     for (unsigned i = 8; i != 0; --i) {
         bytes.push_back(static_cast<std::uint8_t>(value >> ((i - 1) * 8)));
@@ -32,38 +31,63 @@ inline std::uint64_t number(base::ByteView bytes) {
     return result;
 }
 
+template <class T> T take(Cursor<Metadata> &cursor) {
+    auto row = cursor.next();
+    require(row && std::holds_alternative<T>(*row));
+    return std::get<T>(std::move(*row));
+}
+
 class Effects final : public Sequence<Operation> {
     std::shared_ptr<const Snapshot> snapshot_;
+    const Sequence<Metadata> &metadata_;
     core::DecodeLimits limits_;
 
     struct Reader final : Cursor<Operation> {
         std::unique_ptr<Cursor<Cell>> rows;
         core::DecodeLimits limits;
 
-        Reader(const Snapshot &snapshot, core::DecodeLimits budget)
-            : rows(snapshot.scan(Table::effects, {})), limits(budget) {}
+        std::unique_ptr<Cursor<Operation>> operations;
+        std::unique_ptr<Cursor<Metadata>> decisions;
+
+        explicit Reader(const Effects &source)
+            : rows(source.snapshot_->scan(Table::effects, {})), limits(source.limits_),
+              operations(source.snapshot_->operations().open()),
+              decisions(source.metadata_.open()) {}
 
         std::optional<Operation> next() override {
-            auto row = rows->next();
-            if (!row) {
-                return {};
+            // Creation rank is independent of journal order. Ordinary writes
+            // follow in operation order, so zip the already validated streams
+            // instead of copying each retained record into another tree.
+            if (rows) {
+                if (auto row = rows->next()) {
+                    const auto ordinal = number(base::ByteView(row->key).last(8));
+                    return Operation{NumericCodec::from_external<core::OperationNumber>(ordinal),
+                                     core::decode_record(row->value, limits)};
+                }
+                rows.reset();
             }
-            const auto ordinal = number(base::ByteView(row->key).last(8));
-            return Operation{NumericCodec::from_external<core::OperationNumber>(ordinal),
-                             core::decode_record(row->value, limits)};
+            while (auto row = operations->next()) {
+                const auto decision = take<core::ReplayDecision>(*decisions);
+                if (decision.effect == core::ReplayEffect::effective &&
+                    row->record.wire().kind != core::RecordKind::Create) {
+                    return row;
+                }
+            }
+            return {};
         }
     };
 
   public:
-    Effects(std::shared_ptr<const Snapshot> snapshot, core::DecodeLimits limits)
-        : snapshot_(std::move(snapshot)), limits_(limits) {}
+    Effects(std::shared_ptr<const Snapshot> snapshot, const Sequence<Metadata> &metadata,
+            core::DecodeLimits limits)
+        : snapshot_(std::move(snapshot)), metadata_(metadata), limits_(limits) {}
 
     const Snapshot &snapshot() const {
         return *snapshot_;
     }
 
     std::unique_ptr<Cursor<Operation>> open() const override {
-        return std::make_unique<Reader>(*snapshot_, limits_);
+        return std::make_unique<Reader>(*this);
     }
 };
 
@@ -74,7 +98,7 @@ class Resolution final : public Resolved {
   public:
     Resolution(std::shared_ptr<const Change> source, std::shared_ptr<const Snapshot> snapshot,
                core::DecodeLimits limits)
-        : source_(std::move(source)), effects_(std::move(snapshot), limits) {}
+        : source_(std::move(source)), effects_(std::move(snapshot), source_->metadata(), limits) {}
 
     const core::Record &opening() const override {
         return source_->opening();
@@ -142,12 +166,6 @@ inline void opening(const Change &input) {
     } else {
         require(!commit.change && !commit.totals.operations && !commit.totals.activations);
     }
-}
-
-template <class T> T take(Cursor<Metadata> &cursor) {
-    auto row = cursor.next();
-    require(row && std::holds_alternative<T>(*row));
-    return std::get<T>(std::move(*row));
 }
 
 inline void claim(Batch &batch, Table table, base::ByteView key) {
@@ -236,9 +254,6 @@ inline void index(Batch &batch, const Change &input, const core::DecodeLimits &l
             require(!batch.find(table, identity.bytes()));
             if (keep) {
                 batch.put(table, identity.bytes(), {});
-                base::Bytes order{1};
-                append_number(order, count);
-                batch.put(Table::effects, order, record.encoded());
             }
         }
         batch.append(*row);
